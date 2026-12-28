@@ -15,6 +15,38 @@ var MAX_BODY_BYTES = 512 * 1024;
 var MESSAGE_LIMIT = 100;
 var DEFAULT_START_PROMPT = "请开始工作。";
 var DEFAULT_AGENT = "build";
+var MAX_TEMPLATES = 20;
+var TEMPLATE_NAME_MAX = 80;
+function defaultSettings() {
+  return { defaultAgent: DEFAULT_AGENT, defaultModel: null, templates: [] };
+}
+function sanitizeSettings(value) {
+  const out = defaultSettings();
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return out;
+  const record = value;
+  if (typeof record.defaultAgent === "string" && record.defaultAgent.trim()) {
+    out.defaultAgent = record.defaultAgent.trim();
+  }
+  const model = sanitizeStoredModel(record.defaultModel);
+  if (model)
+    out.defaultModel = model;
+  if (Array.isArray(record.templates)) {
+    for (const item of record.templates) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        continue;
+      const entry = item;
+      const name = typeof entry.name === "string" ? entry.name.trim() : "";
+      const prompt = typeof entry.prompt === "string" ? entry.prompt.trim() : "";
+      if (!name || !prompt)
+        continue;
+      out.templates.push({ name, prompt });
+      if (out.templates.length >= MAX_TEMPLATES)
+        break;
+    }
+  }
+  return out;
+}
 
 class OcError extends Error {
   code;
@@ -381,10 +413,10 @@ function loadStore() {
           trash.push(trashed);
         }
       }
-      return { version: 1, nodes, trash };
+      return { version: 1, nodes, trash, settings: sanitizeSettings(parsed.settings) };
     }
   } catch {}
-  return { version: 1, nodes: [], trash: [] };
+  return { version: 1, nodes: [], trash: [], settings: defaultSettings() };
 }
 function saveStore(store) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -1315,9 +1347,40 @@ async function handleCreateNode(req, res) {
   if (parentId && !before.nodes.some((node2) => node2.id === parentId)) {
     throw new HttpError(400, "parent-not-found", `父节点不存在: ${parentId}`);
   }
-  const model = body.model === undefined || body.model === null ? null : await validateModel(body.model, directory);
+  let model;
+  if (body.model === undefined) {
+    const fallbackModel = before.settings.defaultModel;
+    if (fallbackModel) {
+      try {
+        model = await validateModel(fallbackModel, directory);
+      } catch {
+        model = null;
+      }
+    } else {
+      model = null;
+    }
+  } else if (body.model === null) {
+    model = null;
+  } else {
+    model = await validateModel(body.model, directory);
+  }
+  let agent;
   const rawAgent = body.agent;
-  const agent = rawAgent === undefined || rawAgent === null || typeof rawAgent === "string" && !rawAgent.trim() ? DEFAULT_AGENT : await validateAgent(rawAgent, directory);
+  const agentUnset = rawAgent === undefined || rawAgent === null || typeof rawAgent === "string" && !rawAgent.trim();
+  if (agentUnset) {
+    const fallbackAgent = before.settings.defaultAgent;
+    if (fallbackAgent && fallbackAgent !== DEFAULT_AGENT) {
+      try {
+        agent = await validateAgent(fallbackAgent, directory);
+      } catch {
+        agent = DEFAULT_AGENT;
+      }
+    } else {
+      agent = DEFAULT_AGENT;
+    }
+  } else {
+    agent = await validateAgent(rawAgent, directory);
+  }
   const sessionBody = { title, agent, location: { directory } };
   if (model)
     sessionBody.model = model;
@@ -1355,6 +1418,58 @@ async function handleAgents(res, url) {
   const directory = dirRaw || DEFAULT_DIRECTORY;
   const agents = await fetchAgents(directory);
   sendJson(res, 200, { agents });
+}
+function handleGetSettings(res) {
+  const store = loadStore();
+  sendJson(res, 200, { settings: store.settings });
+}
+async function handlePatchSettings(req, res) {
+  const body = await readJsonBody(req);
+  const store = loadStore();
+  const next = {
+    defaultAgent: store.settings.defaultAgent,
+    defaultModel: store.settings.defaultModel,
+    templates: store.settings.templates.map((item) => ({ ...item }))
+  };
+  const dirRaw = (textField(body, "directory") ?? "").trim();
+  const directory = dirRaw || DEFAULT_DIRECTORY;
+  if ("defaultAgent" in body) {
+    next.defaultAgent = await validateAgent(body.defaultAgent, directory);
+  }
+  if ("defaultModel" in body) {
+    next.defaultModel = body.defaultModel === null ? null : await validateModel(body.defaultModel, directory);
+  }
+  if ("templates" in body) {
+    const raw = body.templates;
+    if (!Array.isArray(raw)) {
+      throw new HttpError(400, "invalid-templates", "templates 必须是数组");
+    }
+    if (raw.length > MAX_TEMPLATES) {
+      throw new HttpError(400, "invalid-templates", `templates 最多 ${MAX_TEMPLATES} 条，收到 ${raw.length} 条`);
+    }
+    const templates = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new HttpError(400, "invalid-templates", "每条模板必须是 {name, prompt} 对象");
+      }
+      const entry = item;
+      const name = typeof entry.name === "string" ? entry.name.trim() : "";
+      const prompt = typeof entry.prompt === "string" ? entry.prompt.trim() : "";
+      if (!name)
+        throw new HttpError(400, "invalid-templates", "模板名称不能为空");
+      if (name.length > TEMPLATE_NAME_MAX) {
+        throw new HttpError(400, "invalid-templates", `模板名称不能超过 ${TEMPLATE_NAME_MAX} 字符`);
+      }
+      if (!prompt)
+        throw new HttpError(400, "invalid-templates", `模板「${name}」的内容不能为空`);
+      templates.push({ name, prompt });
+    }
+    next.templates = templates;
+  }
+  const fresh = loadStore();
+  fresh.settings = next;
+  saveStore(fresh);
+  sendJson(res, 200, { settings: next });
 }
 async function handleNodeModel(req, res, id) {
   const body = await readJsonBody(req);
@@ -1708,45 +1823,59 @@ async function handleReplyNode(req, res, id) {
   removePending(sessionId, "form", pendingId);
   sendJson(res, 200, { ok: true, kind: "form", id: pendingId, opencode: response });
 }
+var BULK_CONCURRENCY = 4;
+async function runBulk(targets, task) {
+  const results = new Array(targets.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(BULK_CONCURRENCY, targets.length) }, async () => {
+    for (;; ) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= targets.length)
+        return;
+      results[index] = await task(targets[index]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 async function handleStartAll(res) {
   const store = loadStore();
   const targets = store.nodes.filter((node) => node.sessionId);
   const active = await fetchActiveSessions();
-  const results = [];
-  for (const node of targets) {
+  const results = await runBulk(targets, async (node) => {
     try {
       const result = await startNode(node, active);
-      results.push({ id: node.id, title: node.title, ok: true, ...result.alreadyRunning ? { alreadyRunning: true } : {} });
+      return { id: node.id, title: node.title, ok: true, ...result.alreadyRunning ? { alreadyRunning: true } : {} };
     } catch (error) {
-      results.push({
+      return {
         id: node.id,
         title: node.title,
         ok: false,
         error: error instanceof HttpError || error instanceof OcError ? error.code : "failed",
         detail: messageOf(error)
-      });
+      };
     }
-  }
+  });
   sendJson(res, 200, { ok: results.every((item) => item.ok), results });
 }
 async function handleStopAll(res) {
   const store = loadStore();
   const targets = store.nodes.filter((node) => node.sessionId);
-  const results = [];
-  for (const node of targets) {
+  const results = await runBulk(targets, async (node) => {
     try {
       await stopNode(node);
-      results.push({ id: node.id, title: node.title, ok: true });
+      return { id: node.id, title: node.title, ok: true };
     } catch (error) {
-      results.push({
+      return {
         id: node.id,
         title: node.title,
         ok: false,
         error: error instanceof HttpError || error instanceof OcError ? error.code : "failed",
         detail: messageOf(error)
-      });
+      };
     }
-  }
+  });
   sendJson(res, 200, { ok: results.every((item) => item.ok), results });
 }
 async function route(req, res) {
@@ -1786,6 +1915,17 @@ async function route(req, res) {
       return sendError(res, 405, "method-not-allowed", `${method} /projects`);
     handleProjects(res, url);
     return;
+  }
+  if (pathname === "/settings") {
+    if (method === "GET") {
+      handleGetSettings(res);
+      return;
+    }
+    if (method === "PATCH") {
+      await handlePatchSettings(req, res);
+      return;
+    }
+    return sendError(res, 405, "method-not-allowed", `${method} /settings`);
   }
   if (pathname === "/trash") {
     if (method !== "GET")

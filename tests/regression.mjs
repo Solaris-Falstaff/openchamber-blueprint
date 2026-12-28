@@ -24,6 +24,9 @@
  *   whose settings.json points desktopLocalPort at a fake OpenCode HTTP server served in-process.
  *   Nothing outside the temp directory is touched and no real OpenCode / model tokens are used.
  *   Restart persistence is covered by killing and re-spawning the service on the same data dir.
+ *   The fake accepts test-controlled faults (prompt failures per session or global, an artificial
+ *   prompt/interrupt delay, slow session deletion) so the concurrent start-all/stop-all pool and
+ *   the settings API (GET/PATCH /settings, defaults applied by POST /nodes) are covered here too.
  *   The real OpenCode start/prompt path is covered by host mode (cases 14-19).
  *
  * Exit code: 0 when there is no FAIL case, 1 otherwise.
@@ -229,8 +232,14 @@ function startFakeOpencode() {
     formCancels: [], // { sessionId, formId, message }
   };
   const sseClients = new Set();
-  /** Test-controlled faults: promptStatus != 0 makes POST prompt fail; sessionDeleteDelayMs delays DELETE /api/session/{sid}. */
-  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0 };
+  /**
+   * Test-controlled faults:
+   *  - promptStatus != 0 makes POST prompt fail globally;
+   *  - failSessions makes prompt/interrupt fail (500) for those session ids only;
+   *  - opDelayMs adds an artificial delay to every prompt/interrupt (concurrency checks);
+   *  - sessionDeleteDelayMs delays DELETE /api/session/{sid}.
+   */
+  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0, opDelayMs: 0, failSessions: new Set() };
   const exposed = { sessions, active, counters, sseClients, models: FAKE_MODELS, agents: FAKE_AGENTS, faults };
   /** Pushes one `data: {json}` SSE frame to every subscriber (blueprint service). */
   exposed.pushEvent = (event) => {
@@ -330,8 +339,12 @@ function startFakeOpencode() {
         return sendEmpty(204);
       }
       if (method === 'POST' && rest === 'prompt') {
+        if (faults.opDelayMs > 0) await sleep(faults.opDelayMs);
         if (faults.promptStatus) {
           return send(faults.promptStatus, faults.promptBody ?? { error: 'fake-prompt-failed', message: 'simulated provider failure' });
+        }
+        if (faults.failSessions.has(sid)) {
+          return send(500, { error: 'fake-prompt-failed', message: `simulated failure for ${sid}` });
         }
         const text = typeof body?.text === 'string' ? body.text : '';
         counters.prompts.push({ sessionId: sid, text });
@@ -339,6 +352,10 @@ function startFakeOpencode() {
         return send(200, { ok: true });
       }
       if (method === 'POST' && rest === 'interrupt') {
+        if (faults.opDelayMs > 0) await sleep(faults.opDelayMs);
+        if (faults.failSessions.has(sid)) {
+          return send(500, { error: 'fake-interrupt-failed', message: `simulated failure for ${sid}` });
+        }
         counters.interrupts.push(sid);
         return send(200, { ok: true });
       }
@@ -2578,6 +2595,361 @@ async function runStandalone() {
       expectStatus(finalTrash, 200, 'GET /trash after project case cleanup');
       expect((finalTrash.json?.items ?? []).length === 0, `trash should be empty after project case, got ${truncate(JSON.stringify(finalTrash.json?.items))}`);
       return `state directory ok (A=${baseName(dirA)}, B=${baseName(dirB)}); /projects 2x nodeCount=1 name=basename sorted; soft delete -> project gone; ?current -> nodeCount=0; restore -> back; legacy -> directory null, counted under ${fakeHome}`;
+    });
+
+    // --- settings / prompt templates cases (13a-13b, 13d) + concurrent bulk ops (13c)
+
+    await runCase('13a', 'GET /settings default shape; PATCH updates agent/model/templates and persists to blueprint.json; invalid patches -> 400 and nothing saved', async () => {
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const def = await invoke('GET', '/settings');
+      expectStatus(def, 200, 'GET /settings');
+      const s0 = def.json?.settings;
+      expect(s0 && typeof s0 === 'object', `settings missing: ${preview(def)}`);
+      expect(s0.defaultAgent === 'build', `default defaultAgent expected build, got ${JSON.stringify(s0.defaultAgent)}`);
+      expect(s0.defaultModel === null, `default defaultModel expected null, got ${JSON.stringify(s0.defaultModel)}`);
+      expect(Array.isArray(s0.templates) && s0.templates.length === 0, `default templates expected [], got ${JSON.stringify(s0.templates)}`);
+
+      const templates = [
+        { name: '回归模板', prompt: '只回复一个词：pong。不要调用任何工具。' },
+        { name: `  ${'T2'}  `, prompt: 'second template body' },
+      ];
+      const patch = await invoke('PATCH', '/settings', {
+        json: { defaultAgent: 'plan', defaultModel: { providerID: 'fake-provider', id: 'fake-alpha', variant: 'low' }, templates },
+      });
+      expectStatus(patch, 200, 'PATCH /settings');
+      const s1 = patch.json?.settings;
+      expect(s1?.defaultAgent === 'plan', `patched defaultAgent=${JSON.stringify(s1?.defaultAgent)}`);
+      expect(
+        s1?.defaultModel?.providerID === 'fake-provider' && s1.defaultModel.id === 'fake-alpha' && s1.defaultModel.variant === 'low',
+        `patched defaultModel=${truncate(JSON.stringify(s1?.defaultModel))}`,
+      );
+      expect(s1?.templates?.length === 2 && s1.templates[0].name === '回归模板' && s1.templates[0].prompt === templates[0].prompt, `patched templates=${truncate(JSON.stringify(s1?.templates))}`);
+      expect(s1.templates[1].name === 'T2', `template name should be trimmed, got ${JSON.stringify(s1.templates[1].name)}`);
+
+      const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(
+        stored.settings?.defaultAgent === 'plan' && stored.settings?.defaultModel?.id === 'fake-alpha' && stored.settings?.templates?.length === 2,
+        `blueprint.json settings not persisted: ${truncate(JSON.stringify(stored.settings))}`,
+      );
+      const reread = await invoke('GET', '/settings');
+      expect(JSON.stringify(reread.json?.settings) === JSON.stringify(s1), `GET /settings after patch differs: ${truncate(JSON.stringify(reread.json?.settings))}`);
+
+      // Partial patch: only templates change, agent/model stay as saved.
+      const partial = await invoke('PATCH', '/settings', { json: { templates: [{ name: 'only-one', prompt: 'p1' }] } });
+      expectStatus(partial, 200, 'PATCH /settings (templates only)');
+      expect(partial.json?.settings?.defaultAgent === 'plan' && partial.json?.settings?.defaultModel?.id === 'fake-alpha', `partial patch changed agent/model: ${truncate(JSON.stringify(partial.json?.settings))}`);
+      expect(partial.json?.settings?.templates?.length === 1 && partial.json.settings.templates[0].name === 'only-one', `partial patch templates=${truncate(JSON.stringify(partial.json?.settings?.templates))}`);
+      const snapshot = JSON.stringify(partial.json.settings);
+
+      const bad = [
+        ['unknown agent', { defaultAgent: 'nope' }, 'invalid-agent'],
+        ['internal agent', { defaultAgent: 'compaction' }, 'invalid-agent'],
+        ['non-string agent', { defaultAgent: 7 }, 'invalid-agent'],
+        ['null agent', { defaultAgent: null }, 'invalid-agent'],
+        ['empty agent', { defaultAgent: '   ' }, 'invalid-agent'],
+        ['unknown model', { defaultModel: { providerID: 'fake-provider', id: 'no-such-model' } }, 'invalid-model'],
+        ['model bad shape', { defaultModel: 'fake-alpha' }, 'invalid-model'],
+        ['model missing id', { defaultModel: { providerID: 'fake-provider' } }, 'invalid-model'],
+        ['hundsun_ai medium variant', { defaultModel: { providerID: 'hundsun_ai', id: 'hs-deepseek-flash-latest', variant: 'medium' } }, 'invalid-variant'],
+        ['unknown variant', { defaultModel: { providerID: 'fake-provider', id: 'fake-beta', variant: 'low' } }, 'invalid-variant'],
+        ['templates not array', { templates: 'x' }, 'invalid-templates'],
+        ['templates 21 items', { templates: Array.from({ length: 21 }, (_, i) => ({ name: `t${i}`, prompt: 'p' })) }, 'invalid-templates'],
+        ['template empty name', { templates: [{ name: '   ', prompt: 'p' }] }, 'invalid-templates'],
+        ['template missing name', { templates: [{ prompt: 'p' }] }, 'invalid-templates'],
+        ['template empty prompt', { templates: [{ name: 'n', prompt: '  ' }] }, 'invalid-templates'],
+        ['template name 81 chars', { templates: [{ name: 'x'.repeat(81), prompt: 'p' }] }, 'invalid-templates'],
+        ['template not an object', { templates: ['nope'] }, 'invalid-templates'],
+      ];
+      for (const [label, payload, expectedError] of bad) {
+        const res = await invoke('PATCH', '/settings', { json: payload });
+        expectStatus(res, 400, `PATCH /settings (${label})`);
+        expect(res.json?.error === expectedError, `${label}: expected error ${expectedError}, got ${JSON.stringify(res.json?.error)}`);
+      }
+      const after = await invoke('GET', '/settings');
+      expect(JSON.stringify(after.json?.settings) === snapshot, `rejected patches must not change settings: before=${snapshot} after=${truncate(JSON.stringify(after.json?.settings))}`);
+      const storedAfter = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(JSON.stringify(storedAfter.settings) === snapshot, 'rejected patches must not change blueprint.json settings');
+
+      // Method check: POST /settings is not a thing.
+      const post = await invoke('POST', '/settings', { json: {} });
+      expectStatus(post, 405, 'POST /settings');
+      return `defaults {build,null,[]}; patch persisted (agent=plan, model=fake-alpha#low, 2 templates); partial patch kept agent/model; ${bad.length} invalid patches -> 400, settings + blueprint.json unchanged; POST=405`;
+    });
+
+    await runCase('13b', 'POST /nodes uses settings defaults (agent+model) when omitted; explicit values win; null model / null default -> no model field; stale default model still creates the node with OpenCode default', async () => {
+      // Arranged by 13a: defaultAgent=plan, defaultModel=fake-provider/fake-alpha#low.
+      const arrange = await invoke('PATCH', '/settings', {
+        json: { defaultAgent: 'plan', defaultModel: { providerID: 'fake-provider', id: 'fake-alpha', variant: 'low' }, templates: [] },
+      });
+      expectStatus(arrange, 200, 'PATCH /settings (arrange defaults)');
+      const made = [];
+      const make = async (label, payload, expectStatus201 = 201) => {
+        const bodiesBefore = fakeOc.counters.sessionCreateBodies.length;
+        const res = await invoke('POST', '/nodes', { json: { directory: tmpRoot, ...payload } });
+        expectStatus(res, expectStatus201, `POST /nodes (${label})`);
+        const node = res.json?.node;
+        expect(node?.id && node?.sessionId, `${label}: response malformed: ${preview(res)}`);
+        created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+        made.push(node);
+        return { node, body: fakeOc.counters.sessionCreateBodies[bodiesBefore] };
+      };
+      try {
+        // 1) nothing passed -> settings defaults for both agent and model
+        const dflt = await make('defaults', { title: 'reg-默认值节点', prompt: 'x' });
+        expect(dflt.body?.agent === 'plan', `omitted agent: expected settings default plan, got ${JSON.stringify(dflt.body?.agent)}`);
+        expect(
+          dflt.body?.model?.providerID === 'fake-provider' && dflt.body.model.id === 'fake-alpha' && dflt.body.model.variant === 'low',
+          `omitted model: expected settings default, got ${truncate(JSON.stringify(dflt.body?.model))}`,
+        );
+        expect(dflt.node.agent === 'plan' && dflt.node.model?.id === 'fake-alpha' && dflt.node.model?.variant === 'low', `node fields: ${truncate(JSON.stringify(dflt.node))}`);
+
+        // 2) blank agent behaves like omitted
+        const blankAgent = await make('blank agent', { title: 'reg-空类型节点', prompt: 'x', agent: '   ' });
+        expect(blankAgent.body?.agent === 'plan', `blank agent: expected settings default plan, got ${JSON.stringify(blankAgent.body?.agent)}`);
+
+        // 3) explicit values override the defaults
+        const explicit = await make('explicit', { title: 'reg-显式节点', prompt: 'x', agent: 'explorer', model: { providerID: 'fake-provider', id: 'fake-beta' } });
+        expect(explicit.body?.agent === 'explorer', `explicit agent: ${JSON.stringify(explicit.body?.agent)}`);
+        expect(explicit.body?.model?.id === 'fake-beta' && explicit.body.model.variant === undefined, `explicit model: ${truncate(JSON.stringify(explicit.body?.model))}`);
+        expect(explicit.node.agent === 'explorer' && explicit.node.model?.id === 'fake-beta', `explicit node fields: ${truncate(JSON.stringify(explicit.node))}`);
+
+        // 4) explicit invalid values are still rejected (defaults do not soften validation)
+        const createsBefore = fakeOc.counters.sessionCreates;
+        const badExplicit = await invoke('POST', '/nodes', { json: { title: 'reg-坏显式', directory: tmpRoot, agent: 'nope' } });
+        expectStatus(badExplicit, 400, 'POST /nodes explicit unknown agent');
+        expect(badExplicit.json?.error === 'invalid-agent', `explicit unknown agent error=${badExplicit.json?.error}`);
+        const badExplicitModel = await invoke('POST', '/nodes', { json: { title: 'reg-坏显式模型', directory: tmpRoot, model: { providerID: 'fake-provider', id: 'nope' } } });
+        expectStatus(badExplicitModel, 400, 'POST /nodes explicit unknown model');
+        expect(badExplicitModel.json?.error === 'invalid-model', `explicit unknown model error=${badExplicitModel.json?.error}`);
+        expect(fakeOc.counters.sessionCreates === createsBefore, 'rejected explicit values must not create sessions');
+
+        // 5) explicit null model -> OpenCode default even though a default model is configured
+        const nullModel = await make('explicit null model', { title: 'reg-空模型节点', prompt: 'x', model: null });
+        expect(nullModel.body && !('model' in nullModel.body), `explicit null model must omit model: ${truncate(JSON.stringify(nullModel.body))}`);
+        expect(nullModel.body?.agent === 'plan', `explicit null model keeps default agent: ${JSON.stringify(nullModel.body?.agent)}`);
+        expect(nullModel.node.model === null, `explicit null model node.model=${JSON.stringify(nullModel.node.model)}`);
+
+        // 6) defaultModel: null -> omitted model means "no model field"
+        const clearModel = await invoke('PATCH', '/settings', { json: { defaultModel: null } });
+        expectStatus(clearModel, 200, 'PATCH /settings defaultModel=null');
+        expect(clearModel.json?.settings?.defaultModel === null && clearModel.json?.settings?.defaultAgent === 'plan', `cleared settings=${truncate(JSON.stringify(clearModel.json?.settings))}`);
+        const noDefault = await make('no default model', { title: 'reg-无默认模型节点', prompt: 'x' });
+        expect(noDefault.body && !('model' in noDefault.body), `no default model must omit model: ${truncate(JSON.stringify(noDefault.body))}`);
+        expect(noDefault.body?.agent === 'plan', `agent default still applies: ${JSON.stringify(noDefault.body?.agent)}`);
+        expect(noDefault.node.model === null, `node.model=${JSON.stringify(noDefault.node.model)}`);
+
+        // 7) stale default model: configured model disappears from the catalogue -> node is still created on the OpenCode default
+        const stale = { providerID: 'fake-provider', id: 'fake-alpha', variant: 'low' };
+        const setStale = await invoke('PATCH', '/settings', { json: { defaultModel: stale } });
+        expectStatus(setStale, 200, 'PATCH /settings defaultModel=fake-alpha (before hiding it)');
+        const alphaIndex = fakeOc.models.findIndex((m) => m.id === 'fake-alpha');
+        expect(alphaIndex >= 0, 'fake-alpha missing from the fake catalogue');
+        const [hidden] = fakeOc.models.splice(alphaIndex, 1);
+        let staleMade;
+        try {
+          // A directory the service has never listed models for, so its 30s model cache cannot answer.
+          const freshDir = path.join(tmpRoot, 'stale-default-model-dir');
+          staleMade = await make('stale default model', { title: 'reg-失效默认模型节点', prompt: 'x', directory: freshDir });
+        } finally {
+          fakeOc.models.splice(alphaIndex, 0, hidden);
+        }
+        expect(staleMade.body && !('model' in staleMade.body), `stale default model must fall back to OpenCode default (no model field): ${truncate(JSON.stringify(staleMade.body))}`);
+        expect(staleMade.node.model === null, `stale default node.model expected null, got ${truncate(JSON.stringify(staleMade.node.model))}`);
+
+        // 8) stale default agent: configured agent disappears -> falls back to build instead of failing
+        const planIndex = fakeOc.agents.findIndex((a) => a.id === 'plan');
+        expect(planIndex >= 0, 'plan agent missing from the fake catalogue');
+        const [hiddenAgent] = fakeOc.agents.splice(planIndex, 1);
+        let staleAgent;
+        try {
+          const freshDir = path.join(tmpRoot, 'stale-default-agent-dir');
+          staleAgent = await make('stale default agent', { title: 'reg-失效默认类型节点', prompt: 'x', directory: freshDir });
+        } finally {
+          fakeOc.agents.splice(planIndex, 0, hiddenAgent);
+        }
+        expect(staleAgent.body?.agent === 'build', `stale default agent must fall back to build, got ${JSON.stringify(staleAgent.body?.agent)}`);
+        expect(staleAgent.node.agent === 'build', `stale default node.agent=${JSON.stringify(staleAgent.node.agent)}`);
+
+        // Leaving defaults sane for the following cases.
+        const reset = await invoke('PATCH', '/settings', { json: { defaultAgent: 'build', defaultModel: null, templates: [] } });
+        expectStatus(reset, 200, 'PATCH /settings reset');
+        return [
+          'omitted -> settings agent=plan + model=fake-alpha#low',
+          'blank agent -> plan',
+          'explicit explorer/fake-beta win',
+          'explicit invalid -> 400 invalid-agent/invalid-model, 0 sessions',
+          'explicit null model -> no model field',
+          'defaultModel null -> no model field',
+          'stale default model -> 201 without model (OpenCode default)',
+          'stale default agent -> build',
+        ].join('; ');
+      } finally {
+        for (const node of made) {
+          const entry = created.find((c) => c.id === node.id);
+          await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`).catch(() => {});
+          if (entry) entry.deleted = true;
+          await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`).catch(() => {});
+        }
+        fakeOc.faults.promptStatus = 0;
+        fakeOc.faults.failSessions.clear();
+      }
+    });
+
+    await runCase('13c', 'start-all / stop-all run concurrently: 5 nodes x 300ms fake delay finish far below serial time, results keep node order, one failing session does not block the rest', async () => {
+      const nodes = [];
+      for (let i = 1; i <= 5; i += 1) {
+        const res = await invoke('POST', '/nodes', { json: { title: `reg-并发-${i}`, prompt: `只回复：${i}`, directory: tmpRoot } });
+        expectStatus(res, 201, `POST /nodes reg-并发-${i}`);
+        const node = res.json?.node;
+        expect(node?.id && node?.sessionId, `node ${i} malformed: ${preview(res)}`);
+        created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+        nodes.push(node);
+      }
+      const ordered = (results, label) => {
+        expect(Array.isArray(results) && results.length === 5, `${label}: expected 5 results, got ${truncate(JSON.stringify(results))}`);
+        results.forEach((item, index) => {
+          expect(item?.id === nodes[index].id && item?.title === nodes[index].title, `${label}: results[${index}] out of order: ${truncate(JSON.stringify(item))}`);
+        });
+      };
+      try {
+        // 5 prompts x 300ms serial = 1500ms; a pool of 4 needs 2 rounds = ~600ms.
+        fakeOc.faults.opDelayMs = 300;
+        const promptsBefore = fakeOc.counters.prompts.length;
+        const t0 = Date.now();
+        const startAll = await invoke('POST', '/start-all', { timeoutMs: 15000 });
+        const startMs = Date.now() - t0;
+        expectStatus(startAll, 200, 'POST /start-all (delayed fake)');
+        expect(startAll.json?.ok === true, `start-all ok=${startAll.json?.ok} results=${truncate(JSON.stringify(startAll.json?.results))}`);
+        ordered(startAll.json?.results, 'start-all');
+        expect(startAll.json.results.every((item) => item.ok === true), `every start-all item should be ok: ${truncate(JSON.stringify(startAll.json.results))}`);
+        expect(startMs < 1200, `start-all took ${startMs}ms; serial would be >=1500ms (5x300ms)`);
+        const sent = fakeOc.counters.prompts.slice(promptsBefore);
+        expect(sent.length === 5 && nodes.every((n) => sent.some((p) => p.sessionId === n.sessionId)), `prompts sent=${sent.length}`);
+
+        const interruptsBefore = fakeOc.counters.interrupts.length;
+        const t1 = Date.now();
+        const stopAll = await invoke('POST', '/stop-all', { timeoutMs: 15000 });
+        const stopMs = Date.now() - t1;
+        expectStatus(stopAll, 200, 'POST /stop-all (delayed fake)');
+        expect(stopAll.json?.ok === true, `stop-all ok=${stopAll.json?.ok}`);
+        ordered(stopAll.json?.results, 'stop-all');
+        expect(stopAll.json.results.every((item) => item.ok === true), `every stop-all item should be ok: ${truncate(JSON.stringify(stopAll.json.results))}`);
+        expect(stopMs < 1200, `stop-all took ${stopMs}ms; serial would be >=1500ms (5x300ms)`);
+        expect(fakeOc.counters.interrupts.length - interruptsBefore === 5, `interrupts sent=${fakeOc.counters.interrupts.length - interruptsBefore}`);
+
+        // One session fails: the other four still go through, the failed one carries error + detail, ok=false overall.
+        fakeOc.faults.failSessions.add(nodes[2].sessionId);
+        const promptsMid = fakeOc.counters.prompts.length;
+        const startMixed = await invoke('POST', '/start-all', { timeoutMs: 15000 });
+        expectStatus(startMixed, 200, 'POST /start-all (one failing session)');
+        expect(startMixed.json?.ok === false, `start-all ok expected false when one fails, got ${startMixed.json?.ok}`);
+        ordered(startMixed.json?.results, 'start-all mixed');
+        startMixed.json.results.forEach((item, index) => {
+          if (index === 2) {
+            expect(item.ok === false, `failing node result should be ok=false: ${truncate(JSON.stringify(item))}`);
+            expect(typeof item.error === 'string' && item.error.length > 0, `failing node result.error=${JSON.stringify(item.error)}`);
+            expect(typeof item.detail === 'string' && item.detail.length > 0, `failing node result.detail=${JSON.stringify(item.detail)}`);
+          } else {
+            expect(item.ok === true, `node ${index} should still succeed: ${truncate(JSON.stringify(item))}`);
+          }
+        });
+        expect(fakeOc.counters.prompts.length - promptsMid === 4, `prompts delivered for the 4 healthy sessions, got ${fakeOc.counters.prompts.length - promptsMid}`);
+        const failedState = await invoke('GET', '/state');
+        const failedNode = (failedState.json?.nodes ?? []).find((n) => n.id === nodes[2].id);
+        expect(failedNode?.status === 'error' && typeof failedNode.error === 'string' && failedNode.error.length > 0, `failed node state=${truncate(JSON.stringify(failedNode))}`);
+
+        const stopMixed = await invoke('POST', '/stop-all', { timeoutMs: 15000 });
+        expectStatus(stopMixed, 200, 'POST /stop-all (one failing session)');
+        expect(stopMixed.json?.ok === false, `stop-all ok expected false when one fails, got ${stopMixed.json?.ok}`);
+        ordered(stopMixed.json?.results, 'stop-all mixed');
+        expect(stopMixed.json.results.filter((item) => item.ok === true).length === 4, `stop-all healthy results=${truncate(JSON.stringify(stopMixed.json.results))}`);
+        expect(stopMixed.json.results[2].ok === false && typeof stopMixed.json.results[2].error === 'string', `stop-all failing item=${truncate(JSON.stringify(stopMixed.json.results[2]))}`);
+
+        // Recovery: with the fault removed every node starts again.
+        fakeOc.faults.failSessions.clear();
+        const startOk = await invoke('POST', '/start-all', { timeoutMs: 15000 });
+        expectStatus(startOk, 200, 'POST /start-all after recovery');
+        expect(startOk.json?.ok === true && startOk.json.results.every((item) => item.ok === true), `start-all after recovery=${truncate(JSON.stringify(startOk.json))}`);
+        return `start-all ${startMs}ms (<1200), stop-all ${stopMs}ms (<1200), serial baseline 1500ms; order kept; 1 failing session -> ok=false, 4 others ok, failed item has error+detail; recovers after fault cleared`;
+      } finally {
+        fakeOc.faults.opDelayMs = 0;
+        fakeOc.faults.failSessions.clear();
+        for (const node of nodes) {
+          await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`).catch(() => {});
+          const entry = created.find((c) => c.id === node.id);
+          if (entry) entry.deleted = true;
+          await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`).catch(() => {});
+          fakeOc.sessions.delete(node.sessionId);
+        }
+      }
+    });
+
+    await runCase('13d', 'settings survive a kill + respawn on the same data dir (blueprint.json settings restored); legacy store without settings field -> defaults', async () => {
+      const arrange = await invoke('PATCH', '/settings', {
+        json: {
+          defaultAgent: 'explorer',
+          defaultModel: { providerID: 'fake-provider', id: 'fake-beta' },
+          templates: [{ name: '重启模板', prompt: '重启后还在' }],
+        },
+      });
+      expectStatus(arrange, 200, 'PATCH /settings before restart');
+      const before = (await invoke('GET', '/settings')).json?.settings;
+      expect(before?.defaultAgent === 'explorer' && before?.templates?.length === 1, `settings before restart=${truncate(JSON.stringify(before))}`);
+
+      await stopService();
+      await sleep(200);
+      client.token = `reg-token-restart-settings-${crypto.randomBytes(6).toString('hex')}`;
+      await startService();
+      const after = (await invoke('GET', '/settings')).json?.settings;
+      expect(JSON.stringify(after) === JSON.stringify(before), `settings changed across restart: before=${truncate(JSON.stringify(before))} after=${truncate(JSON.stringify(after))}`);
+
+      // A node created after the restart picks the restored defaults up.
+      const bodiesBefore = fakeOc.counters.sessionCreateBodies.length;
+      const res = await invoke('POST', '/nodes', { json: { title: 'reg-重启后默认节点', prompt: 'x', directory: tmpRoot } });
+      expectStatus(res, 201, 'POST /nodes after restart');
+      const node = res.json?.node;
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      const body = fakeOc.counters.sessionCreateBodies[bodiesBefore];
+      expect(body?.agent === 'explorer' && body?.model?.id === 'fake-beta' && body.model.variant === undefined, `session body after restart=${truncate(JSON.stringify(body))}`);
+      await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`).catch(() => {});
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`).catch(() => {});
+
+      // Legacy / hand-edited store: no settings field, or broken fields -> defaults, nodes untouched.
+      await stopService();
+      await sleep(200);
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      delete store.settings;
+      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
+      client.token = `reg-token-restart-legacy-${crypto.randomBytes(6).toString('hex')}`;
+      await startService();
+      const legacy = (await invoke('GET', '/settings')).json?.settings;
+      expect(
+        legacy?.defaultAgent === 'build' && legacy?.defaultModel === null && Array.isArray(legacy?.templates) && legacy.templates.length === 0,
+        `store without settings should yield defaults, got ${truncate(JSON.stringify(legacy))}`,
+      );
+      const broken = await invoke('PATCH', '/settings', { json: { defaultAgent: 'plan' } });
+      expectStatus(broken, 200, 'PATCH /settings after legacy load');
+      await stopService();
+      await sleep(200);
+      const withBroken = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      withBroken.settings = { defaultAgent: 42, defaultModel: { id: 'no-provider' }, templates: [{ name: 'ok', prompt: 'fine' }, { name: '', prompt: 'x' }, 'junk'] };
+      fs.writeFileSync(storeFile, JSON.stringify(withBroken, null, 2), 'utf8');
+      client.token = `reg-token-restart-broken-${crypto.randomBytes(6).toString('hex')}`;
+      await startService();
+      const tolerated = (await invoke('GET', '/settings')).json?.settings;
+      expect(
+        tolerated?.defaultAgent === 'build' && tolerated?.defaultModel === null && tolerated?.templates?.length === 1 && tolerated.templates[0].name === 'ok',
+        `broken settings should fall back field by field, got ${truncate(JSON.stringify(tolerated))}`,
+      );
+      // The next save writes a well-formed settings block back.
+      const health = await invoke('GET', '/health');
+      expectStatus(health, 200, 'GET /health after tolerant load');
+      const reset = await invoke('PATCH', '/settings', { json: { defaultAgent: 'build', defaultModel: null, templates: [] } });
+      expectStatus(reset, 200, 'PATCH /settings reset at the end');
+      return `settings identical after kill+respawn (explorer / fake-beta / 1 template); new node used them; missing settings -> defaults; broken fields tolerated field by field`;
     });
 
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');

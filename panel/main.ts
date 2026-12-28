@@ -57,6 +57,13 @@ type BpState = { nodes: BpNode[]; liveCount: number; trashCount?: number; inboxC
 /** Trimmed entry from the service's `GET /projects`. */
 type BpProject = { directory: string; name: string; nodeCount: number };
 
+/** Shape of the service's GET/PATCH /settings payload. */
+type BpSettings = {
+  defaultAgent: string;
+  defaultModel: BpModelRef | null;
+  templates: Array<{ name: string; prompt: string }>;
+};
+
 type BpTrashItem = {
   id: string;
   title: string;
@@ -302,6 +309,13 @@ let agentsLoading = false;
 let agentsError: string | null = null;
 let detailAgentSig = '';
 
+// Settings (`GET/PATCH /settings`): default agent/model + prompt templates.
+let settings: BpSettings | null = null;
+/** In-flight GET /settings, shared so concurrent callers await the same request. */
+let settingsLoadPromise: Promise<void> | null = null;
+let settingsBusy = false;
+let settingsError: string | null = null; // inline error bar inside the settings modal
+
 // Live output of the selected node (feature B).
 let liveBody: LiveBody | null = null;
 let liveNodeId: string | null = null;
@@ -393,6 +407,21 @@ let inboxListEl!: HTMLDivElement;
 let inboxCloseBtn!: HTMLButtonElement;
 let inboxErrorEl!: HTMLDivElement;
 
+// Settings modal (top-bar gear button).
+let settingsBtn!: HTMLButtonElement;
+let settingsModalEl!: HTMLDivElement;
+let sAgentSelect!: HTMLSelectElement;
+let sModelSelect!: HTMLSelectElement;
+let sVariantSelect!: HTMLSelectElement;
+let sTemplatesListEl!: HTMLDivElement;
+let sAddTemplateBtn!: HTMLButtonElement;
+let sSaveBtn!: HTMLButtonElement;
+let sCloseBtn!: HTMLButtonElement;
+let sErrorEl!: HTMLDivElement;
+
+// Create-modal prompt template picker.
+let templateSelect!: HTMLSelectElement;
+
 // ---------------------------------------------------------------------------
 // Tiny DOM helpers
 // ---------------------------------------------------------------------------
@@ -449,6 +478,7 @@ function boot(): void {
     void loadModels();
     void loadAgents();
     void loadProjects();
+    void loadSettings();
     if (!isPage) {
       // Sidebar panel: ask the host for a usable height once; the CSS anchors
       // the page to 100vh so whatever height the host grants is filled.
@@ -528,13 +558,16 @@ function buildShell(): void {
   trashBtn.title = '打开回收站';
   inboxBtn = button('收件箱 (0)', 'bp-btn');
   inboxBtn.title = '打开收件箱（所有节点的待处理项）';
+  settingsBtn = button('⚙ 设置', 'bp-btn');
+  settingsBtn.title = '默认节点类型、默认模型与 prompt 模板';
+  settingsBtn.setAttribute('aria-label', '设置');
   liveEl = span('bp-live');
   liveEl.dataset.live = 'false';
   liveDot = span('bp-dot');
   liveDot.dataset.status = 'idle';
   liveCountEl = span('bp-live-count', '0');
   liveEl.append(liveDot, span('bp-live-label', 'LIVE'), liveCountEl);
-  actions.append(projectSelect, newBtn, startAllBtn, stopAllBtn, trashBtn, inboxBtn, liveEl);
+  actions.append(projectSelect, newBtn, startAllBtn, stopAllBtn, trashBtn, inboxBtn, settingsBtn, liveEl);
   top.append(brand, actions);
 
   bannerEl = div('bp-banner');
@@ -735,6 +768,11 @@ function buildShell(): void {
   parentSelect = document.createElement('select');
   parentSelect.className = 'bp-input';
 
+  // Prompt template picker: "no template" + the names saved in settings.
+  templateSelect = document.createElement('select');
+  templateSelect.className = 'bp-input';
+  templateSelect.setAttribute('aria-label', 'prompt 模板');
+
   agentSelect = document.createElement('select');
   agentSelect.className = 'bp-input';
   agentSelect.setAttribute('aria-label', '节点类型（OpenCode agent）');
@@ -758,6 +796,7 @@ function buildShell(): void {
   modal.append(
     modalTitleEl,
     labeledField('名称', titleInput),
+    labeledField('模板', templateSelect),
     labeledField('任务描述', promptInput),
     labeledField('项目目录', dirSelect),
     labeledField('父节点', parentSelect),
@@ -816,7 +855,63 @@ function buildShell(): void {
   inboxModal.append(inboxHead, inboxErrorEl, inboxListEl);
   inboxModalEl.append(inboxModal);
 
-  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl);
+  // --- settings modal (default agent/model + prompt templates)
+  settingsModalEl = div('bp-modal-backdrop');
+  settingsModalEl.hidden = true;
+  const settingsModal = div('bp-modal bp-settings-modal');
+  settingsModal.setAttribute('role', 'dialog');
+  settingsModal.setAttribute('aria-modal', 'true');
+  const sHead = div('bp-trash-head');
+  sHead.append(div('bp-modal-title', '设置'));
+  sCloseBtn = button('×', 'bp-icon-btn');
+  sCloseBtn.title = '关闭设置';
+  sCloseBtn.setAttribute('aria-label', '关闭设置');
+  sHead.append(sCloseBtn);
+
+  sAgentSelect = document.createElement('select');
+  sAgentSelect.className = 'bp-input';
+  sAgentSelect.setAttribute('aria-label', '默认节点类型（OpenCode agent）');
+
+  sModelSelect = document.createElement('select');
+  sModelSelect.className = 'bp-input bp-model-select';
+  sModelSelect.setAttribute('aria-label', '默认模型');
+  sVariantSelect = document.createElement('select');
+  sVariantSelect.className = 'bp-input bp-variant-select';
+  sVariantSelect.setAttribute('aria-label', '默认思考强度');
+  sVariantSelect.disabled = true;
+  const sModelRow = div('bp-detail-model-row');
+  sModelRow.append(sModelSelect, sVariantSelect);
+
+  const sTemplatesBox = div('bp-settings-templates');
+  const sTemplatesHead = div('bp-trash-head');
+  sTemplatesHead.append(div('bp-modal-title bp-settings-subtitle', 'Prompt 模板'));
+  sAddTemplateBtn = button('+ 添加模板', 'bp-btn bp-sm');
+  sTemplatesHead.append(sAddTemplateBtn);
+  sTemplatesListEl = div('bp-settings-template-list');
+  sTemplatesBox.append(
+    sTemplatesHead,
+    div('bp-delete-confirm-hint', '新建节点时可选用模板，把内容填入「任务描述」后再修改。名称最多 80 字，最多 20 条。'),
+    sTemplatesListEl,
+  );
+
+  sErrorEl = div('bp-modal-error');
+  sErrorEl.hidden = true;
+
+  const sActions = div('bp-modal-actions');
+  sSaveBtn = button('保存', 'bp-btn bp-btn-primary');
+  sActions.append(sSaveBtn);
+
+  settingsModal.append(
+    sHead,
+    labeledField('默认节点类型', sAgentSelect),
+    labeledField('默认模型', sModelRow),
+    sTemplatesBox,
+    sErrorEl,
+    sActions,
+  );
+  settingsModalEl.append(settingsModal);
+
+  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl, settingsModalEl);
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
@@ -958,11 +1053,31 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
   dAgentSelect.addEventListener('change', () => void applyDetailAgent());
 
   // --- modal
-  modelSelect.addEventListener('change', () => populateModalVariants());
+  modelSelect.addEventListener('change', () => {
+    modalModelChoice = { key: modelSelect.value, variant: '' };
+    populateModalVariants('');
+  });
+  variantSelect.addEventListener('change', () => {
+    modalModelChoice = { key: modelSelect.value, variant: variantSelect.value };
+  });
+  agentSelect.addEventListener('change', () => {
+    modalAgentChoice = agentSelect.value;
+  });
+  templateSelect.addEventListener('change', applyModalTemplate);
   cancelBtn.addEventListener('click', closeModal);
   submitBtn.addEventListener('click', () => void submitModal());
   modalEl.addEventListener('mousedown', (event) => {
     if (event.target === modalEl) closeModal();
+  });
+
+  // --- settings modal
+  settingsBtn.addEventListener('click', () => void openSettings());
+  sCloseBtn.addEventListener('click', closeSettings);
+  sSaveBtn.addEventListener('click', () => void saveSettings());
+  sAddTemplateBtn.addEventListener('click', addTemplateRow);
+  sModelSelect.addEventListener('change', () => populateSettingsVariants());
+  settingsModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === settingsModalEl) closeSettings();
   });
   titleInput.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
@@ -986,6 +1101,9 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape' && !inboxModalEl.hidden) {
       event.preventDefault();
       closeInbox();
+    } else if (event.key === 'Escape' && !settingsModalEl.hidden) {
+      event.preventDefault();
+      closeSettings();
     }
   });
 }
@@ -1014,7 +1132,7 @@ function setStateError(text: string | null): void {
   renderBanner();
 }
 
-function showNotice(text: string, kind: 'error' | 'warn' = 'error', ms = 6000): void {
+function showNotice(text: string, kind: 'error' | 'warn' | 'ok' = 'error', ms = 6000): void {
   notice = { text, kind };
   renderBanner();
   window.clearTimeout(noticeTimer);
@@ -1807,6 +1925,7 @@ async function loadModels(force = false): Promise<void> {
     modelsLoading = false;
     if (!modalEl.hidden) populateModalModels();
     if (!detailEl.hidden) updateDetail();
+    if (!settingsModalEl.hidden) refreshSettingsSelects();
   }
 }
 
@@ -1877,14 +1996,24 @@ function populateModalDirs(keepSelection = false): void {
 
 // --- create modal ------------------------------------------------------------
 
+/**
+ * What the create modal's model/variant selects are meant to show. Set from
+ * settings when the modal opens (so a saved default model is pre-selected) and
+ * updated by the user's own changes; populateModalModels re-applies it after
+ * the catalogue (re)loads.
+ */
+let modalModelChoice: { key: string; variant: string } = { key: '', variant: '' };
+
 function populateModalModels(): void {
   if (!modelSelect) return;
-  const previous = modelSelect.value;
+  const wanted = modalModelChoice.key;
   modelSelect.replaceChildren();
   const def = document.createElement('option');
   def.value = '';
+  const defaultModel = settings?.defaultModel ?? null;
   if (Array.isArray(models)) {
-    def.textContent = '默认（跟随 OpenCode）';
+    def.textContent = defaultModel ? `默认（${modelShortRef(defaultModel)}）` : '默认（跟随 OpenCode）';
+    def.title = defaultModel ? '使用设置里的默认模型' : '不指定模型，由 OpenCode 决定';
     modelSelect.disabled = false;
     modelSelect.append(def);
     for (const model of models) {
@@ -1894,8 +2023,8 @@ function populateModalModels(): void {
       option.title = `${model.providerID}/${model.id}`;
       modelSelect.append(option);
     }
-    modelSelect.value = previous;
-    if (modelSelect.value !== previous) modelSelect.value = '';
+    modelSelect.value = wanted;
+    if (modelSelect.value !== wanted) modelSelect.value = '';
   } else if (modelsError !== null) {
     // Do not block node creation: it simply falls back to the default model.
     def.textContent = '模型列表加载失败（将使用默认模型）';
@@ -1908,10 +2037,10 @@ function populateModalModels(): void {
     modelSelect.append(def);
     modelSelect.value = '';
   }
-  populateModalVariants();
+  populateModalVariants(modalModelChoice.variant);
 }
 
-function populateModalVariants(): void {
+function populateModalVariants(selected = ''): void {
   if (!variantSelect) return;
   const ref = parseModelRef(modelSelect.value);
   const info = findModel(ref);
@@ -1927,12 +2056,21 @@ function populateModalVariants(): void {
     option.textContent = variant.id;
     variantSelect.append(option);
   }
-  variantSelect.value = '';
+  if (selected && !variants.some((variant) => variant.id === selected)) {
+    // Variant of the configured default the catalogue no longer lists: keep it visible.
+    const option = document.createElement('option');
+    option.value = selected;
+    option.textContent = selected;
+    variantSelect.append(option);
+  }
+  variantSelect.value = selected;
   variantSelect.disabled = !ref || !info || variants.length === 0;
 }
 
+/** Pre-selects the saved default model (or the "default" entry) and its variant. */
 function resetModalModel(): void {
-  modelSelect.value = '';
+  const defaultModel = settings?.defaultModel ?? null;
+  modalModelChoice = { key: defaultModel ? modelKey(defaultModel) : '', variant: defaultModel?.variant ?? '' };
   populateModalModels();
 }
 
@@ -2109,15 +2247,33 @@ async function loadAgents(force = false): Promise<void> {
     agentsLoading = false;
     if (!modalEl.hidden) populateModalAgents();
     if (!detailEl.hidden) updateDetail();
+    if (!settingsModalEl.hidden) refreshSettingsSelects();
   }
 }
 
 // --- create modal ------------------------------------------------------------
 
+/** Agent id the service uses when POST /nodes does not carry one. */
+function configuredDefaultAgent(): string {
+  return settings?.defaultAgent?.trim() || DEFAULT_AGENT_ID;
+}
+
+/**
+ * The create modal's agent choice: null = untouched, follow the configured
+ * default; '' = the user picked the "default" entry (agent omitted from the
+ * request); otherwise the chosen agent id.
+ */
+let modalAgentChoice: string | null = null;
+
 function populateModalAgents(): void {
   if (!agentSelect) return;
-  const previous = agentSelect.value;
   agentSelect.replaceChildren();
+  const defaultAgent = configuredDefaultAgent();
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = `默认（${defaultAgent}）`;
+  def.title = '使用设置里的默认节点类型';
+  agentSelect.append(def);
   if (Array.isArray(agents) && agents.length > 0) {
     agentSelect.disabled = false;
     for (const agent of agents) {
@@ -2127,39 +2283,31 @@ function populateModalAgents(): void {
       option.title = `节点类型（OpenCode agent）：${agent.id}`;
       agentSelect.append(option);
     }
-    // Default to `build`; if OpenCode does not list it, fall back to the first agent.
-    const wanted = previous || DEFAULT_AGENT_ID;
+    // Initial state pre-selects the configured default agent; if OpenCode no
+    // longer lists it, stay on "default" (the service then falls back to `build`).
+    const wanted = modalAgentChoice === null ? defaultAgent : modalAgentChoice;
     agentSelect.value = wanted;
-    if (agentSelect.value !== wanted) {
-      agentSelect.value = DEFAULT_AGENT_ID;
-      if (agentSelect.value !== DEFAULT_AGENT_ID) agentSelect.value = agents[0]?.id ?? '';
-    }
+    if (agentSelect.value !== wanted) agentSelect.value = '';
   } else if (agentsError !== null) {
-    // Do not block node creation: it simply falls back to `build`.
-    const def = document.createElement('option');
-    def.value = DEFAULT_AGENT_ID;
-    def.textContent = 'agent 列表加载失败（将使用 build）';
+    // Do not block node creation: it simply falls back to the default agent.
+    def.textContent = `节点类型列表加载失败（将使用默认 ${defaultAgent}）`;
     agentSelect.disabled = true;
-    agentSelect.append(def);
-    agentSelect.value = DEFAULT_AGENT_ID;
+    agentSelect.value = '';
   } else {
-    const def = document.createElement('option');
-    def.value = DEFAULT_AGENT_ID;
     def.textContent = '加载节点类型中…';
     agentSelect.disabled = true;
-    agentSelect.append(def);
-    agentSelect.value = DEFAULT_AGENT_ID;
+    agentSelect.value = '';
   }
 }
 
 function resetModalAgent(): void {
-  agentSelect.value = DEFAULT_AGENT_ID;
+  modalAgentChoice = null;
   populateModalAgents();
-  agentSelect.value = DEFAULT_AGENT_ID;
 }
 
+/** '' = use the configured default (agent left out of the POST /nodes body). */
 function readModalAgent(): string {
-  return agentSelect.value || DEFAULT_AGENT_ID;
+  return agentSelect.value || '';
 }
 
 // --- detail panel ------------------------------------------------------------
@@ -3315,9 +3463,323 @@ function buildInboxEntry(entry: InboxEntry): HTMLElement {
   return row;
 }
 
+
+// ---------------------------------------------------------------------------
+// Settings (GET/PATCH /settings): default agent/model + prompt templates
+//
+// The form is rebuilt from the service response every time the modal opens;
+// the agent/model catalogues only refresh the selects (never the template
+// rows), so typing there survives a late catalogue load. Save sends the whole
+// form as one PATCH; a rejected patch keeps the modal open with the error.
+// ---------------------------------------------------------------------------
+
+const MAX_TEMPLATES = 20;
+
+function normalizeSettings(raw: unknown): BpSettings {
+  const record = (raw && typeof raw === 'object' ? raw : {}) as Partial<BpSettings>;
+  const model = record.defaultModel && typeof record.defaultModel === 'object' ? record.defaultModel : null;
+  const templates = Array.isArray(record.templates) ? record.templates : [];
+  return {
+    defaultAgent: typeof record.defaultAgent === 'string' && record.defaultAgent ? record.defaultAgent : DEFAULT_AGENT_ID,
+    defaultModel:
+      model && typeof model.providerID === 'string' && typeof model.id === 'string'
+        ? { providerID: model.providerID, id: model.id, ...(model.variant ? { variant: model.variant } : {}) }
+        : null,
+    templates: templates
+      .filter((item) => item && typeof item.name === 'string' && typeof item.prompt === 'string')
+      .map((item) => ({ name: item.name, prompt: item.prompt })),
+  };
+}
+
+function loadSettings(force = false): Promise<void> {
+  if (settingsLoadPromise) return settingsLoadPromise;
+  if (settings && !force) return Promise.resolve();
+  settingsLoadPromise = (async () => {
+    try {
+      const res = await call('GET', '/settings');
+      if (res.status >= 200 && res.status < 300 && res.json && res.json.settings && typeof res.json.settings === 'object') {
+        settings = normalizeSettings(res.json.settings);
+      }
+    } catch {
+      // Keep whatever we had; the settings modal reports when it cannot load.
+    } finally {
+      settingsLoadPromise = null;
+    }
+  })();
+  return settingsLoadPromise;
+}
+
+function renderSettingsError(): void {
+  if (!sErrorEl) return;
+  sErrorEl.hidden = !settingsError;
+  sErrorEl.textContent = settingsError ?? '';
+}
+
+function refreshSettingsButtons(): void {
+  if (!sTemplatesListEl) return;
+  const count = sTemplatesListEl.querySelectorAll('.bp-template-row').length;
+  sAddTemplateBtn.disabled = settingsBusy || count >= MAX_TEMPLATES;
+  sSaveBtn.disabled = settingsBusy;
+  sSaveBtn.textContent = settingsBusy ? '保存中…' : '保存';
+  sCloseBtn.disabled = settingsBusy;
+  for (const control of sTemplatesListEl.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLButtonElement>('input, textarea, button')) {
+    control.disabled = settingsBusy;
+  }
+  sTemplatesListEl.classList.toggle('bp-pending-busy', settingsBusy);
+}
+
+/** Rebuilds the default-agent select, keeping `selected` visible even without a catalogue. */
+function fillSettingsAgentSelect(selected: string): void {
+  sAgentSelect.replaceChildren();
+  const list = Array.isArray(agents) ? agents : null;
+  if (list && list.length > 0) {
+    sAgentSelect.disabled = false;
+    for (const agent of list) {
+      const option = document.createElement('option');
+      option.value = agent.id;
+      option.textContent = agentOptionText(agent);
+      option.title = `节点类型（OpenCode agent）：${agent.id}`;
+      sAgentSelect.append(option);
+    }
+  } else {
+    sAgentSelect.disabled = true;
+  }
+  if (!list || !list.some((agent) => agent.id === selected)) {
+    const option = document.createElement('option');
+    option.value = selected;
+    option.textContent = agentsError !== null && !list ? `${selected}（列表加载失败）` : selected;
+    sAgentSelect.append(option);
+  }
+  sAgentSelect.value = selected;
+}
+
+/** Rebuilds the default-model select: "follow OpenCode" entry + catalogue (or the stored pick when loading). */
+function fillSettingsModelSelect(selected: BpModelRef | null): void {
+  sModelSelect.replaceChildren();
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = '跟随 OpenCode（不设置）';
+  sModelSelect.append(def);
+  const list = Array.isArray(models) ? models : null;
+  if (list) {
+    sModelSelect.disabled = false;
+    for (const model of list) {
+      const option = document.createElement('option');
+      option.value = modelKey(model);
+      option.textContent = modelDisplayName(model);
+      option.title = `${model.providerID}/${model.id}`;
+      sModelSelect.append(option);
+    }
+  } else {
+    sModelSelect.disabled = true;
+    def.textContent = modelsError !== null ? '模型列表加载失败' : '加载模型列表中…';
+  }
+  const wanted = selected ? modelKey(selected) : '';
+  if (selected && !findModel(selected)) {
+    // Keep the stored default visible even when it is missing from the catalogue.
+    const option = document.createElement('option');
+    option.value = wanted;
+    option.textContent = `${selected.providerID} / ${selected.id}`;
+    // Only meaningful once the catalogue is actually loaded (not while it loads).
+    if (Array.isArray(models)) option.title = '这个模型不在当前列表里，新建节点时会回落到 OpenCode 默认模型';
+    sModelSelect.append(option);
+  }
+  sModelSelect.value = wanted;
+  if (sModelSelect.value !== wanted) sModelSelect.value = '';
+  populateSettingsVariants(selected?.variant ?? '');
+}
+
+/** Variant options for the model chosen in the settings modal; keeps an unlisted variant visible. */
+function populateSettingsVariants(selected = ''): void {
+  const ref = parseModelRef(sModelSelect.value);
+  const info = findModel(ref);
+  const variants = info && Array.isArray(info.variants) ? info.variants : [];
+  sVariantSelect.replaceChildren();
+  const def = document.createElement('option');
+  def.value = '';
+  def.textContent = '默认';
+  sVariantSelect.append(def);
+  for (const variant of variants) {
+    const option = document.createElement('option');
+    option.value = variant.id;
+    option.textContent = variant.id;
+    sVariantSelect.append(option);
+  }
+  if (selected && !variants.some((variant) => variant.id === selected)) {
+    const option = document.createElement('option');
+    option.value = selected;
+    option.textContent = selected;
+    sVariantSelect.append(option);
+  }
+  sVariantSelect.value = selected;
+  sVariantSelect.disabled = !ref || !info || (variants.length === 0 && !selected);
+}
+
+function currentSettingsModelSelection(): BpModelRef | null {
+  const ref = parseModelRef(sModelSelect.value);
+  if (!ref) return null;
+  const variant = sVariantSelect.value || undefined;
+  return variant ? { ...ref, variant } : ref;
+}
+
+/** Only the two selects: used when a catalogue finishes loading while the modal is open. */
+function refreshSettingsSelects(): void {
+  fillSettingsAgentSelect(sAgentSelect.value || configuredDefaultAgent());
+  fillSettingsModelSelect(currentSettingsModelSelection());
+}
+
+function buildTemplateRow(name = '', prompt = ''): HTMLElement {
+  const row = div('bp-template-row');
+  const head = div('bp-template-row-head');
+  const nameInput = document.createElement('input');
+  nameInput.type = 'text';
+  nameInput.className = 'bp-input bp-template-name';
+  nameInput.placeholder = '模板名称';
+  nameInput.maxLength = 80;
+  nameInput.autocomplete = 'off';
+  nameInput.value = name;
+  nameInput.setAttribute('aria-label', '模板名称');
+  const removeBtn = button('删除', 'bp-btn bp-btn-danger bp-sm');
+  removeBtn.title = '删除这条模板（保存后生效）';
+  removeBtn.addEventListener('click', () => {
+    row.remove();
+    refreshSettingsButtons();
+  });
+  head.append(nameInput, removeBtn);
+  const promptInput = document.createElement('textarea');
+  promptInput.className = 'bp-textarea bp-template-prompt';
+  promptInput.rows = 3;
+  promptInput.placeholder = '模板内容：选中后原样填入新节点的「任务描述」，仍可修改';
+  promptInput.value = prompt;
+  promptInput.setAttribute('aria-label', '模板内容');
+  row.append(head, promptInput);
+  return row;
+}
+
+function addTemplateRow(): void {
+  sTemplatesListEl.querySelector('.bp-trash-empty')?.remove();
+  const row = buildTemplateRow();
+  sTemplatesListEl.append(row);
+  refreshSettingsButtons();
+  row.querySelector<HTMLInputElement>('.bp-template-name')?.focus();
+}
+
+/** Rebuilds the whole form from the loaded settings (called when the modal opens). */
+function fillSettingsForm(): void {
+  const current = settings ?? { defaultAgent: DEFAULT_AGENT_ID, defaultModel: null, templates: [] };
+  fillSettingsAgentSelect(current.defaultAgent);
+  fillSettingsModelSelect(current.defaultModel);
+  sTemplatesListEl.replaceChildren();
+  if (current.templates.length === 0) {
+    sTemplatesListEl.append(div('bp-trash-empty', '还没有模板。点「添加模板」新建一条。'));
+  } else {
+    for (const template of current.templates) sTemplatesListEl.append(buildTemplateRow(template.name, template.prompt));
+  }
+  refreshSettingsButtons();
+}
+
+async function openSettings(): Promise<void> {
+  settingsError = null;
+  renderSettingsError();
+  settingsModalEl.hidden = false;
+  settingsBusy = true;
+  refreshSettingsButtons();
+  // Always re-read: another window may have saved since the panel booted.
+  await loadSettings(true);
+  settingsBusy = false;
+  if (settingsModalEl.hidden) return;
+  if (!settings) {
+    settingsError = '读取设置失败：服务不可用';
+    renderSettingsError();
+    refreshSettingsButtons();
+    return;
+  }
+  fillSettingsForm();
+  if (!modelsLoaded || modelsError !== null) void loadModels(true);
+  if (!agentsLoaded || agentsError !== null) void loadAgents(true);
+}
+
+function closeSettings(): void {
+  if (settingsBusy) return;
+  settingsModalEl.hidden = true;
+}
+
+function readSettingsForm(): BpSettings {
+  const templates: Array<{ name: string; prompt: string }> = [];
+  for (const row of sTemplatesListEl.querySelectorAll<HTMLElement>('.bp-template-row')) {
+    const name = (row.querySelector<HTMLInputElement>('.bp-template-name')?.value ?? '').trim();
+    const prompt = row.querySelector<HTMLTextAreaElement>('.bp-template-prompt')?.value ?? '';
+    templates.push({ name, prompt });
+  }
+  return {
+    defaultAgent: sAgentSelect.value || configuredDefaultAgent(),
+    defaultModel: currentSettingsModelSelection(),
+    templates,
+  };
+}
+
+async function saveSettings(): Promise<void> {
+  if (settingsBusy) return;
+  const form = readSettingsForm();
+  // Rows the user added but left completely blank are dropped rather than rejected.
+  const templates = form.templates.filter((item) => item.name || item.prompt.trim());
+  if (templates.length > MAX_TEMPLATES) {
+    settingsError = `模板最多 ${MAX_TEMPLATES} 条（当前 ${templates.length} 条）`;
+    renderSettingsError();
+    return;
+  }
+  settingsBusy = true;
+  settingsError = null;
+  renderSettingsError();
+  refreshSettingsButtons();
+  try {
+    const res = await call('PATCH', '/settings', { defaultAgent: form.defaultAgent, defaultModel: form.defaultModel, templates });
+    if (res.status >= 200 && res.status < 300 && res.json?.settings && typeof res.json.settings === 'object') {
+      settings = normalizeSettings(res.json.settings);
+      settingsModalEl.hidden = true;
+      showNotice('设置已保存', 'ok', 3000);
+      return;
+    }
+    settingsError = `保存失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+    renderSettingsError();
+  } catch (error) {
+    settingsError = `保存失败：${describeError(error)}`;
+    renderSettingsError();
+  } finally {
+    settingsBusy = false;
+    refreshSettingsButtons();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Create-node modal
 // ---------------------------------------------------------------------------
+
+/** "No template" + one entry per saved template (value = index; names may repeat). */
+function populateTemplateSelect(): void {
+  templateSelect.replaceChildren();
+  const none = document.createElement('option');
+  none.value = '';
+  none.textContent = '不使用模板';
+  templateSelect.append(none);
+  const templates = settings?.templates ?? [];
+  for (let index = 0; index < templates.length; index += 1) {
+    const option = document.createElement('option');
+    option.value = String(index);
+    option.textContent = templates[index].name;
+    option.title = templates[index].prompt;
+    templateSelect.append(option);
+  }
+  templateSelect.disabled = templates.length === 0;
+  templateSelect.value = '';
+}
+
+/** Fills the task description with the chosen template; the text stays editable. */
+function applyModalTemplate(): void {
+  const template = settings?.templates?.[Number(templateSelect.value)];
+  if (!template) return;
+  promptInput.value = template.prompt;
+}
 
 function openModal(): void {
   resetModalError();
@@ -3329,6 +3791,7 @@ function openModal(): void {
   // 「+ 新建独立节点」 always defaults to 「无（独立节点）」, even when a node is
   // selected on the canvas; the user can still pick another parent by hand.
   parentSelect.value = '';
+  populateTemplateSelect();
   resetModalModel();
   resetModalAgent();
   modalEl.hidden = false;
@@ -3337,6 +3800,16 @@ function openModal(): void {
   // dropdown shows a loading/failed state meanwhile and never blocks creating.
   if (!modelsLoaded || modelsError !== null) void loadModels(true);
   if (!agentsLoaded || agentsError !== null) void loadAgents(true);
+  // Settings drive the pre-selected agent/model: load them if the boot fetch has not finished.
+  if (!settings) {
+    void loadSettings().then(() => {
+      if (modalEl.hidden) return;
+      // Only where the user has not chosen anything yet.
+      if (modalAgentChoice === null) resetModalAgent();
+      if (modalModelChoice.key === '' && modalModelChoice.variant === '') resetModalModel();
+      if (templateSelect.value === '') populateTemplateSelect();
+    });
+  }
 }
 
 function closeModal(): void {
@@ -3388,7 +3861,9 @@ async function submitModal(): Promise<void> {
       parentId: parentSelect.value || null,
       directory: dirSelect.value || directory || DEFAULT_DIR_FALLBACK,
     };
-    payload.agent = readModalAgent();
+    // '' = the "default" entry: leave agent out so the service applies settings.defaultAgent.
+    const agent = readModalAgent();
+    if (agent) payload.agent = agent;
     const chosenModel = readModalModel();
     if (chosenModel) payload.model = chosenModel;
     const res = await call('POST', '/nodes', payload);
