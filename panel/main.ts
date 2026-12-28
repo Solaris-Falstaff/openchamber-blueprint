@@ -2783,7 +2783,8 @@ function syncFlowChrome(): void {
 /** Route switcher bar (bottom-left): one button per task type from /flow. */
 function renderFlowBar(): void {
   if (!flowBarEl) return;
-  const usable = curFlowAvailable();
+  // Route switcher shows only inside the flow view (not on the canvas view).
+  const usable = flowMode();
   flowBarEl.hidden = !usable;
   if (!usable) {
     flowBarSig = '';
