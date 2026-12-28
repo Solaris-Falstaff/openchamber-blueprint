@@ -65,6 +65,33 @@ const NOTE_MAX = 纸条上限;
 const DEFAULT_AGENT = "orchestrator";
 const MAX_TEMPLATES = 20;
 const TEMPLATE_NAME_MAX = 80;
+const PROJECT_NAME_MAX = 80;
+const PROJECT_DESC_MAX = 200;
+const PROJECT_META_KEY = "projectMeta";
+const PROJECT_PARENT_SESSION_KEY = "openchamber父会话";
+const projectMetaMap = new Map;
+function sanitizeProjectMetaEntry(value) {
+  if (!isObj(value))
+    return null;
+  const out = {};
+  if (typeof value.displayName === "string") {
+    const text = value.displayName.trim().slice(0, PROJECT_NAME_MAX);
+    if (text)
+      out.displayName = text;
+  }
+  if (typeof value.description === "string") {
+    const text = value.description.trim().slice(0, PROJECT_DESC_MAX);
+    if (text)
+      out.description = text;
+  }
+  if (value.starred === true)
+    out.starred = true;
+  if (typeof value.lastOpenedAt === "number" && Number.isFinite(value.lastOpenedAt))
+    out.lastOpenedAt = value.lastOpenedAt;
+  if (typeof value.parentSessionId === "string" && value.parentSessionId.trim())
+    out.parentSessionId = value.parentSessionId.trim();
+  return Object.keys(out).length > 0 ? out : null;
+}
 function defaultSettings() {
   return { defaultAgent: DEFAULT_AGENT, defaultModel: null, templates: [] };
 }
@@ -491,11 +518,21 @@ function writeFileAtomic(file, text) {
     } catch {}
   }
 }
+function projectMetaJson() {
+  const out = {};
+  for (const dir of [...projectMetaMap.keys()].sort()) {
+    const entry = sanitizeProjectMetaEntry(projectMetaMap.get(dir));
+    if (entry)
+      out[dir] = entry;
+  }
+  return out;
+}
 function writeBlueprintFile(settings) {
   const payload = {
     version: 1,
     settings,
     directories: [...knownRoots].sort(),
+    [PROJECT_META_KEY]: projectMetaJson(),
     nodes: [],
     trash: [],
     proposals: [],
@@ -519,6 +556,15 @@ function ensureRootsLoaded() {
     for (const dir of raw.directories) {
       if (typeof dir === "string" && dir.trim())
         knownRoots.add(path.resolve(dir));
+    }
+  }
+  if (raw && isObj(raw[PROJECT_META_KEY])) {
+    for (const [dir, value] of Object.entries(raw[PROJECT_META_KEY])) {
+      if (!dir.trim())
+        continue;
+      const entry = sanitizeProjectMetaEntry(value);
+      if (entry)
+        projectMetaMap.set(path.resolve(dir), entry);
     }
   }
 }
@@ -1632,6 +1678,71 @@ function extractCreatedSessionId(created) {
   const sessionId = data?.data?.id ?? data?.id;
   return typeof sessionId === "string" && sessionId ? sessionId : null;
 }
+function setProjectMetaParentSession(root, sessionId) {
+  const resolved = path.resolve(root);
+  const current = projectMetaMap.get(resolved) ?? {};
+  if (current.parentSessionId === sessionId)
+    return;
+  projectMetaMap.set(resolved, { ...current, parentSessionId: sessionId });
+  try {
+    writeBlueprintFile(loadSettings());
+  } catch (error) {
+    console.warn(`[blueprint] projectMeta 父会话没写进 blueprint.json: ${messageOf(error)}`);
+  }
+}
+async function parentSessionAlive(sessionId) {
+  try {
+    await ocRequest("GET", `/api/session/${encodeURIComponent(sessionId)}`);
+    return true;
+  } catch (error) {
+    if (error instanceof OcError) {
+      const match = /返回 (\d{3}):/.exec(error.message);
+      if (match && Number(match[1]) === 404)
+        return false;
+    }
+    return true;
+  }
+}
+async function ensureProjectParentSession(root) {
+  const resolved = path.resolve(root || DEFAULT_DIRECTORY);
+  registerRoot(resolved);
+  const db = openOrCreateRootDb(resolved);
+  let stored = "";
+  try {
+    stored = String(项目信息(db, PROJECT_PARENT_SESSION_KEY) ?? "").trim();
+  } catch {
+    stored = "";
+  }
+  if (!stored) {
+    const meta = projectMetaMap.get(resolved);
+    if (meta && typeof meta.parentSessionId === "string" && meta.parentSessionId.trim())
+      stored = meta.parentSessionId.trim();
+  }
+  if (stored && await parentSessionAlive(stored)) {
+    try {
+      if (String(项目信息(db, PROJECT_PARENT_SESSION_KEY) ?? "").trim() !== stored)
+        记项目信息(db, PROJECT_PARENT_SESSION_KEY, stored);
+    } catch {}
+    return stored;
+  }
+  const body = {
+    title: `Blueprint · ${directoryBasename(resolved)}`,
+    location: { directory: resolved },
+    agent: "build"
+  };
+  const created = await ocRequest("POST", "/api/session", body);
+  const sid = extractCreatedSessionId(created);
+  if (!sid) {
+    throw new OcError("opencode-bad-response", 502, `创建项目父会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
+  }
+  try {
+    记项目信息(db, PROJECT_PARENT_SESSION_KEY, sid);
+  } catch (error) {
+    console.warn(`[blueprint] 父会话没记到 ${resolved}: ${messageOf(error)}`);
+  }
+  setProjectMetaParentSession(resolved, sid);
+  return sid;
+}
 const ocSessionApi = {
   活着的(会话) {
     return 会话 ? ocAgentOf(String(会话)) : undefined;
@@ -1650,10 +1761,11 @@ const ocSessionApi = {
     const 节 = db ? 节点Of(db, 编号) : null;
     if (!节)
       throw new Error(`没有节点 ${编号}`);
+    const parentSessionId = await ensureProjectParentSession(root);
     const body = {
       title: 节.名字,
       agent: agentOf(节),
-      location: { directory: publicDirectoryOf(db, 编号) || root }
+      parentID: parentSessionId
     };
     const ocModel = kernelModelToApi(opts.模型);
     if (ocModel)
@@ -2953,17 +3065,166 @@ async function handlePatchSettings(req, res) {
   saveSettings(next);
   sendJson(res, 200, { settings: next });
 }
-function handleProjects(res, url) {
+function projectCounts() {
   const counts = new Map;
   for (const loc of activeLocations()) {
-    const dir = publicDirectoryOf(loc.db, loc.编号) ?? DEFAULT_DIRECTORY;
+    const dir = path.resolve(publicDirectoryOf(loc.db, loc.编号) ?? DEFAULT_DIRECTORY);
     counts.set(dir, (counts.get(dir) ?? 0) + 1);
   }
+  return counts;
+}
+function projectMetaOf(directory) {
+  return projectMetaMap.get(path.resolve(directory)) ?? {};
+}
+function projectOut(directory, nodeCount) {
+  const dir = path.resolve(directory);
+  const name = directoryBasename(dir);
+  const meta = projectMetaOf(dir);
+  const out = {
+    directory: dir,
+    name,
+    displayName: meta.displayName || name,
+    description: meta.description || "",
+    starred: meta.starred === true,
+    nodeCount
+  };
+  if (typeof meta.lastOpenedAt === "number" && Number.isFinite(meta.lastOpenedAt))
+    out.lastOpenedAt = meta.lastOpenedAt;
+  return out;
+}
+function projectDirectoryKnown(directory) {
+  const resolved = path.resolve(directory);
+  if (knownRoots.has(resolved))
+    return true;
+  return projectCounts().has(resolved);
+}
+function handleProjects(res, url) {
+  const counts = projectCounts();
   const current = (url.searchParams.get("current") ?? "").trim();
-  if (current)
-    counts.set(current, counts.get(current) ?? 0);
-  const projects = [...counts.entries()].map(([directory, nodeCount]) => ({ directory, name: directoryBasename(directory), nodeCount })).sort((a, b) => b.nodeCount - a.nodeCount || (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0));
+  if (current) {
+    const resolved = path.resolve(current);
+    counts.set(resolved, counts.get(resolved) ?? 0);
+  }
+  for (const root of knownRoots) {
+    if (!counts.has(root) && projectMetaMap.get(root)?.starred === true)
+      counts.set(root, 0);
+  }
+  const projects = [...counts.entries()].map(([directory, nodeCount]) => projectOut(directory, nodeCount)).sort((a, b) => Number(b.starred) - Number(a.starred) || (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0) || b.nodeCount - a.nodeCount || (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0));
   sendJson(res, 200, { projects });
+}
+async function handlePatchProject(req, res) {
+  const body = await readJsonBody(req);
+  const dirRaw = (textField(body, "directory") ?? "").trim();
+  if (!dirRaw)
+    throw new HttpError(400, "invalid-directory", "缺少 directory");
+  const resolved = path.resolve(dirRaw);
+  if (!projectDirectoryKnown(resolved)) {
+    throw new HttpError(400, "invalid-directory", `未知的项目目录: ${dirRaw}`);
+  }
+  const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
+  if (!has("displayName") && !has("description") && !has("starred") && !has("touch")) {
+    throw new HttpError(400, "invalid-project-patch", "至少提供 displayName / description / starred / touch 之一");
+  }
+  const next = { ...projectMetaOf(resolved) };
+  if (has("displayName")) {
+    const raw = body.displayName;
+    if (raw === null || raw === "")
+      delete next.displayName;
+    else if (typeof raw !== "string")
+      throw new HttpError(400, "invalid-display-name", "displayName 必须是字符串或 null");
+    else {
+      const text = raw.trim();
+      if (text.length > PROJECT_NAME_MAX)
+        throw new HttpError(400, "invalid-display-name", `displayName 不能超过 ${PROJECT_NAME_MAX} 字符`);
+      if (text)
+        next.displayName = text;
+      else
+        delete next.displayName;
+    }
+  }
+  if (has("description")) {
+    const raw = body.description;
+    if (raw === null || raw === "")
+      delete next.description;
+    else if (typeof raw !== "string")
+      throw new HttpError(400, "invalid-description", "description 必须是字符串或 null");
+    else {
+      const text = raw.trim();
+      if (text.length > PROJECT_DESC_MAX)
+        throw new HttpError(400, "invalid-description", `description 不能超过 ${PROJECT_DESC_MAX} 字符`);
+      if (text)
+        next.description = text;
+      else
+        delete next.description;
+    }
+  }
+  if (has("starred")) {
+    if (typeof body.starred !== "boolean")
+      throw new HttpError(400, "invalid-starred", "starred 必须是布尔值");
+    if (body.starred)
+      next.starred = true;
+    else
+      delete next.starred;
+  }
+  if (has("touch") && body.touch !== undefined && body.touch !== false) {
+    next.lastOpenedAt = Date.now();
+  }
+  const sanitized = sanitizeProjectMetaEntry(next);
+  if (sanitized)
+    projectMetaMap.set(resolved, sanitized);
+  else
+    projectMetaMap.delete(resolved);
+  if (!knownRoots.has(resolved))
+    knownRoots.add(resolved);
+  writeBlueprintFile(loadSettings());
+  sendJson(res, 200, { ok: true, project: projectOut(resolved, projectCounts().get(resolved) ?? 0) });
+}
+function softDeleteNode(root, db, 编号) {
+  const 节 = 节点Of(db, 编号);
+  if (!节)
+    return null;
+  const sid = 节.会话 ? String(节.会话) : null;
+  const parent = 节.上一层 ?? null;
+  let children = [];
+  try {
+    children = 归属子节点(db, 编号).filter((n) => !n.隐藏);
+  } catch {
+    children = [];
+  }
+  for (const child of children) {
+    try {
+      挪节点(db, child.编号, { 上一层: parent, 谁: 你 });
+    } catch (error) {
+      console.warn(`[blueprint] 子节点 ${child.编号} 没挪出来: ${messageOf(error)}`);
+    }
+  }
+  try {
+    删节点(db, 编号, { 谁: 你, 回收: true });
+  } catch (error) {
+    throw new HttpError(404, "node-not-found", messageOf(error));
+  }
+  if (sid && !locateBySession(sid))
+    dropSessionState(sid);
+  return sid;
+}
+async function handleDeleteProject(req, res, url) {
+  const body = await readJsonBody(req);
+  const dirRaw = ((textField(body, "directory") ?? "") || url.searchParams.get("directory") || "").trim();
+  if (!dirRaw)
+    throw new HttpError(400, "invalid-directory", "缺少 directory");
+  const resolved = path.resolve(dirRaw);
+  if (!projectDirectoryKnown(resolved)) {
+    throw new HttpError(400, "invalid-directory", `未知的项目目录: ${dirRaw}`);
+  }
+  const targets = activeLocations().filter((loc) => path.resolve(publicDirectoryOf(loc.db, loc.编号) ?? DEFAULT_DIRECTORY) === resolved).map((loc) => ({ root: loc.root, db: loc.db, 编号: loc.编号 }));
+  let removed = 0;
+  for (const target of targets) {
+    if (!节点Of(target.db, target.编号))
+      continue;
+    softDeleteNode(target.root, target.db, target.编号);
+    removed += 1;
+  }
+  sendJson(res, 200, { ok: true, removed });
 }
 async function handleState(res) {
   const locs = activeLocations();
@@ -3047,7 +3308,8 @@ async function handleCreateNode(req, res) {
     agent = await validateAgent(rawAgent, directory);
   }
   记已知外部类型(agent);
-  const sessionBody = { title, agent, location: { directory } };
+  const parentSessionId = await ensureProjectParentSession(root);
+  const sessionBody = { title, agent, parentID: parentSessionId };
   if (model)
     sessionBody.model = model;
   const created = await ocRequest("POST", "/api/session", sessionBody);
@@ -3239,30 +3501,10 @@ async function handleDeleteNode(req, res, id, url) {
   const body = await readJsonBody(req);
   const deleteSession = deleteSessionFlag(url, body);
   const loc = findNodeLoc(id);
-  const { db, 编号 } = loc;
-  const 节 = 节点Of(db, 编号);
-  const sid = 节?.会话 ? String(节.会话) : null;
-  const parent = 节?.上一层 ?? null;
-  let children = [];
-  try {
-    children = 归属子节点(db, 编号).filter((n) => !n.隐藏);
-  } catch {
-    children = [];
-  }
-  for (const child of children) {
-    try {
-      挪节点(db, child.编号, { 上一层: parent, 谁: 你 });
-    } catch (error) {
-      console.warn(`[blueprint] 子节点 ${child.编号} 没挪出来: ${messageOf(error)}`);
-    }
-  }
-  try {
-    删节点(db, 编号, { 谁: 你, 回收: true });
-  } catch (error) {
-    throw new HttpError(404, "node-not-found", messageOf(error));
-  }
-  if (sid && !locateBySession(sid))
-    dropSessionState(sid);
+  const { root, db, 编号 } = loc;
+  if (!节点Of(db, 编号))
+    throw new HttpError(404, "node-not-found", `节点不存在: ${id}`);
+  const sid = softDeleteNode(root, db, 编号);
   const payload = { ok: true, trashed: true };
   if (deleteSession && sid)
     await applySessionDelete(payload, sid);
@@ -3964,6 +4206,7 @@ async function handleProposalConfirm(res, id) {
     记项目信息(db, `openchamber提示词:${编号}`, "");
     记项目信息(db, `openchamber目录:${编号}`, root);
   }
+  const parentSessionId = 新们.length > 0 ? await ensureProjectParentSession(root) : "";
   for (const item of 新们) {
     const 编号 = String(item.编号);
     const 项 = kernelItems.find((x) => x.键 === item.键) || {};
@@ -3972,7 +4215,7 @@ async function handleProposalConfirm(res, id) {
     const body = {
       title: item.名字 || 编号,
       agent: type === "普通" || type === "专家" ? DEFAULT_AGENT : type,
-      location: { directory: root }
+      parentID: parentSessionId
     };
     const created = await ocRequest("POST", "/api/session", body);
     const sid = extractCreatedSessionId(created);
@@ -4301,9 +4544,24 @@ async function route(req, res) {
     return;
   }
   if (pathname === "/projects") {
-    if (method !== "GET")
-      return sendError(res, 405, "method-not-allowed", `${method} /projects`);
-    handleProjects(res, url);
+    if (method === "GET") {
+      handleProjects(res, url);
+      return;
+    }
+    if (method === "PATCH") {
+      await handlePatchProject(req, res);
+      return;
+    }
+    if (method === "DELETE") {
+      await handleDeleteProject(req, res, url);
+      return;
+    }
+    return sendError(res, 405, "method-not-allowed", `${method} /projects`);
+  }
+  if (pathname === "/projects/delete") {
+    if (method !== "POST")
+      return sendError(res, 405, "method-not-allowed", `${method} /projects/delete`);
+    await handleDeleteProject(req, res, url);
     return;
   }
   if (pathname === "/project-memory") {

@@ -404,6 +404,8 @@ function startFakeOpencode() {
         title: typeof body?.title === 'string' ? body.title : '',
         model: body?.model ?? null,
         agent: typeof body?.agent === 'string' ? body.agent : null,
+        parentID: typeof body?.parentID === 'string' ? body.parentID : null,
+        location: body?.location ?? null,
         messages: [],
       });
       return send(200, { data: { id } });
@@ -2819,7 +2821,11 @@ async function runStandalone() {
         expect(node?.id && node?.sessionId, `${label}: response malformed: ${preview(res)}`);
         created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
         made.push(node);
-        return { node, body: fakeOc.counters.sessionCreateBodies[bodiesBefore] };
+        // A brand-new directory first creates its project parent session (no parentID);
+        // the node's own session is the body carrying parentID.
+        const newBodies = fakeOc.counters.sessionCreateBodies.slice(bodiesBefore);
+        const nodeBody = newBodies.find((b) => b && typeof b === 'object' && Object.prototype.hasOwnProperty.call(b, 'parentID')) ?? newBodies[newBodies.length - 1];
+        return { node, body: nodeBody };
       };
       try {
         // 1) nothing passed -> settings defaults for both agent and model
@@ -3250,9 +3256,10 @@ async function runStandalone() {
       );
       expect(cNode.description === '做丙', `child description=${cNode.description}`);
       const createBody = fakeOc.counters.sessionCreateBodies[fakeOc.counters.sessionCreateBodies.length - 1];
+      const projectParentSid = kernelInfo(dir, 'openchamber父会话');
       expect(
-        createBody?.title === '子丙' && createBody?.agent === 'plan' && createBody?.location?.directory === dir,
-        `child OpenCode session body=${truncate(JSON.stringify(createBody))}`,
+        createBody?.title === '子丙' && createBody?.agent === 'plan' && createBody?.parentID === projectParentSid && !('location' in createBody),
+        `child OpenCode session body=${truncate(JSON.stringify(createBody))} parent=${projectParentSid}`,
       );
       expect(fakeOc.counters.prompts.length === promptsAfterConfirm, 'creating a child must not start it (no prompt)');
       const divFile = path.join(dir, '.blueprint', '分工表.md');
@@ -4811,6 +4818,217 @@ async function runStandalone() {
       } finally {
         delete fakeOc.faults.modelEmptyByDirectory[fallbackDir];
       }
+    });
+
+    await runCase('16a', 'project meta: GET /projects carries displayName/description/starred; PATCH validates + persists to blueprint.json; DELETE /projects soft-deletes nodes into trash without deleting sessions/meta; restore brings project back', async () => {
+      const dirA = path.join(tmpRoot, 'projectMetaDirA');
+      const dirB = path.join(tmpRoot, 'projectMetaDirB');
+      const dirC = path.join(tmpRoot, 'projectMetaDirC');
+      const dirD = path.join(tmpRoot, 'projectMetaDirD');
+      for (const d of [dirA, dirB, dirC, dirD]) fs.mkdirSync(d, { recursive: true });
+      const fetchProjects = async (query = '') => {
+        const res = await invoke('GET', `/projects${query}`);
+        expectStatus(res, 200, `GET /projects${query}`);
+        expect(Array.isArray(res.json?.projects), `projects is not an array: ${preview(res)}`);
+        return res.json.projects;
+      };
+      const baseName = (d) => path.basename(d);
+      const nodeA = await createInDir('reg-meta-A', dirA);
+      const nodeB = await createInDir('reg-meta-B', dirB);
+      const nodeC = await createInDir('reg-meta-C', dirC);
+      let projects = await fetchProjects();
+      const pA0 = projects.find((p) => p.directory === path.resolve(dirA));
+      expect(
+        pA0 && pA0.name === baseName(dirA) && pA0.displayName === baseName(dirA) && pA0.description === '' && pA0.starred === false && pA0.nodeCount === 1,
+        `default project fields mismatch: ${truncate(JSON.stringify(pA0))}`,
+      );
+
+      // PATCH displayName / description / starred / touch
+      const patchA = await invoke('PATCH', '/projects', { json: { directory: dirA, displayName: '项目 A 改名', description: '这是 A 的描述', starred: true, touch: true } });
+      expectStatus(patchA, 200, 'PATCH /projects A');
+      expect(patchA.json?.ok === true && patchA.json?.project?.displayName === '项目 A 改名' && patchA.json?.project?.description === '这是 A 的描述' && patchA.json?.project?.starred === true && typeof patchA.json?.project?.lastOpenedAt === 'number', `patch response=${truncate(JSON.stringify(patchA.json))}`);
+      projects = await fetchProjects();
+      const pA1 = projects.find((p) => p.directory === path.resolve(dirA));
+      expect(pA1 && pA1.displayName === '项目 A 改名' && pA1.description === '这是 A 的描述' && pA1.starred === true, `GET after patch=${truncate(JSON.stringify(pA1))}`);
+
+      // Invalid PATCH requests -> 400 and unchanged
+      const unknownDir = await invoke('PATCH', '/projects', { json: { directory: path.join(tmpRoot, 'no-such-project'), displayName: 'x' } });
+      expectStatus(unknownDir, 400, 'PATCH unknown project');
+      expect(unknownDir.json?.error === 'invalid-directory', `unknown project error=${unknownDir.json?.error}`);
+      const emptyPatch = await invoke('PATCH', '/projects', { json: { directory: dirA } });
+      expectStatus(emptyPatch, 400, 'PATCH /projects without fields');
+      const longName = await invoke('PATCH', '/projects', { json: { directory: dirA, displayName: '名'.repeat(81) } });
+      expectStatus(longName, 400, 'PATCH displayName too long');
+      expect(longName.json?.error === 'invalid-display-name', `long displayName error=${longName.json?.error}`);
+      const longDesc = await invoke('PATCH', '/projects', { json: { directory: dirA, description: '述'.repeat(201) } });
+      expectStatus(longDesc, 400, 'PATCH description too long');
+      expect(longDesc.json?.error === 'invalid-description', `long description error=${longDesc.json?.error}`);
+      const badStar = await invoke('PATCH', '/projects', { json: { directory: dirA, starred: 'yes' } });
+      expectStatus(badStar, 400, 'PATCH starred non-boolean');
+      expect(badStar.json?.error === 'invalid-starred', `bad starred error=${badStar.json?.error}`);
+      const afterBad = (await fetchProjects()).find((p) => p.directory === path.resolve(dirA));
+      expect(afterBad && afterBad.displayName === '项目 A 改名' && afterBad.description === '这是 A 的描述' && afterBad.starred === true, `invalid patches changed meta: ${truncate(JSON.stringify(afterBad))}`);
+
+      // Starred project B (after soft-deleting its only node) stays listed with 0 nodes; starred sorts first.
+      const delB = await invoke('DELETE', `/nodes/${encodeURIComponent(nodeB.id)}`);
+      expectStatus(delB, 200, 'soft delete B node');
+      const bEntry = created.find((c) => c.id === nodeB.id);
+      if (bEntry) bEntry.deleted = true;
+      projects = await fetchProjects();
+      expect(!projects.some((p) => p.directory === path.resolve(dirB)), 'empty unstarred project should not be listed');
+      const starB = await invoke('PATCH', '/projects', { json: { directory: dirB, starred: true, touch: true } });
+      expectStatus(starB, 200, 'PATCH star empty project B');
+      projects = await fetchProjects();
+      const pB = projects.find((p) => p.directory === path.resolve(dirB));
+      expect(pB && pB.starred === true && pB.nodeCount === 0, `starred empty project B=${truncate(JSON.stringify(pB))}`);
+      const firstUnstarred = projects.findIndex((p) => !p.starred);
+      expect(firstUnstarred > 0 && projects.slice(0, firstUnstarred).every((p) => p.starred), `starred projects should come first: ${truncate(JSON.stringify(projects.map((p) => [p.name, p.starred])))}`);
+
+      // Persisted in blueprint.json projectMeta and across a kill + respawn.
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      const metaA = stored.projectMeta?.[path.resolve(dirA)];
+      const metaB = stored.projectMeta?.[path.resolve(dirB)];
+      expect(metaA && metaA.displayName === '项目 A 改名' && metaA.description === '这是 A 的描述' && metaA.starred === true, `blueprint.json projectMeta A=${truncate(JSON.stringify(metaA))}`);
+      expect(metaB && metaB.starred === true && typeof metaB.lastOpenedAt === 'number', `blueprint.json projectMeta B=${truncate(JSON.stringify(metaB))}`);
+      expect(Array.isArray(stored.nodes) && stored.nodes.length === 0, 'blueprint.json should keep nodes empty');
+      await stopService();
+      await sleep(200);
+      client.token = `reg-token-meta-restart-${crypto.randomBytes(6).toString('hex')}`;
+      await startService();
+      projects = await fetchProjects();
+      const pA2 = projects.find((p) => p.directory === path.resolve(dirA));
+      const pB2 = projects.find((p) => p.directory === path.resolve(dirB));
+      expect(pA2 && pA2.displayName === '项目 A 改名' && pA2.description === '这是 A 的描述' && pA2.starred === true, `after restart A=${truncate(JSON.stringify(pA2))}`);
+      expect(pB2 && pB2.starred === true && pB2.nodeCount === 0, `after restart B=${truncate(JSON.stringify(pB2))}`);
+
+      // DELETE /projects on D (2 nodes parent+child): soft deletes all into trash, keeps sessions, keeps projectMeta.
+      const parentD = await createInDir('reg-meta-D-parent', dirD);
+      const childD = await createInDir('reg-meta-D-child', dirD, 'x', { parentId: parentD.id });
+      await invoke('PATCH', '/projects', { json: { directory: dirD, description: '删除后仍保留', displayName: 'D 项目' } });
+      const sessionDeletesBefore = fakeOc.counters.sessionDeletes.length;
+      const delP = await invoke('DELETE', '/projects', { json: { directory: dirD } });
+      expectStatus(delP, 200, 'DELETE /projects D');
+      expect(delP.json?.ok === true && delP.json?.removed === 2, `DELETE /projects body=${preview(delP)}`);
+      expect(fakeOc.counters.sessionDeletes.length === sessionDeletesBefore, 'DELETE /projects must not delete OpenCode sessions');
+      expect(fakeOc.sessions.has(parentD.sessionId) && fakeOc.sessions.has(childD.sessionId), 'node sessions should survive DELETE /projects');
+      projects = await fetchProjects();
+      expect(!projects.some((p) => p.directory === path.resolve(dirD)), 'deleted project should not be listed');
+      const stateD = await invoke('GET', '/state');
+      expect(!(stateD.json?.nodes ?? []).some((n) => n.directory === path.resolve(dirD)), 'deleted project nodes still in /state');
+      const trashD = await invoke('GET', '/trash');
+      const trashedD = (trashD.json?.items ?? []).filter((it) => it.id === parentD.id || it.id === childD.id);
+      expect(trashedD.length === 2, `trash should hold both project nodes: ${truncate(JSON.stringify((trashD.json?.items ?? []).map((it) => it.id)))}`);
+      const storeAfter = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(storeAfter.projectMeta?.[path.resolve(dirD)]?.description === '删除后仍保留', 'DELETE /projects must keep projectMeta');
+      // Restore one node -> project comes back in /projects.
+      const restoreD = await invoke('POST', `/trash/${encodeURIComponent(parentD.id)}/restore`);
+      expectStatus(restoreD, 200, 'restore restored project node');
+      projects = await fetchProjects();
+      const pD = projects.find((p) => p.directory === path.resolve(dirD));
+      expect(pD && pD.nodeCount === 1 && pD.displayName === 'D 项目' && pD.description === '删除后仍保留', `restored project=${truncate(JSON.stringify(pD))}`);
+
+      // Invalid DELETE /projects -> 400
+      const delBad = await invoke('DELETE', '/projects', { json: { directory: path.join(tmpRoot, 'no-such-delete') } });
+      expectStatus(delBad, 400, 'DELETE unknown project');
+
+      // Cleanup: purge D nodes, restore+delete B node; reset A/C meta stars.
+      for (const item of (await invoke('GET', '/trash')).json?.items ?? []) {
+        if ([parentD.id, childD.id, nodeB.id].includes(item.id)) await invoke('DELETE', `/trash/${encodeURIComponent(item.id)}`).catch(() => {});
+      }
+      for (const n of [nodeA, nodeC]) {
+        await invoke('DELETE', `/nodes/${encodeURIComponent(n.id)}`).catch(() => {});
+        await invoke('DELETE', `/trash/${encodeURIComponent(n.id)}`).catch(() => {});
+        const e = created.find((c) => c.id === n.id);
+        if (e) e.deleted = true;
+      }
+      const resetA = await invoke('PATCH', '/projects', { json: { directory: dirA, displayName: null, description: '', starred: false } });
+      expectStatus(resetA, 200, 'PATCH /projects reset A');
+      const resetB = await invoke('PATCH', '/projects', { json: { directory: dirB, starred: false } });
+      expectStatus(resetB, 200, 'PATCH /projects reset B');
+      return 'GET fields + PATCH rename/desc/star/touch persisted across restart; 400 invalid/dir/long/type; starred empty project listed + sorted first; DELETE /projects removed 2 -> trash, sessions+meta kept, restore brings project back';
+    });
+
+    await runCase('16b', 'project parent session: lazy per-directory parent (Blueprint · <dir>, location, agent build), node sessions carry parentID, reuse per directory, new version session also folds under it, external 404 recreates parent', async () => {
+      await waitSseClient();
+      const dirP = path.join(tmpRoot, 'parentSessP');
+      const dirQ = path.join(tmpRoot, 'parentSessQ');
+      fs.mkdirSync(dirP, { recursive: true });
+      fs.mkdirSync(dirQ, { recursive: true });
+      const parentBodies = (dir) => fakeOc.counters.sessionCreateBodies.filter((b) => b?.title === `Blueprint · ${path.basename(dir)}` && b?.agent === 'build');
+      const bodiesSince = (before) => fakeOc.counters.sessionCreateBodies.slice(before);
+
+      // First node in dirP: parent session first, then the node session under it.
+      let before = fakeOc.counters.sessionCreateBodies.length;
+      const node1 = await createInDir('reg-父会话-P1', dirP);
+      const created1 = bodiesSince(before);
+      expect(created1.length === 2, `first node in a new dir should create parent + node sessions, got ${truncate(JSON.stringify(created1))}`);
+      const parentBodyP = created1[0];
+      expect(
+        parentBodyP?.title === `Blueprint · ${path.basename(dirP)}` && parentBodyP?.agent === 'build' && parentBodyP?.location?.directory === path.resolve(dirP) && !('parentID' in parentBodyP),
+        `parent session body=${truncate(JSON.stringify(parentBodyP))}`,
+      );
+      const parentP = kernelInfo(dirP, 'openchamber父会话');
+      expect(typeof parentP === 'string' && parentP.length > 0, `kernel 项目信息 openchamber父会话 missing: ${parentP}`);
+      expect(fakeOc.sessions.get(parentP)?.agent === 'build' && fakeOc.sessions.get(parentP)?.title === `Blueprint · ${path.basename(dirP)}`, `fake parent session=${truncate(JSON.stringify(fakeOc.sessions.get(parentP)))}`);
+      const nodeBody1 = created1[1];
+      expect(
+        nodeBody1?.title === 'reg-父会话-P1' && nodeBody1?.agent === 'orchestrator' && nodeBody1?.parentID === parentP && !('location' in nodeBody1),
+        `node1 session body=${truncate(JSON.stringify(nodeBody1))}`,
+      );
+      expect(fakeOc.sessions.get(node1.sessionId)?.parentID === parentP, 'fake node1 session parentID mismatch');
+      const storeMeta = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8')).projectMeta?.[path.resolve(dirP)];
+      expect(storeMeta?.parentSessionId === parentP, `blueprint.json projectMeta parentSessionId=${truncate(JSON.stringify(storeMeta))}`);
+
+      // Second node in same dir: reuses the parent (only the node session is created), parentID is the same.
+      before = fakeOc.counters.sessionCreateBodies.length;
+      const node2 = await createInDir('reg-父会话-P2', dirP);
+      const created2 = bodiesSince(before);
+      expect(created2.length === 1, `second node in same dir should reuse parent session, got ${truncate(JSON.stringify(created2))}`);
+      expect(created2[0]?.title === 'reg-父会话-P2' && created2[0]?.parentID === parentP, `node2 session body=${truncate(JSON.stringify(created2[0]))}`);
+      expect(parentBodies(dirP).length === 1, `parent session for dirP must be created once, got ${parentBodies(dirP).length}`);
+
+      // Another directory gets its own independent parent session.
+      before = fakeOc.counters.sessionCreateBodies.length;
+      const nodeQ = await createInDir('reg-父会话-Q1', dirQ);
+      const createdQ = bodiesSince(before);
+      expect(createdQ.length === 2, `new dir Q should create its own parent + node sessions, got ${truncate(JSON.stringify(createdQ))}`);
+      const parentQ = kernelInfo(dirQ, 'openchamber父会话');
+      expect(parentQ && parentQ !== parentP, `dir Q parent=${parentQ} should differ from dirP parent=${parentP}`);
+      expect(createdQ[0]?.title === `Blueprint · ${path.basename(dirQ)}` && createdQ[0]?.location?.directory === path.resolve(dirQ), `dir Q parent body=${truncate(JSON.stringify(createdQ[0]))}`);
+      expect(createdQ[1]?.parentID === parentQ && createdQ[1]?.title === 'reg-父会话-Q1', `dir Q node body=${truncate(JSON.stringify(createdQ[1]))}`);
+
+      // New version session (pointer cleared then start) also hangs under the same parent session.
+      const slot = await invoke('POST', `/nodes/${encodeURIComponent(node1.id)}/versions`);
+      expectStatus(slot, 200, 'clear session pointer for new version');
+      before = fakeOc.counters.sessionCreateBodies.length;
+      const start = await invoke('POST', `/nodes/${encodeURIComponent(node1.id)}/start`);
+      expectStatus(start, 200, 'start new version');
+      const createdV = bodiesSince(before);
+      expect(createdV.length === 1, `new version start should create exactly 1 node session (parent reused), got ${truncate(JSON.stringify(createdV))}`);
+      expect(createdV[0]?.title === 'reg-父会话-P1' && createdV[0]?.parentID === parentP && !('location' in createdV[0]), `new version session body=${truncate(JSON.stringify(createdV[0]))}`);
+      const stV = await invoke('GET', '/state');
+      const nV = (stV.json?.nodes ?? []).find((n) => n.id === node1.id);
+      expect(nV?.sessionId && nV.sessionId !== node1.sessionId && fakeOc.sessions.get(nV.sessionId)?.parentID === parentP, `state after new version=${truncate(JSON.stringify(nV))}`);
+
+      // Parent deleted externally (GET /api/session/{id} -> 404): next node recreates it and updates the stored id.
+      fakeOc.sessions.delete(parentP);
+      before = fakeOc.counters.sessionCreateBodies.length;
+      const node3 = await createInDir('reg-父会话-P3', dirP);
+      const recreated = bodiesSince(before);
+      expect(recreated.length === 2, `after parent 404, expected new parent + node sessions, got ${truncate(JSON.stringify(recreated))}`);
+      const newParentP = kernelInfo(dirP, 'openchamber父会话');
+      expect(newParentP && newParentP !== parentP && fakeOc.sessions.has(newParentP), `recreated parent id=${newParentP} (old=${parentP})`);
+      expect(recreated[0]?.title === `Blueprint · ${path.basename(dirP)}` && recreated[0]?.location?.directory === path.resolve(dirP) && !('parentID' in recreated[0]), `recreated parent body=${truncate(JSON.stringify(recreated[0]))}`);
+      expect(recreated[1]?.title === 'reg-父会话-P3' && recreated[1]?.parentID === newParentP, `node3 session body=${truncate(JSON.stringify(recreated[1]))}`);
+      const storeMeta2 = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8')).projectMeta?.[path.resolve(dirP)];
+      expect(storeMeta2?.parentSessionId === newParentP, `blueprint.json parentSessionId not updated: ${truncate(JSON.stringify(storeMeta2))}`);
+
+      // Old sessions are not modified; cleanup our nodes.
+      for (const n of [node1, node2, node3, nodeQ]) {
+        await removeNodePermanently(n);
+      }
+      return `parent first (location, build) -> node parentID=${parentP}; dirP reused for 2nd node + new version session; dirQ own parent ${parentQ}; external 404 -> recreated ${newParentP} + stored updated`;
     });
 
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');

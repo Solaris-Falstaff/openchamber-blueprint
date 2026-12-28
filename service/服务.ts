@@ -109,6 +109,39 @@ type BlueprintSettings = {
 const MAX_TEMPLATES = 20;
 const TEMPLATE_NAME_MAX = 80;
 
+/** Per-project metadata kept in blueprint.json (`projectMeta[directory]`). */
+type ProjectMeta = {
+  displayName?: string;
+  description?: string;
+  starred?: boolean;
+  lastOpenedAt?: number;
+  /** OpenCode parent session grouping this project's node sessions (optional fallback copy). */
+  parentSessionId?: string;
+};
+
+const PROJECT_NAME_MAX = 80;
+const PROJECT_DESC_MAX = 200;
+const PROJECT_META_KEY = 'projectMeta';
+const PROJECT_PARENT_SESSION_KEY = 'openchamber父会话';
+const projectMetaMap = new Map<string, ProjectMeta>();
+
+function sanitizeProjectMetaEntry(value: unknown): ProjectMeta | null {
+  if (!isObj(value)) return null;
+  const out: ProjectMeta = {};
+  if (typeof value.displayName === 'string') {
+    const text = value.displayName.trim().slice(0, PROJECT_NAME_MAX);
+    if (text) out.displayName = text;
+  }
+  if (typeof value.description === 'string') {
+    const text = value.description.trim().slice(0, PROJECT_DESC_MAX);
+    if (text) out.description = text;
+  }
+  if (value.starred === true) out.starred = true;
+  if (typeof value.lastOpenedAt === 'number' && Number.isFinite(value.lastOpenedAt)) out.lastOpenedAt = value.lastOpenedAt;
+  if (typeof value.parentSessionId === 'string' && value.parentSessionId.trim()) out.parentSessionId = value.parentSessionId.trim();
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function defaultSettings(): BlueprintSettings {
   return { defaultAgent: DEFAULT_AGENT, defaultModel: null, templates: [] };
 }
@@ -721,11 +754,21 @@ function writeFileAtomic(file: string, text: string): void {
   }
 }
 
+function projectMetaJson(): Record<string, ProjectMeta> {
+  const out: Record<string, ProjectMeta> = {};
+  for (const dir of [...projectMetaMap.keys()].sort()) {
+    const entry = sanitizeProjectMetaEntry(projectMetaMap.get(dir));
+    if (entry) out[dir] = entry;
+  }
+  return out;
+}
+
 function writeBlueprintFile(settings: BlueprintSettings): void {
   const payload = {
     version: 1,
     settings,
     directories: [...knownRoots].sort(),
+    [PROJECT_META_KEY]: projectMetaJson(),
     nodes: [],
     trash: [],
     proposals: [],
@@ -750,6 +793,13 @@ function ensureRootsLoaded(): void {
   if (raw && Array.isArray(raw.directories)) {
     for (const dir of raw.directories) {
       if (typeof dir === 'string' && dir.trim()) knownRoots.add(path.resolve(dir));
+    }
+  }
+  if (raw && isObj(raw[PROJECT_META_KEY])) {
+    for (const [dir, value] of Object.entries(raw[PROJECT_META_KEY] as Record<string, unknown>)) {
+      if (!dir.trim()) continue;
+      const entry = sanitizeProjectMetaEntry(value);
+      if (entry) projectMetaMap.set(path.resolve(dir), entry);
     }
   }
 }
@@ -1815,6 +1865,72 @@ function extractCreatedSessionId(created: unknown): string | null {
   return typeof sessionId === 'string' && sessionId ? sessionId : null;
 }
 
+function setProjectMetaParentSession(root: string, sessionId: string): void {
+  const resolved = path.resolve(root);
+  const current = projectMetaMap.get(resolved) ?? {};
+  if (current.parentSessionId === sessionId) return;
+  projectMetaMap.set(resolved, { ...current, parentSessionId: sessionId });
+  try {
+    writeBlueprintFile(loadSettings());
+  } catch (error) {
+    console.warn(`[blueprint] projectMeta 父会话没写进 blueprint.json: ${messageOf(error)}`);
+  }
+}
+
+/** True when the parent session still exists; 404 means it was deleted externally. */
+async function parentSessionAlive(sessionId: string): Promise<boolean> {
+  try {
+    await ocRequest('GET', `/api/session/${encodeURIComponent(sessionId)}`);
+    return true;
+  } catch (error) {
+    if (error instanceof OcError) {
+      // ocRequest wraps upstream non-2xx as 502 with the upstream status in the message.
+      const match = /返回 (\d{3}):/.exec(error.message);
+      if (match && Number(match[1]) === 404) return false;
+    }
+    // Unreachable / transient errors should not spawn duplicate parent sessions.
+    return true;
+  }
+}
+
+/**
+ * Each project directory lazily gets one OpenChamber parent session
+ * (`Blueprint · <目录名>`); every node session created afterwards hangs under it
+ * (POST /api/session { parentID }) so the OpenChamber sidebar folds them.
+ * Stored in `<dir>/系统文档/信息.db` 项目信息 `openchamber父会话` and mirrored in
+ * blueprint.json projectMeta[dir].parentSessionId.
+ */
+async function ensureProjectParentSession(root: string): Promise<string> {
+  const resolved = path.resolve(root || DEFAULT_DIRECTORY);
+  registerRoot(resolved);
+  const db = openOrCreateRootDb(resolved);
+  let stored = '';
+  try { stored = String(项目信息(db, PROJECT_PARENT_SESSION_KEY) ?? '').trim(); } catch { stored = ''; }
+  if (!stored) {
+    const meta = projectMetaMap.get(resolved);
+    if (meta && typeof meta.parentSessionId === 'string' && meta.parentSessionId.trim()) stored = meta.parentSessionId.trim();
+  }
+  if (stored && (await parentSessionAlive(stored))) {
+    try {
+      if (String(项目信息(db, PROJECT_PARENT_SESSION_KEY) ?? '').trim() !== stored) 记项目信息(db, PROJECT_PARENT_SESSION_KEY, stored);
+    } catch { /* ignore */ }
+    return stored;
+  }
+  const body = {
+    title: `Blueprint · ${directoryBasename(resolved)}`,
+    location: { directory: resolved },
+    agent: 'build',
+  };
+  const created = await ocRequest('POST', '/api/session', body);
+  const sid = extractCreatedSessionId(created);
+  if (!sid) {
+    throw new OcError('opencode-bad-response', 502, `创建项目父会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
+  }
+  try { 记项目信息(db, PROJECT_PARENT_SESSION_KEY, sid); } catch (error) { console.warn(`[blueprint] 父会话没记到 ${resolved}: ${messageOf(error)}`); }
+  setProjectMetaParentSession(resolved, sid);
+  return sid;
+}
+
 const ocSessionApi = {
   活着的(会话: any) {
     return 会话 ? ocAgentOf(String(会话)) : undefined;
@@ -1832,10 +1948,11 @@ const ocSessionApi = {
     const 编号 = String(opts.编号 ?? '');
     const 节: any = db ? 节点Of(db, 编号) : null;
     if (!节) throw new Error(`没有节点 ${编号}`);
+    const parentSessionId = await ensureProjectParentSession(root);
     const body: Record<string, unknown> = {
       title: 节.名字,
       agent: agentOf(节),
-      location: { directory: publicDirectoryOf(db, 编号) || root },
+      parentID: parentSessionId,
     };
     const ocModel = kernelModelToApi(opts.模型);
     if (ocModel) body.model = ocModel;
@@ -3198,20 +3315,162 @@ async function handlePatchSettings(req: http.IncomingMessage, res: http.ServerRe
   sendJson(res, 200, { settings: next });
 }
 
-type ProjectInfoOut = { directory: string; name: string; nodeCount: number };
+type ProjectInfoOut = {
+  directory: string;
+  name: string;
+  displayName: string;
+  description: string;
+  starred: boolean;
+  nodeCount: number;
+  lastOpenedAt?: number;
+};
 
-function handleProjects(res: http.ServerResponse, url: URL): void {
+function projectCounts(): Map<string, number> {
   const counts = new Map<string, number>();
   for (const loc of activeLocations()) {
-    const dir = publicDirectoryOf(loc.db, loc.编号) ?? DEFAULT_DIRECTORY;
+    const dir = path.resolve(publicDirectoryOf(loc.db, loc.编号) ?? DEFAULT_DIRECTORY);
     counts.set(dir, (counts.get(dir) ?? 0) + 1);
   }
+  return counts;
+}
+
+function projectMetaOf(directory: string): ProjectMeta {
+  return projectMetaMap.get(path.resolve(directory)) ?? {};
+}
+
+function projectOut(directory: string, nodeCount: number): ProjectInfoOut {
+  const dir = path.resolve(directory);
+  const name = directoryBasename(dir);
+  const meta = projectMetaOf(dir);
+  const out: ProjectInfoOut = {
+    directory: dir,
+    name,
+    displayName: meta.displayName || name,
+    description: meta.description || '',
+    starred: meta.starred === true,
+    nodeCount,
+  };
+  if (typeof meta.lastOpenedAt === 'number' && Number.isFinite(meta.lastOpenedAt)) out.lastOpenedAt = meta.lastOpenedAt;
+  return out;
+}
+
+function projectDirectoryKnown(directory: string): boolean {
+  const resolved = path.resolve(directory);
+  if (knownRoots.has(resolved)) return true;
+  return projectCounts().has(resolved);
+}
+
+function handleProjects(res: http.ServerResponse, url: URL): void {
+  const counts = projectCounts();
   const current = (url.searchParams.get('current') ?? '').trim();
-  if (current) counts.set(current, counts.get(current) ?? 0);
+  if (current) {
+    const resolved = path.resolve(current);
+    counts.set(resolved, counts.get(resolved) ?? 0);
+  }
+  // Starred registered projects stay listed even with zero active nodes.
+  for (const root of knownRoots) {
+    if (!counts.has(root) && projectMetaMap.get(root)?.starred === true) counts.set(root, 0);
+  }
   const projects: ProjectInfoOut[] = [...counts.entries()]
-    .map(([directory, nodeCount]) => ({ directory, name: directoryBasename(directory), nodeCount }))
-    .sort((a, b) => b.nodeCount - a.nodeCount || (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0));
+    .map(([directory, nodeCount]) => projectOut(directory, nodeCount))
+    .sort(
+      (a, b) =>
+        Number(b.starred) - Number(a.starred) ||
+        (b.lastOpenedAt ?? 0) - (a.lastOpenedAt ?? 0) ||
+        b.nodeCount - a.nodeCount ||
+        (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0),
+    );
   sendJson(res, 200, { projects });
+}
+
+async function handlePatchProject(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const body = await readJsonBody(req);
+  const dirRaw = (textField(body, 'directory') ?? '').trim();
+  if (!dirRaw) throw new HttpError(400, 'invalid-directory', '缺少 directory');
+  const resolved = path.resolve(dirRaw);
+  if (!projectDirectoryKnown(resolved)) {
+    throw new HttpError(400, 'invalid-directory', `未知的项目目录: ${dirRaw}`);
+  }
+  const has = (key: string): boolean => Object.prototype.hasOwnProperty.call(body, key);
+  if (!has('displayName') && !has('description') && !has('starred') && !has('touch')) {
+    throw new HttpError(400, 'invalid-project-patch', '至少提供 displayName / description / starred / touch 之一');
+  }
+  const next: ProjectMeta = { ...projectMetaOf(resolved) };
+  if (has('displayName')) {
+    const raw = body.displayName;
+    if (raw === null || raw === '') delete next.displayName;
+    else if (typeof raw !== 'string') throw new HttpError(400, 'invalid-display-name', 'displayName 必须是字符串或 null');
+    else {
+      const text = raw.trim();
+      if (text.length > PROJECT_NAME_MAX) throw new HttpError(400, 'invalid-display-name', `displayName 不能超过 ${PROJECT_NAME_MAX} 字符`);
+      if (text) next.displayName = text;
+      else delete next.displayName;
+    }
+  }
+  if (has('description')) {
+    const raw = body.description;
+    if (raw === null || raw === '') delete next.description;
+    else if (typeof raw !== 'string') throw new HttpError(400, 'invalid-description', 'description 必须是字符串或 null');
+    else {
+      const text = raw.trim();
+      if (text.length > PROJECT_DESC_MAX) throw new HttpError(400, 'invalid-description', `description 不能超过 ${PROJECT_DESC_MAX} 字符`);
+      if (text) next.description = text;
+      else delete next.description;
+    }
+  }
+  if (has('starred')) {
+    if (typeof body.starred !== 'boolean') throw new HttpError(400, 'invalid-starred', 'starred 必须是布尔值');
+    if (body.starred) next.starred = true;
+    else delete next.starred;
+  }
+  if (has('touch') && body.touch !== undefined && body.touch !== false) {
+    next.lastOpenedAt = Date.now();
+  }
+  const sanitized = sanitizeProjectMetaEntry(next);
+  if (sanitized) projectMetaMap.set(resolved, sanitized);
+  else projectMetaMap.delete(resolved);
+  if (!knownRoots.has(resolved)) knownRoots.add(resolved);
+  writeBlueprintFile(loadSettings());
+  sendJson(res, 200, { ok: true, project: projectOut(resolved, projectCounts().get(resolved) ?? 0) });
+}
+
+/** Soft-deletes one kernel node into the recycle bin (shared by DELETE /nodes and DELETE /projects). */
+function softDeleteNode(root: string, db: Db, 编号: string): string | null {
+  const 节: any = 节点Of(db, 编号);
+  if (!节) return null;
+  const sid = 节.会话 ? String(节.会话) : null;
+  const parent = 节.上一层 ?? null;
+  // 现有接口只软删这一个节点：先把子节点挪到上一层（内核 删节点 默认连后面一起删）。
+  let children: any[] = [];
+  try { children = 归属子节点(db, 编号).filter((n: any) => !n.隐藏); } catch { children = []; }
+  for (const child of children) {
+    try { 挪节点(db, child.编号, { 上一层: parent, 谁: 你 }); }
+    catch (error) { console.warn(`[blueprint] 子节点 ${child.编号} 没挪出来: ${messageOf(error)}`); }
+  }
+  try { 删节点(db, 编号, { 谁: 你, 回收: true }); }
+  catch (error) { throw new HttpError(404, 'node-not-found', messageOf(error)); }
+  if (sid && !locateBySession(sid)) dropSessionState(sid);
+  return sid;
+}
+
+async function handleDeleteProject(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
+  const body = await readJsonBody(req);
+  const dirRaw = ((textField(body, 'directory') ?? '') || url.searchParams.get('directory') || '').trim();
+  if (!dirRaw) throw new HttpError(400, 'invalid-directory', '缺少 directory');
+  const resolved = path.resolve(dirRaw);
+  if (!projectDirectoryKnown(resolved)) {
+    throw new HttpError(400, 'invalid-directory', `未知的项目目录: ${dirRaw}`);
+  }
+  const targets = activeLocations()
+    .filter((loc) => path.resolve(publicDirectoryOf(loc.db, loc.编号) ?? DEFAULT_DIRECTORY) === resolved)
+    .map((loc) => ({ root: loc.root, db: loc.db, 编号: loc.编号 }));
+  let removed = 0;
+  for (const target of targets) {
+    if (!节点Of(target.db, target.编号)) continue;
+    softDeleteNode(target.root, target.db, target.编号);
+    removed += 1;
+  }
+  sendJson(res, 200, { ok: true, removed });
 }
 
 async function handleState(res: http.ServerResponse): Promise<void> {
@@ -3296,7 +3555,8 @@ async function handleCreateNode(req: http.IncomingMessage, res: http.ServerRespo
   }
   记已知外部类型(agent);
 
-  const sessionBody: Record<string, unknown> = { title, agent, location: { directory } };
+  const parentSessionId = await ensureProjectParentSession(root);
+  const sessionBody: Record<string, unknown> = { title, agent, parentID: parentSessionId };
   if (model) sessionBody.model = model;
   const created = await ocRequest('POST', '/api/session', sessionBody);
   const sessionId = extractCreatedSessionId(created);
@@ -3464,20 +3724,9 @@ async function handleDeleteNode(req: http.IncomingMessage, res: http.ServerRespo
   const body = await readJsonBody(req);
   const deleteSession = deleteSessionFlag(url, body);
   const loc = findNodeLoc(id);
-  const { db, 编号 } = loc;
-  const 节: any = 节点Of(db, 编号);
-  const sid = 节?.会话 ? String(节.会话) : null;
-  const parent = 节?.上一层 ?? null;
-  // 现有接口只软删这一个节点：先把子节点挪到上一层（内核 删节点 默认连后面一起删）。
-  let children: any[] = [];
-  try { children = 归属子节点(db, 编号).filter((n: any) => !n.隐藏); } catch { children = []; }
-  for (const child of children) {
-    try { 挪节点(db, child.编号, { 上一层: parent, 谁: 你 }); }
-    catch (error) { console.warn(`[blueprint] 子节点 ${child.编号} 没挪出来: ${messageOf(error)}`); }
-  }
-  try { 删节点(db, 编号, { 谁: 你, 回收: true }); }
-  catch (error) { throw new HttpError(404, 'node-not-found', messageOf(error)); }
-  if (sid && !locateBySession(sid)) dropSessionState(sid);
+  const { root, db, 编号 } = loc;
+  if (!节点Of(db, 编号)) throw new HttpError(404, 'node-not-found', `节点不存在: ${id}`);
+  const sid = softDeleteNode(root, db, 编号);
   const payload: Record<string, unknown> = { ok: true, trashed: true };
   if (deleteSession && sid) await applySessionDelete(payload, sid);
   sendJson(res, 200, payload);
@@ -4182,7 +4431,8 @@ async function handleProposalConfirm(res: http.ServerResponse, id: string): Prom
     记项目信息(db, `openchamber提示词:${编号}`, '');
     记项目信息(db, `openchamber目录:${编号}`, root);
   }
-  // Each new node gets its OpenCode session (not started).
+  // Each new node gets its OpenCode session (not started), folded under the project parent session.
+  const parentSessionId = 新们.length > 0 ? await ensureProjectParentSession(root) : '';
   for (const item of 新们) {
     const 编号 = String(item.编号);
     const 项 = kernelItems.find((x: any) => x.键 === item.键) || {};
@@ -4191,7 +4441,7 @@ async function handleProposalConfirm(res: http.ServerResponse, id: string): Prom
     const body = {
       title: item.名字 || 编号,
       agent: type === '普通' || type === '专家' ? DEFAULT_AGENT : type,
-      location: { directory: root },
+      parentID: parentSessionId,
     };
     const created = await ocRequest('POST', '/api/session', body);
     const sid = extractCreatedSessionId(created);
@@ -4512,8 +4762,24 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
   }
 
   if (pathname === '/projects') {
-    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /projects`);
-    handleProjects(res, url);
+    if (method === 'GET') {
+      handleProjects(res, url);
+      return;
+    }
+    if (method === 'PATCH') {
+      await handlePatchProject(req, res);
+      return;
+    }
+    if (method === 'DELETE') {
+      await handleDeleteProject(req, res, url);
+      return;
+    }
+    return sendError(res, 405, 'method-not-allowed', `${method} /projects`);
+  }
+
+  if (pathname === '/projects/delete') {
+    if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} /projects/delete`);
+    await handleDeleteProject(req, res, url);
     return;
   }
 

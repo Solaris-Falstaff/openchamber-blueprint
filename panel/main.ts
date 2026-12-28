@@ -136,7 +136,15 @@ type BpReceipt = {
 };
 
 /** Trimmed entry from the service's `GET /projects`. */
-type BpProject = { directory: string; name: string; nodeCount: number };
+type BpProject = {
+  directory: string;
+  name: string;
+  displayName?: string;
+  description?: string;
+  starred?: boolean;
+  nodeCount: number;
+  lastOpenedAt?: number;
+};
 
 /** Shape of the service's GET/PATCH /settings payload. */
 type BpSettings = {
@@ -306,6 +314,30 @@ const ICON_MARK =
 const ICON_MARKED =
   '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 14V2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/><path d="M4 3h8l-2 3 2 3H4Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="miter"/></svg>';
 
+// Toolbar / sidebar / detail icons (thin black line icons, original Blueprint look).
+const ICON_PROJECTS =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2 4h4l1.3 1.5H14v7.5H2Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/><path d="M2 6.2h12" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>';
+const ICON_LAYOUT =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2" y="2.5" width="4" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="2.5" width="5" height="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="9" width="5" height="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
+const ICON_INBOX =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2 9.5 4 3h8l2 6.5V13H2Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/><path d="M2 9.5h3.5l.8 1.7h3.4l.8-1.7H14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/></svg>';
+const ICON_PROPOSAL =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 2.5h9v11h-9Z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+const ICON_BRIEF =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 2.5h6l2.5 2.5v8.5H4Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/><path d="M10 2.5V5h2.5M6 8h4M6 10.5h4" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+const ICON_GEAR =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/></svg>';
+const ICON_EDIT =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 13l.5-2.7L10.8 3l2.2 2.2-7.3 7.3L3 13ZM9.8 4l2.2 2.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/></svg>';
+const ICON_STAR =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.2l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.6l-3.6 1.9.7-4.1-3-2.9 4.1-.6Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="miter"/></svg>';
+const ICON_STAR_ON =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 2.2l1.8 3.7 4.1.6-3 2.9.7 4.1L8 11.6l-3.6 1.9.7-4.1-3-2.9 4.1-.6Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="miter"/></svg>';
+const ICON_SEND =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 13V3M4 7l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
+const ICON_CLOSE =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>';
+
 // Version stack geometry (ported from original 版本叠.js).
 const VS_REVEAL = 3;
 const VS_STRIP_HEIGHT = 54;
@@ -336,7 +368,27 @@ let projectFilter = '';
 let projects: BpProject[] | null = null;
 let projectsError: string | null = null;
 let projectsLoading = false;
-let projectSelectSig = '';
+let projectSelectSig = ''; // kept as the sidebar render signature
+let sidebarOpen = true;
+let sidebarExpanded = false;
+let sidebarSignature = '';
+const SIDEBAR_PROJECT_LIMIT = 5;
+const SIDEBAR_OPEN_KEY = 'bp-sidebar-open';
+
+// Pending confirmation rail (left floating card on the canvas).
+const RAIL_DISMISS_KEY = 'bp-rail-dismissed';
+const dismissedRail = new Set<string>();
+let railSignature = '';
+
+// Sidebar modals: project meta edit, new prompt template, shared confirm dialog.
+let projectEditDir = '';
+let projectEditError: string | null = null;
+let templateModalError: string | null = null;
+let templateModalBusy = false;
+let confirmAction: (() => Promise<void>) | null = null;
+let confirmBusy = false;
+let confirmError: string | null = null;
+let modalTemplateIndex: number | null = null;
 
 let ticking = false;
 let nodesSignature = '';
@@ -544,12 +596,42 @@ let liveDot!: HTMLSpanElement;
 let liveCountEl!: HTMLSpanElement;
 let bannerEl!: HTMLDivElement;
 let newBtn!: HTMLButtonElement;
-let projectSelect!: HTMLSelectElement;
 let startAllBtn!: HTMLButtonElement;
 let stopAllBtn!: HTMLButtonElement;
+let layoutBtn!: HTMLButtonElement;
 let trashBtn!: HTMLButtonElement;
+let sidebarEl!: HTMLDivElement;
+let sidebarListEl!: HTMLDivElement;
+let sidebarTemplatesEl!: HTMLDivElement;
+let sidebarMoreEl!: HTMLButtonElement;
+let logoBtn!: HTMLButtonElement;
+let projectToggleBtn!: HTMLButtonElement;
+let railEl!: HTMLDivElement;
+let railYourEl!: HTMLSpanElement;
+let railConfirmEl!: HTMLSpanElement;
+let railListEl!: HTMLDivElement;
+let projectEditModalEl!: HTMLDivElement;
+let projectEditTitleEl!: HTMLDivElement;
+let projectEditNameInput!: HTMLInputElement;
+let projectEditDescInput!: HTMLTextAreaElement;
+let projectEditErrEl!: HTMLDivElement;
+let projectEditSaveBtn!: HTMLButtonElement;
+let projectEditCancelBtn!: HTMLButtonElement;
+let templateModalEl!: HTMLDivElement;
+let templateNameInput!: HTMLInputElement;
+let templatePromptInput!: HTMLTextAreaElement;
+let templateErrEl!: HTMLDivElement;
+let templateSaveBtn!: HTMLButtonElement;
+let templateCancelBtn!: HTMLButtonElement;
+let confirmModalEl!: HTMLDivElement;
+let confirmTitleEl!: HTMLDivElement;
+let confirmTextEl!: HTMLDivElement;
+let confirmErrEl!: HTMLDivElement;
+let confirmOkBtn!: HTMLButtonElement;
+let confirmCancelBtn!: HTMLButtonElement;
 let detailEl!: HTMLElement;
 let dDot!: HTMLSpanElement;
+let dNum!: HTMLSpanElement;
 let dTitle!: HTMLHeadingElement;
 let dStatus!: HTMLDivElement;
 let dProjectText!: HTMLDivElement;
@@ -695,6 +777,21 @@ function button(label: string, className: string): HTMLButtonElement {
   return node;
 }
 
+function iconLabelButton(iconHtml: string, label: string, className: string): HTMLButtonElement {
+  const btn = button('', className);
+  btn.innerHTML = `<span class="bp-ic" aria-hidden="true">${iconHtml}</span><span class="bp-btn-label"></span>`;
+  const labelEl = btn.querySelector<HTMLElement>('.bp-btn-label');
+  if (labelEl) labelEl.textContent = label;
+  return btn;
+}
+
+/** Updates the text of a button built by iconLabelButton() without losing its icon. */
+function setBtnLabel(btn: HTMLButtonElement, label: string): void {
+  const labelEl = btn.querySelector<HTMLElement>('.bp-btn-label');
+  if (labelEl) labelEl.textContent = label;
+  else btn.textContent = label;
+}
+
 function labeledField(label: string, control: HTMLElement): HTMLLabelElement {
   const field = document.createElement('label');
   field.className = 'bp-field';
@@ -709,6 +806,7 @@ function labeledField(label: string, control: HTMLElement): HTMLLabelElement {
 // ---------------------------------------------------------------------------
 
 function boot(): void {
+  loadDismissedRail();
   host.onDirectory((dir) => {
     directory = dir;
   });
@@ -789,28 +887,34 @@ function buildShell(): void {
 
   shellEl = div('bp-root');
 
-  // --- top bar
-  const top = div('bp-top');
-  const brand = div('bp-brand');
-  brand.append(span('bp-brand-mark'), span('bp-brand-title', 'Blueprint'));
+  // --- floating canvas toolbar (white icon+label buttons over the canvas)
+  const top = div('bp-top bp-float-top');
+  logoBtn = button('', 'bp-logo');
+  logoBtn.innerHTML = '<span class="bp-logo-b">B</span>';
+  logoBtn.title = '展开 / 收起项目侧栏';
+  logoBtn.setAttribute('aria-label', '展开或收起项目侧栏');
+  projectToggleBtn = iconLabelButton(ICON_PROJECTS, '项目列表', 'bp-float-btn bp-project-toggle');
+  projectToggleBtn.title = '展开 / 收起项目侧栏';
   const actions = div('bp-actions');
-  projectSelect = document.createElement('select');
-  projectSelect.className = 'bp-input bp-project-select';
-  projectSelect.setAttribute('aria-label', '按项目筛选画布');
-  projectSelect.title = '按项目筛选画布节点';
-  newBtn = button('+ 新建独立节点', 'bp-btn bp-btn-primary');
-  briefBtn = button('项目 brief', 'bp-btn');
+  newBtn = iconLabelButton(ICON_ADD, '新建独立节点', 'bp-btn bp-btn-primary bp-tool');
+  newBtn.title = '新建独立节点';
+  briefBtn = iconLabelButton(ICON_BRIEF, '项目 brief', 'bp-btn bp-tool');
   briefBtn.title = '编辑项目的目标、成果和规则（写入 .blueprint/项目记忆.md，节点开场会自动带上）';
   briefBtn.setAttribute('aria-label', '项目 brief');
-  startAllBtn = button('全部启动', 'bp-btn');
-  stopAllBtn = button('全部停止', 'bp-btn');
-  trashBtn = button('回收站 (0)', 'bp-btn');
+  startAllBtn = iconLabelButton(ICON_START, '全部启动', 'bp-btn bp-tool');
+  startAllBtn.title = '启动当前可见的全部节点';
+  stopAllBtn = iconLabelButton(ICON_STOP, '全部停止', 'bp-btn bp-tool');
+  stopAllBtn.title = '停止当前可见的全部节点';
+  layoutBtn = iconLabelButton(ICON_LAYOUT, '横排', 'bp-btn bp-tool');
+  layoutBtn.title = '清除手动拖动的位置，恢复自动树形横排布局';
+  layoutBtn.setAttribute('aria-label', '自动横排布局');
+  trashBtn = iconLabelButton(ICON_DELETE, '回收站 (0)', 'bp-btn bp-tool');
   trashBtn.title = '打开回收站';
-  proposalsBtn = button('方案 (0)', 'bp-btn');
+  proposalsBtn = iconLabelButton(ICON_PROPOSAL, '方案 (0)', 'bp-btn bp-tool');
   proposalsBtn.title = '打开待确认方案（提案节点提出的新建 / 修改 / 删除）';
-  inboxBtn = button('收件箱 (0)', 'bp-btn');
+  inboxBtn = iconLabelButton(ICON_INBOX, '收件箱 (0)', 'bp-btn bp-tool');
   inboxBtn.title = '打开收件箱（待处理的权限/表单与节点收件）';
-  settingsBtn = button('⚙ 设置', 'bp-btn');
+  settingsBtn = iconLabelButton(ICON_GEAR, '设置', 'bp-btn bp-tool');
   settingsBtn.title = '默认节点类型、默认模型与 prompt 模板';
   settingsBtn.setAttribute('aria-label', '设置');
   liveEl = span('bp-live');
@@ -819,14 +923,38 @@ function buildShell(): void {
   liveDot.dataset.status = 'idle';
   liveCountEl = span('bp-live-count', '0');
   liveEl.append(liveDot, span('bp-live-label', 'LIVE'), liveCountEl);
-  actions.append(projectSelect, newBtn, briefBtn, startAllBtn, stopAllBtn, proposalsBtn, trashBtn, inboxBtn, settingsBtn, liveEl);
-  top.append(brand, actions);
+  actions.append(newBtn, startAllBtn, stopAllBtn, layoutBtn, proposalsBtn, trashBtn, inboxBtn, briefBtn, settingsBtn, liveEl);
+  top.append(logoBtn, projectToggleBtn, actions);
 
   bannerEl = div('bp-banner');
   bannerEl.hidden = true;
 
-  // --- body
+  // --- body: project sidebar | detail panel | full-screen canvas
   const body = div('bp-body');
+  try {
+    if (localStorage.getItem(SIDEBAR_OPEN_KEY) === '0') sidebarOpen = false;
+  } catch {
+    /* storage unavailable */
+  }
+  shellEl.classList.toggle('bp-sidebar-collapsed', !sidebarOpen);
+
+  sidebarEl = div('bp-sidebar');
+  const sbHead = div('bp-sidebar-head');
+  sbHead.append(span('bp-sidebar-title', '项目'));
+  const sbClose = iconButton('bp-icon-btn bp-sidebar-close', ICON_CLOSE, '收起项目侧栏', '收起项目侧栏');
+  sbClose.addEventListener('click', () => setSidebarOpen(false));
+  sbHead.append(sbClose);
+  const sbRecent = div('bp-sidebar-section');
+  sbRecent.append(div('bp-sidebar-section-title', '最近'));
+  sidebarListEl = div('bp-sidebar-list');
+  sidebarMoreEl = button('', 'bp-sidebar-more');
+  sidebarMoreEl.hidden = true;
+  sbRecent.append(sidebarListEl, sidebarMoreEl);
+  const sbTemplates = div('bp-sidebar-section bp-sidebar-templates-section');
+  sbTemplates.append(div('bp-sidebar-section-title', '模板'));
+  sidebarTemplatesEl = div('bp-sidebar-list');
+  sbTemplates.append(sidebarTemplatesEl);
+  sidebarEl.append(sbHead, sbRecent, sbTemplates);
 
   detailEl = document.createElement('aside');
   detailEl.className = 'bp-detail';
@@ -834,17 +962,19 @@ function buildShell(): void {
 
   const dHead = div('bp-detail-head');
   const dTitleRow = div('bp-detail-titlerow');
-  dDot = span('bp-dot');
-  dDot.dataset.status = 'idle';
+  dNum = span('bp-detail-num', 'N?');
   dTitle = document.createElement('h2');
   dTitle.className = 'bp-detail-title';
-  dClose = button('×', 'bp-icon-btn');
-  dClose.title = '关闭详情';
-  dClose.setAttribute('aria-label', '关闭详情');
-  dTitleRow.append(dDot, dTitle, dClose);
+  dEdit = iconButton('bp-icon-btn bp-detail-edit-btn', ICON_EDIT, '编辑节点名称与任务描述', '编辑节点');
+  dClose = iconButton('bp-icon-btn bp-detail-close', ICON_CLOSE, '关闭详情', '关闭详情');
+  dTitleRow.append(dNum, dTitle, dEdit, dClose);
+  const dStatusRow = div('bp-detail-statusrow');
+  dDot = span('bp-dot');
+  dDot.dataset.status = 'idle';
   dStatus = div('bp-detail-status');
   // Number + type line, then the optional description / 近况 lines.
   dMetaEl = div('bp-detail-meta');
+  dStatusRow.append(dDot, dStatus, dMetaEl);
   dDescEl = div('bp-detail-desc');
   dDescEl.hidden = true;
   dLastNoteEl = div('bp-detail-lastnote');
@@ -901,9 +1031,8 @@ function buildShell(): void {
   const dActions = div('bp-detail-actions');
   dRun = button('运行', 'bp-btn bp-btn-primary bp-sm');
   dStop = button('停止', 'bp-btn bp-sm');
-  dEdit = button('编辑', 'bp-btn bp-sm');
   dDelete = button('删除节点', 'bp-btn bp-btn-danger bp-sm');
-  dActions.append(dRun, dStop, dEdit, dDelete);
+  dActions.append(dRun, dStop, dDelete);
 
   // Inline edit form: shown instead of the title/prompt text while editing.
   editBoxEl = div('bp-detail-edit');
@@ -939,7 +1068,15 @@ function buildShell(): void {
     div('bp-delete-confirm-hint', '节点会进入回收站，可在回收站恢复。'),
   );
 
-  dHead.append(dTitleRow, dStatus, dMetaEl, dDescEl, dLastNoteEl, dProjectText, dParentBox, dErrorBar, dPrompt, editBoxEl, dModelBox, dAgentBox, dActions, deleteConfirmEl);
+  // Compact collapsible node-info group (prompt, model, type, parent) keeps
+  // the top of the detail panel clean like the original layout.
+  const dInfoEl = document.createElement('details');
+  dInfoEl.className = 'bp-detail-info';
+  const dInfoSummary = document.createElement('summary');
+  dInfoSummary.textContent = '节点信息（任务描述 / 模型 / 类型 / 父节点）';
+  dInfoEl.append(dInfoSummary, dPrompt, dModelBox, dAgentBox, dParentBox);
+
+  dHead.append(dTitleRow, dStatusRow, dDescEl, dLastNoteEl, dProjectText, dActions, dErrorBar, editBoxEl, deleteConfirmEl, dInfoEl);
 
   detailReceiptsEl = div('bp-detail-receipts bp-receipts-section');
   detailReceiptsEl.hidden = true;
@@ -978,7 +1115,8 @@ function buildShell(): void {
   inputEl.rows = 2;
   inputEl.placeholder = '给这个节点发消息…（Ctrl+Enter 发送）';
   inputEl.setAttribute('aria-label', '发送给节点的消息');
-  sendBtn = button('发送', 'bp-btn bp-btn-primary');
+  sendBtn = iconLabelButton(ICON_SEND, '发送', 'bp-btn bp-btn-primary bp-send');
+  sendBtn.title = '发送（Ctrl+Enter）';
   composer.append(inputEl, sendBtn);
 
   detailEl.append(dHead, detailReceiptsEl, pendingEl, messagesEl, liveOutEl, composer);
@@ -995,18 +1133,29 @@ function buildShell(): void {
   canvasInner.append(edgesEl, nodesEl);
   canvasEl.append(canvasInner);
 
-  // Zoom controls, bottom-right corner.
+  // Floating confirm rail: 「待你 N · 待确认 K」 + rows, only while something is pending.
+  railEl = div('bp-rail');
+  railEl.hidden = true;
+  const railHead = div('bp-rail-head');
+  railYourEl = span('bp-rail-title', '待你 0');
+  railConfirmEl = span('bp-rail-title bp-rail-confirm', '待确认 0');
+  railHead.append(railYourEl, railConfirmEl);
+  railListEl = div('bp-rail-list');
+  railEl.append(railHead, railListEl);
+
+  // Zoom controls, bottom-right corner: ＋ 100% － 适应
   zoomEl = div('bp-zoom');
-  zoomOutBtn = button('−', 'bp-zoom-btn');
-  zoomOutBtn.title = '缩小';
-  zoomOutBtn.setAttribute('aria-label', '缩小画布');
-  zoomLabel = span('bp-zoom-label', '100%');
   zoomInBtn = button('+', 'bp-zoom-btn');
   zoomInBtn.title = '放大';
   zoomInBtn.setAttribute('aria-label', '放大画布');
+  zoomLabel = span('bp-zoom-label', '100%');
+  zoomLabel.title = '双击适应画布';
+  zoomOutBtn = button('−', 'bp-zoom-btn');
+  zoomOutBtn.title = '缩小';
+  zoomOutBtn.setAttribute('aria-label', '缩小画布');
   zoomFitBtn = button('适应', 'bp-zoom-btn bp-zoom-fit');
   zoomFitBtn.title = '缩放到能看全所有节点（已能看全时重置 100%）';
-  zoomEl.append(zoomOutBtn, zoomLabel, zoomInBtn, zoomFitBtn);
+  zoomEl.append(zoomInBtn, zoomLabel, zoomOutBtn, zoomFitBtn);
 
   emptyEl = div('bp-empty');
   emptyEl.hidden = true;
@@ -1016,9 +1165,9 @@ function buildShell(): void {
   emptySubEl = div('bp-empty-sub', '新建一个节点，把一句话交给一个 agent，让它开始工作。');
   emptyCard.append(emptyTitleEl, emptySubEl, emptyNew);
   emptyEl.append(emptyCard);
-  canvasWrap.append(canvasEl, zoomEl, emptyEl);
+  canvasWrap.append(canvasEl, top, railEl, zoomEl, emptyEl);
 
-  body.append(detailEl, canvasWrap);
+  body.append(sidebarEl, detailEl, canvasWrap);
 
   // --- modal
   modalEl = div('bp-modal-backdrop');
@@ -1262,7 +1411,95 @@ function buildShell(): void {
   );
   briefModalEl.append(briefModal);
 
-  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl, briefModalEl);
+  // --- project meta edit modal (sidebar ✎)
+  projectEditModalEl = div('bp-modal-backdrop');
+  projectEditModalEl.hidden = true;
+  const projectEditModal = div('bp-modal bp-project-modal');
+  projectEditModal.setAttribute('role', 'dialog');
+  projectEditModal.setAttribute('aria-modal', 'true');
+  const peHead = div('bp-trash-head');
+  projectEditTitleEl = div('bp-modal-title', '编辑项目');
+  projectEditCancelBtn = iconButton('bp-icon-btn', ICON_CLOSE, '关闭', '关闭编辑项目');
+  peHead.append(projectEditTitleEl, projectEditCancelBtn);
+  projectEditNameInput = document.createElement('input');
+  projectEditNameInput.type = 'text';
+  projectEditNameInput.className = 'bp-input';
+  projectEditNameInput.maxLength = 80;
+  projectEditNameInput.autocomplete = 'off';
+  projectEditNameInput.placeholder = '显示名称（留空则用目录名）';
+  projectEditDescInput = document.createElement('textarea');
+  projectEditDescInput.className = 'bp-textarea';
+  projectEditDescInput.rows = 3;
+  projectEditDescInput.maxLength = 200;
+  projectEditDescInput.placeholder = '项目简介 / 备注（可选，最多 200 字）';
+  projectEditErrEl = div('bp-modal-error');
+  projectEditErrEl.hidden = true;
+  const peActions = div('bp-modal-actions');
+  projectEditSaveBtn = button('保存', 'bp-btn bp-btn-primary');
+  peActions.append(projectEditSaveBtn);
+  projectEditModal.append(
+    peHead,
+    labeledField('显示名称', projectEditNameInput),
+    labeledField('描述', projectEditDescInput),
+    projectEditErrEl,
+    peActions,
+  );
+  projectEditModalEl.append(projectEditModal);
+
+  // --- new prompt template modal (sidebar 「+ 新建模板」)
+  templateModalEl = div('bp-modal-backdrop');
+  templateModalEl.hidden = true;
+  const templateModal = div('bp-modal bp-template-modal');
+  templateModal.setAttribute('role', 'dialog');
+  templateModal.setAttribute('aria-modal', 'true');
+  const tplHead = div('bp-trash-head');
+  tplHead.append(div('bp-modal-title', '新建模板'));
+  templateCancelBtn = iconButton('bp-icon-btn', ICON_CLOSE, '关闭', '关闭新建模板');
+  tplHead.append(templateCancelBtn);
+  templateNameInput = document.createElement('input');
+  templateNameInput.type = 'text';
+  templateNameInput.className = 'bp-input';
+  templateNameInput.maxLength = 80;
+  templateNameInput.autocomplete = 'off';
+  templateNameInput.placeholder = '模板名称';
+  templatePromptInput = document.createElement('textarea');
+  templatePromptInput.className = 'bp-textarea';
+  templatePromptInput.rows = 5;
+  templatePromptInput.placeholder = '模板内容：新建节点选中后会原样填入「任务描述」，仍可修改';
+  templateErrEl = div('bp-modal-error');
+  templateErrEl.hidden = true;
+  const tplActions = div('bp-modal-actions');
+  templateSaveBtn = button('保存', 'bp-btn bp-btn-primary');
+  tplActions.append(templateSaveBtn);
+  templateModal.append(
+    tplHead,
+    labeledField('模板名称', templateNameInput),
+    labeledField('模板内容', templatePromptInput),
+    templateErrEl,
+    tplActions,
+  );
+  templateModalEl.append(templateModal);
+
+  // --- shared confirm dialog (delete project / delete template)
+  confirmModalEl = div('bp-modal-backdrop');
+  confirmModalEl.hidden = true;
+  const confirmModal = div('bp-modal bp-confirm-modal');
+  confirmModal.setAttribute('role', 'dialog');
+  confirmModal.setAttribute('aria-modal', 'true');
+  const cfHead = div('bp-trash-head');
+  confirmTitleEl = div('bp-modal-title', '确认');
+  confirmCancelBtn = iconButton('bp-icon-btn', ICON_CLOSE, '关闭', '取消');
+  cfHead.append(confirmTitleEl, confirmCancelBtn);
+  confirmTextEl = div('bp-confirm-text');
+  confirmErrEl = div('bp-modal-error');
+  confirmErrEl.hidden = true;
+  const cfActions = div('bp-modal-actions');
+  confirmOkBtn = button('确认', 'bp-btn bp-btn-danger');
+  cfActions.append(confirmOkBtn);
+  confirmModal.append(cfHead, confirmTextEl, confirmErrEl, cfActions);
+  confirmModalEl.append(confirmModal);
+
+  shellEl.append(bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl, briefModalEl, projectEditModalEl, templateModalEl, confirmModalEl);
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
@@ -1272,13 +1509,73 @@ function buildShell(): void {
 function bindEvents(emptyNew: HTMLButtonElement): void {
   newBtn.addEventListener('click', () => openModal());
   emptyNew.addEventListener('click', () => openModal());
-  projectSelect.addEventListener('change', () => {
-    projectFilter = projectSelect.value;
-    projectSelectSig = '';
-    if (currentState) applyState(currentState);
+  logoBtn.addEventListener('click', () => setSidebarOpen(!sidebarOpen));
+  projectToggleBtn.addEventListener('click', () => setSidebarOpen(!sidebarOpen));
+  sidebarMoreEl.addEventListener('click', () => {
+    sidebarExpanded = !sidebarExpanded;
+    sidebarSignature = '';
+    renderSidebar();
   });
   startAllBtn.addEventListener('click', () => void bulkAction('start-all'));
   stopAllBtn.addEventListener('click', () => void bulkAction('stop-all'));
+  layoutBtn.addEventListener('click', () => void resetLayout());
+
+  // project edit modal
+  projectEditCancelBtn.addEventListener('click', closeProjectEdit);
+  projectEditSaveBtn.addEventListener('click', () => void saveProjectEdit());
+  projectEditModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === projectEditModalEl && !pending.has('project-meta')) closeProjectEdit();
+  });
+  projectEditNameInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void saveProjectEdit();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeProjectEdit();
+    }
+  });
+  projectEditDescInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      void saveProjectEdit();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeProjectEdit();
+    }
+  });
+
+  // new template modal
+  templateCancelBtn.addEventListener('click', closeTemplateModal);
+  templateModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === templateModalEl && !templateModalBusy) closeTemplateModal();
+  });
+  templateSaveBtn.addEventListener('click', () => void saveNewTemplate());
+  templateNameInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void saveNewTemplate();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeTemplateModal();
+    }
+  });
+  templatePromptInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      void saveNewTemplate();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeTemplateModal();
+    }
+  });
+
+  // shared confirm dialog
+  confirmCancelBtn.addEventListener('click', closeConfirm);
+  confirmModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === confirmModalEl && !confirmBusy) closeConfirm();
+  });
+  confirmOkBtn.addEventListener('click', () => void runConfirmAction());
 
   dClose.addEventListener('click', () => clearSelection());
   dRun.addEventListener('click', () => {
@@ -1402,6 +1699,8 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     zoomAt(zoom + ZOOM_STEP, rect.width / 2, rect.height / 2);
   });
   zoomFitBtn.addEventListener('click', () => fitView());
+  zoomLabel.addEventListener('dblclick', () => fitView());
+  window.addEventListener('resize', () => positionConfirmRail());
   // Wheel zooms around the pointer; plain and Ctrl+wheel behave the same
   // (Ctrl+wheel would otherwise zoom the page).
   canvasEl.addEventListener(
@@ -1492,6 +1791,15 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape' && !briefModalEl.hidden) {
       event.preventDefault();
       closeBrief();
+    } else if (event.key === 'Escape' && !projectEditModalEl.hidden) {
+      event.preventDefault();
+      if (!pending.has('project-meta')) closeProjectEdit();
+    } else if (event.key === 'Escape' && !templateModalEl.hidden) {
+      event.preventDefault();
+      if (!templateModalBusy) closeTemplateModal();
+    } else if (event.key === 'Escape' && !confirmModalEl.hidden) {
+      event.preventDefault();
+      if (!confirmBusy) closeConfirm();
     }
   });
 }
@@ -1574,12 +1882,13 @@ async function tick(): Promise<void> {
       else clearPendingItems();
       await refreshReceipts();
     }
-    // Inbox refresh only while the modal is open; the badge count comes from /state above.
-    if (!inboxModalEl.hidden) void loadInbox();
+    // Inbox + receipts refresh every tick: the floating confirm rail and the
+    // inbox badge both need the full pending lists even without a selection.
+    void loadInbox();
     // Pending proposals (cheap local endpoint; signature-guarded inside applyProposals).
     void loadProposals();
-    // Project list for the top-bar filter and the create modal (cheap local
-    // endpoint; re-render is signature-guarded inside loadProjects).
+    // Project list for the sidebar and the create modal (cheap local endpoint;
+    // re-render is signature-guarded inside loadProjects).
     void loadProjects(true);
   } finally {
     ticking = false;
@@ -1604,9 +1913,9 @@ function applyState(state: BpState): void {
   if (typeof state.receiptCount === 'number') receiptCount = state.receiptCount;
   updateInboxButton();
 
-  // Rebuild the top-bar project select first: it may reset a filter whose
-  // project no longer exists, and the canvas below must render with that.
-  renderProjectSelect();
+  // Rebuild the sidebar list first: it may reset a filter whose project no
+  // longer exists, and the canvas below must render with that.
+  renderSidebar();
   const filtered = visibleNodes();
   if (agentMenu && !filtered.some((node) => node.id === agentMenu!.nodeId)) closeAgentMenu();
   if (versionOverlay && !filtered.some((node) => node.id === versionOverlay!.nodeId)) {
@@ -1636,6 +1945,7 @@ function applyState(state: BpState): void {
   renderCanvas(filtered);
   updateDetail();
   refreshButtons();
+  renderConfirmRail();
 }
 
 /** Nodes visible on the canvas after the top-bar project filter. */
@@ -1646,44 +1956,416 @@ function visibleNodes(): BpNode[] {
   return nodes.filter((node) => (node.directory ?? DEFAULT_DIR_FALLBACK) === projectFilter);
 }
 
-/**
- * Rebuilds the top-bar project select from `GET /projects` (+ the host's
- * current directory). Guarded by a signature so the 1.5s poll does not rebuild
- * (and close) an unchanged dropdown; the selected value is module state and is
- * re-applied after every rebuild. A filter whose project disappeared resets
- * to 「全部项目」.
- */
-function renderProjectSelect(): void {
-  if (!projectSelect) return;
-  const list = Array.isArray(projects) ? projects : [];
-  const sig = JSON.stringify([list, directory, projectFilter]);
-  const options: Array<{ value: string; label: string; title?: string }> = [{ value: '', label: '全部项目' }];
-  for (const project of list) {
-    const isCurrent = directory !== null && project.directory === directory;
-    options.push({
-      value: project.directory,
-      label: isCurrent ? `${project.name}（当前）` : `${project.name} (${project.nodeCount})`,
-      title: project.directory,
-    });
+// ---------------------------------------------------------------------------
+// Project sidebar (image 1 style): recent projects + templates
+// ---------------------------------------------------------------------------
+
+function setSidebarOpen(open: boolean): void {
+  sidebarOpen = open;
+  if (shellEl) shellEl.classList.toggle('bp-sidebar-collapsed', !open);
+  try {
+    localStorage.setItem(SIDEBAR_OPEN_KEY, open ? '1' : '0');
+  } catch {
+    /* storage unavailable */
   }
+  sidebarSignature = '';
+  renderSidebar();
+}
+
+function projectDisplayName(project: BpProject): string {
+  return (project.displayName || project.name || directoryBasename(project.directory)).trim();
+}
+
+function projectSubtitle(project: BpProject): string {
+  const desc = (project.description ?? '').trim();
+  if (desc) return desc;
+  return project.directory;
+}
+
+function sidebarProjectList(): BpProject[] {
+  const list = Array.isArray(projects) ? [...projects] : [];
   if (directory && !list.some((project) => project.directory === directory)) {
-    options.push({ value: directory, label: `当前项目（${directoryBasename(directory)}）`, title: directory });
+    list.push({ directory, name: directoryBasename(directory), displayName: directoryBasename(directory), description: '', starred: false, nodeCount: 0 });
   }
-  if (sig !== projectSelectSig) {
-    projectSelectSig = sig;
-    projectSelect.replaceChildren();
-    for (const option of options) {
-      const opt = document.createElement('option');
-      opt.value = option.value;
-      opt.textContent = option.label;
-      if (option.title) opt.title = option.title;
-      projectSelect.append(opt);
-    }
+  return list;
+}
+
+function selectProjectFilter(dir: string): void {
+  projectFilter = dir;
+  projectSelectSig = '';
+  sidebarSignature = '';
+  if (currentState) applyState(currentState);
+  else renderSidebar();
+  if (dir) {
+    void call('PATCH', '/projects', { directory: dir, touch: true })
+      .then(() => loadProjects(true))
+      .catch(() => undefined);
   }
-  if (projectFilter && !options.some((option) => option.value === projectFilter)) {
+  if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 760px)').matches) {
+    setSidebarOpen(false);
+  }
+}
+
+function templateFirstLine(prompt: string): string {
+  const line = String(prompt ?? '')
+    .split(/\r?\n/)
+    .map((part) => part.trim())
+    .find(Boolean) ?? '';
+  return line.length > 48 ? `${line.slice(0, 48)}…` : line || '（空模板）';
+}
+
+/**
+ * Rebuilds the sidebar from `GET /projects` + `settings.templates`, guarded by
+ * a signature so the 1.5s poll never rebuilds unchanged DOM. A filter whose
+ * project disappeared resets to 「全部项目」.
+ */
+function renderSidebar(): void {
+  if (!sidebarListEl || !sidebarEl) return;
+  const list = sidebarProjectList();
+  if (projectFilter && !list.some((project) => project.directory === projectFilter)) {
     projectFilter = '';
   }
-  if (projectSelect.value !== projectFilter) projectSelect.value = projectFilter;
+  const templates = settings?.templates ?? [];
+  const totalNodesForSig = (currentState?.nodes ?? []).length;
+  const sig = JSON.stringify([list, directory, projectFilter, sidebarExpanded, templates, totalNodesForSig]);
+  if (sig === sidebarSignature) return;
+  sidebarSignature = sig;
+
+  // --- recent projects
+  sidebarListEl.replaceChildren();
+  const allRow = div('bp-sidebar-item bp-sidebar-all' + (projectFilter === '' ? ' is-active' : ''));
+  const allMain = button('', 'bp-sidebar-item-main');
+  allMain.append(span('bp-sidebar-item-name', '全部项目'));
+  const totalNodes = (currentState?.nodes ?? []).length;
+  allMain.append(span('bp-sidebar-item-sub', `${totalNodes} 个节点`));
+  allMain.addEventListener('click', () => selectProjectFilter(''));
+  allRow.append(allMain);
+
+  const limit = SIDEBAR_PROJECT_LIMIT;
+  const shown = sidebarExpanded ? list : list.slice(0, limit);
+  if (list.length > 0) sidebarListEl.append(allRow);
+  else sidebarListEl.append(allRow);
+
+  for (const project of shown) {
+    const display = projectDisplayName(project);
+    const row = div('bp-sidebar-item' + (projectFilter === project.directory ? ' is-active' : ''));
+    row.title = project.directory;
+    const main = button('', 'bp-sidebar-item-main');
+    const nameEl = span('bp-sidebar-item-name', display);
+    const subEl = span('bp-sidebar-item-sub', `${projectSubtitle(project)}${project.nodeCount > 0 ? ` · ${project.nodeCount}` : ''}`);
+    main.append(nameEl, subEl);
+    main.addEventListener('click', () => selectProjectFilter(project.directory));
+    const ops = div('bp-sidebar-item-ops');
+    const editBtn = iconButton('bp-side-op', ICON_EDIT, `编辑项目「${display}」`, `编辑项目 ${display}`);
+    editBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openProjectEdit(project);
+    });
+    const starred = project.starred === true;
+    const starBtn = iconButton(
+      'bp-side-op bp-side-star' + (starred ? ' is-on' : ''),
+      starred ? ICON_STAR_ON : ICON_STAR,
+      starred ? `取消星标「${display}」` : `给「${display}」加星标`,
+      starred ? '取消星标' : '设为星标',
+    );
+    starBtn.setAttribute('aria-pressed', starred ? 'true' : 'false');
+    starBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      void toggleProjectStar(project);
+    });
+    const delBtn = iconButton('bp-side-op bp-side-op-danger', ICON_DELETE, `删除项目「${display}」`, `删除项目 ${display}`);
+    delBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      askDeleteProject(project);
+    });
+    ops.append(editBtn, starBtn, delBtn);
+    row.append(main, ops);
+    sidebarListEl.append(row);
+  }
+
+  if (list.length > limit) {
+    sidebarMoreEl.hidden = false;
+    sidebarMoreEl.textContent = sidebarExpanded ? '收起' : `还有 ${list.length - limit} 个`;
+    sidebarMoreEl.title = sidebarExpanded ? '收起项目列表' : `展开其余 ${list.length - limit} 个项目`;
+  } else {
+    sidebarMoreEl.hidden = true;
+    sidebarMoreEl.textContent = '';
+  }
+
+  // --- templates
+  sidebarTemplatesEl.replaceChildren();
+  const addCard = button('', 'bp-template-card bp-template-add');
+  addCard.innerHTML = '<span class="bp-template-add-plus">＋</span><span>新建模板</span>';
+  addCard.title = '新建一个 prompt 模板（保存在设置里）';
+  addCard.addEventListener('click', openTemplateModal);
+  sidebarTemplatesEl.append(addCard);
+  if (templates.length === 0) {
+    sidebarTemplatesEl.append(div('bp-sidebar-empty', '还没有模板'));
+  } else {
+    templates.forEach((template, index) => {
+      const card = div('bp-template-card');
+      const main = button('', 'bp-template-card-main');
+      main.append(span('bp-template-card-name', template.name), span('bp-template-card-sub', templateFirstLine(template.prompt)));
+      main.title = `${template.name}\n— 点击用这个模板新建独立节点`;
+      main.addEventListener('click', () => {
+        openModal({ directory: projectFilter || null, templateIndex: index });
+      });
+      const ops = div('bp-sidebar-item-ops');
+      const editBtn = iconButton('bp-side-op', ICON_EDIT, `编辑模板「${template.name}」（打开设置）`, `编辑模板 ${template.name}`);
+      editBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        void openSettings();
+      });
+      const delBtn = iconButton('bp-side-op bp-side-op-danger', ICON_DELETE, `删除模板「${template.name}」`, `删除模板 ${template.name}`);
+      delBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        askDeleteTemplate(index, template.name);
+      });
+      ops.append(editBtn, delBtn);
+      card.append(main, ops);
+      sidebarTemplatesEl.append(card);
+    });
+  }
+}
+
+function openProjectEdit(project: BpProject): void {
+  projectEditDir = project.directory;
+  projectEditError = null;
+  projectEditTitleEl.textContent = `编辑项目 · ${project.name}`;
+  projectEditNameInput.value = project.displayName && project.displayName !== project.name ? project.displayName : (project.displayName || project.name);
+  projectEditDescInput.value = project.description ?? '';
+  projectEditErrEl.hidden = true;
+  projectEditErrEl.textContent = '';
+  projectEditModalEl.hidden = false;
+  window.setTimeout(() => projectEditNameInput.focus(), 0);
+}
+
+function closeProjectEdit(): void {
+  if (pending.has('project-meta')) return;
+  projectEditModalEl.hidden = true;
+  projectEditError = null;
+  projectEditErrEl.hidden = true;
+}
+
+async function saveProjectEdit(): Promise<void> {
+  if (pending.has('project-meta') || !projectEditDir) return;
+  const name = projectEditNameInput.value.trim();
+  const desc = projectEditDescInput.value.trim();
+  if (name.length > 80) {
+    projectEditError = '显示名称不能超过 80 字';
+  } else if (desc.length > 200) {
+    projectEditError = '描述不能超过 200 字';
+  } else {
+    projectEditError = null;
+  }
+  if (projectEditError) {
+    projectEditErrEl.textContent = projectEditError;
+    projectEditErrEl.hidden = false;
+    return;
+  }
+  const dir = projectEditDir;
+  pending.add('project-meta');
+  projectEditSaveBtn.disabled = true;
+  projectEditSaveBtn.textContent = '保存中…';
+  try {
+    const res = await call('PATCH', '/projects', { directory: dir, displayName: name || null, description: desc || null });
+    if (res.status >= 200 && res.status < 300) {
+      pending.delete('project-meta');
+      projectEditModalEl.hidden = true;
+      await loadProjects(true);
+      sidebarSignature = '';
+      renderSidebar();
+      showNotice('项目信息已保存', 'ok', 3000);
+      return;
+    }
+    projectEditError = `保存失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+  } catch (error) {
+    projectEditError = `保存失败：${describeError(error)}`;
+  } finally {
+    pending.delete('project-meta');
+    projectEditSaveBtn.disabled = false;
+    projectEditSaveBtn.textContent = '保存';
+  }
+  projectEditErrEl.textContent = projectEditError ?? '';
+  projectEditErrEl.hidden = !projectEditError;
+}
+
+async function toggleProjectStar(project: BpProject): Promise<void> {
+  const next = !(project.starred === true);
+  try {
+    const res = await call('PATCH', '/projects', { directory: project.directory, starred: next });
+    if (res.status >= 200 && res.status < 300) {
+      await loadProjects(true);
+      sidebarSignature = '';
+      renderSidebar();
+    } else {
+      showNotice(`星标失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
+    }
+  } catch (error) {
+    showNotice(`星标失败：${describeError(error)}`, 'error');
+  }
+}
+
+function askDeleteProject(project: BpProject): void {
+  const display = projectDisplayName(project);
+  const dir = project.directory;
+  openConfirm({
+    title: '删除项目',
+    text: `会把项目「${display}」下 ${project.nodeCount} 个节点移入回收站，不删除磁盘文件，也不删除 OpenCode 会话。可在回收站恢复节点。`,
+    confirmLabel: '移入回收站',
+    danger: true,
+    action: async () => {
+      const res = await call('DELETE', '/projects', { directory: dir });
+      if (!(res.status >= 200 && res.status < 300)) {
+        throw new Error(errText((res.json ?? {}) as ErrBody, res.status));
+      }
+      if (projectFilter === dir) projectFilter = '';
+      await loadProjects(true);
+      sidebarSignature = '';
+      renderSidebar();
+      void tick();
+      showNotice(`已移除 ${res.json?.removed ?? 0} 个节点到回收站`, 'ok', 4000);
+    },
+  });
+}
+
+// --- template modal ---------------------------------------------------------
+
+function openTemplateModal(): void {
+  templateModalError = null;
+  templateModalBusy = false;
+  templateNameInput.value = '';
+  templatePromptInput.value = '';
+  templateErrEl.hidden = true;
+  templateErrEl.textContent = '';
+  templateSaveBtn.disabled = false;
+  templateSaveBtn.textContent = '保存';
+  templateCancelBtn.disabled = false;
+  templateModalEl.hidden = false;
+  window.setTimeout(() => templateNameInput.focus(), 0);
+}
+
+function closeTemplateModal(): void {
+  if (templateModalBusy) return;
+  templateModalEl.hidden = true;
+  templateModalError = null;
+}
+
+async function saveNewTemplate(): Promise<void> {
+  if (templateModalBusy) return;
+  const name = templateNameInput.value.trim();
+  const prompt = templatePromptInput.value.trim();
+  const fail = (text: string): void => {
+    templateModalError = text;
+    templateErrEl.textContent = text;
+    templateErrEl.hidden = false;
+  };
+  if (!name) return fail('模板名称不能为空');
+  if (name.length > 80) return fail('模板名称不能超过 80 字');
+  if (!prompt) return fail('模板内容不能为空');
+  templateModalBusy = true;
+  templateSaveBtn.disabled = true;
+  templateCancelBtn.disabled = true;
+  templateErrEl.hidden = true;
+  try {
+    if (!settings) await loadSettings(true);
+    const current = settings?.templates ?? [];
+    if (current.length >= MAX_TEMPLATES) {
+      templateModalBusy = false;
+      templateSaveBtn.disabled = false;
+      templateCancelBtn.disabled = false;
+      return fail(`模板最多 ${MAX_TEMPLATES} 条`);
+    }
+    const next = [...current.map((item) => ({ ...item })), { name, prompt }];
+    const res = await call('PATCH', '/settings', { templates: next });
+    if (res.status >= 200 && res.status < 300 && res.json?.settings && typeof res.json.settings === 'object') {
+      settings = normalizeSettings(res.json.settings);
+      templateModalBusy = false;
+      templateModalEl.hidden = true;
+      sidebarSignature = '';
+      renderSidebar();
+      showNotice('模板已保存', 'ok', 3000);
+      return;
+    }
+    fail(`保存失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+  } catch (error) {
+    fail(`保存失败：${describeError(error)}`);
+  } finally {
+    templateModalBusy = false;
+    templateSaveBtn.disabled = false;
+    templateSaveBtn.textContent = '保存';
+    templateCancelBtn.disabled = false;
+  }
+}
+
+function askDeleteTemplate(index: number, name: string): void {
+  openConfirm({
+    title: '删除模板',
+    text: `确定删除模板「${name}」吗？删除后新建节点时将不再能选择这个模板。`,
+    confirmLabel: '删除模板',
+    danger: true,
+    action: async () => {
+      const current = settings?.templates ?? [];
+      const next = current.filter((_, i) => i !== index).map((item) => ({ ...item }));
+      const res = await call('PATCH', '/settings', { templates: next });
+      if (!(res.status >= 200 && res.status < 300 && res.json?.settings && typeof res.json.settings === 'object')) {
+        throw new Error(errText((res.json ?? {}) as ErrBody, res.status));
+      }
+      settings = normalizeSettings(res.json.settings);
+      sidebarSignature = '';
+      renderSidebar();
+      showNotice(`模板「${name}」已删除`, 'ok', 3000);
+    },
+  });
+}
+
+// --- shared confirm dialog --------------------------------------------------
+
+function openConfirm(options: { title: string; text: string; confirmLabel?: string; danger?: boolean; action: () => Promise<void> }): void {
+  confirmAction = options.action;
+  confirmBusy = false;
+  confirmError = null;
+  confirmTitleEl.textContent = options.title;
+  confirmTextEl.textContent = options.text;
+  confirmOkBtn.textContent = options.confirmLabel ?? '确认';
+  confirmOkBtn.className = options.danger === false ? 'bp-btn bp-btn-primary' : 'bp-btn bp-btn-danger';
+  confirmOkBtn.disabled = false;
+  confirmCancelBtn.disabled = false;
+  confirmErrEl.hidden = true;
+  confirmErrEl.textContent = '';
+  confirmModalEl.hidden = false;
+}
+
+function closeConfirm(): void {
+  if (confirmBusy) return;
+  confirmAction = null;
+  confirmModalEl.hidden = true;
+}
+
+async function runConfirmAction(): Promise<void> {
+  if (confirmBusy || !confirmAction) return;
+  const action = confirmAction;
+  confirmBusy = true;
+  confirmOkBtn.disabled = true;
+  confirmCancelBtn.disabled = true;
+  confirmErrEl.hidden = true;
+  const label = confirmOkBtn.textContent ?? '确认';
+  confirmOkBtn.textContent = '处理中…';
+  try {
+    await action();
+    confirmBusy = false;
+    confirmAction = null;
+    confirmModalEl.hidden = true;
+  } catch (error) {
+    confirmError = error instanceof Error ? error.message : String(error);
+    confirmErrEl.textContent = confirmError;
+    confirmErrEl.hidden = false;
+  } finally {
+    confirmBusy = false;
+    confirmOkBtn.disabled = false;
+    confirmCancelBtn.disabled = false;
+    confirmOkBtn.textContent = label;
+  }
 }
 
 /** Last path segment of a directory, used for card badges and short labels. */
@@ -2263,7 +2945,7 @@ function cardStateInfo(node: BpNode): CardVisual {
     if (node.hasRun !== true) return { state: 'idle', word: '等待指令', glyph: '−' };
     if (node.receiptKind === 'answer') return { state: 'ask', word: '待回答', glyph: '?' };
     if (node.receiptKind === 'confirm') return { state: 'ask', word: '待确认', glyph: '!', confirm: true };
-    return { state: 'done', word: '交了', glyph: '✓' };
+    return { state: 'done', word: '完成', glyph: '✓' };
   }
   return { state: 'idle', word: '空闲', glyph: '−' };
 }
@@ -2490,6 +3172,7 @@ function refreshButtons(): void {
   const bulkBusy = pending.has('start-all') || pending.has('stop-all');
   startAllBtn.disabled = bulkBusy;
   stopAllBtn.disabled = bulkBusy;
+  if (layoutBtn) layoutBtn.disabled = bulkBusy || pending.has('layout');
 }
 
 function renderSelectionHighlight(): void {
@@ -2559,11 +3242,12 @@ function updateDetail(): void {
   }
   detailEl.hidden = false;
   dDot.dataset.status = node.status;
-  const detailTitle = node.numberLabel ? `${node.numberLabel} ${node.title}` : node.title;
-  dTitle.textContent = detailTitle;
-  dTitle.title = detailTitle;
-  dStatus.textContent = statusLabel(node);
   const numberText = node.numberLabel ?? (typeof node.number === 'number' ? `N${node.number}` : '');
+  dNum.textContent = numberText || 'N?';
+  dNum.hidden = !numberText;
+  dTitle.textContent = node.title;
+  dTitle.title = numberText ? `${numberText} ${node.title}` : node.title;
+  dStatus.textContent = statusLabel(node);
   const typeText = agentLabel(node.agent || DEFAULT_AGENT_ID);
   dMetaEl.textContent = [numberText ? `编号 ${numberText}` : '', `类型 ${typeText}`].filter(Boolean).join(' · ');
   const description = (node.description ?? '').trim();
@@ -2743,9 +3427,9 @@ async function loadProjects(force = false): Promise<void> {
     projectsError = describeError(error);
   } finally {
     projectsLoading = false;
-    // The top-bar select re-renders signature-guarded; the modal (when open)
+    // The sidebar re-renders signature-guarded; the modal (when open)
     // keeps whatever directory the user already picked.
-    renderProjectSelect();
+    renderSidebar();
     if (!modalEl.hidden) populateModalDirs(true);
   }
 }
@@ -4719,6 +5403,50 @@ async function bulkAction(kind: 'start-all' | 'stop-all'): Promise<void> {
   }
 }
 
+/**
+ * 「横排」: clears manual drag positions of the visible nodes (PATCH position:null)
+ * so the auto layered tree layout takes over again.
+ */
+async function resetLayout(): Promise<void> {
+  if (pending.has('layout')) return;
+  const nodes = visibleNodes();
+  const targets = nodes.filter((node) => {
+    if (localPositions.has(node.id)) return true;
+    const pos = node.position;
+    return !!pos && Number.isFinite(pos.x) && Number.isFinite(pos.y);
+  });
+  if (targets.length === 0) {
+    localPositions.clear();
+    nodesSignature = '';
+    if (currentState) applyState(currentState);
+    fitView();
+    showNotice('所有节点已经在自动横排布局', 'ok', 2500);
+    return;
+  }
+  pending.add('layout');
+  refreshButtons();
+  let failed = 0;
+  try {
+    for (const node of targets) {
+      try {
+        const res = await call('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { position: null });
+        if (res.status >= 200 && res.status < 300) localPositions.delete(node.id);
+        else failed += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+  } finally {
+    pending.delete('layout');
+    nodesSignature = '';
+    refreshButtons();
+    if (failed > 0) showNotice(`横排：${failed} 个节点的位置没能重置（保留原位置）`, 'error', 6000);
+    else showNotice('已清除手动位置，恢复自动横排布局', 'ok', 3000);
+    await tick();
+    window.setTimeout(() => fitView(), 30);
+  }
+}
+
 async function sendMessage(): Promise<void> {
   const id = selectedId;
   if (!id) return;
@@ -4921,7 +5649,7 @@ async function saveEdit(): Promise<void> {
 
 function updateTrashButton(): void {
   if (!trashBtn) return;
-  trashBtn.textContent = `回收站 (${trashCount})`;
+  setBtnLabel(trashBtn, `回收站 (${trashCount})`);
   trashBtn.title = '打开回收站';
 }
 
@@ -5085,7 +5813,7 @@ async function emptyTrash(): Promise<void> {
 
 function updateInboxButton(): void {
   if (!inboxBtn) return;
-  inboxBtn.textContent = `收件箱 (${inboxCount + receiptCount})`;
+  setBtnLabel(inboxBtn, `收件箱 (${inboxCount + receiptCount})`);
   inboxBtn.title = '打开收件箱（待处理的权限/表单与节点收件）';
 }
 
@@ -5113,41 +5841,157 @@ async function loadInbox(): Promise<void> {
   inboxLoading = true;
   try {
     const [inboxResult, receiptsResult] = await Promise.allSettled([call('GET', '/inbox'), call('GET', '/receipts')]);
-    // --- pending permissions / forms
+    const modalOpen = !inboxModalEl.hidden;
+    // --- pending permissions / forms (also feeds the floating confirm rail)
     let inboxOk = false;
     if (inboxResult.status === 'rejected') {
-      const message = `读取收件箱失败：${describeError(inboxResult.reason)}`;
-      if (!inboxModalEl.hidden) setInboxError(message);
-      else showNotice(message, 'error');
+      if (modalOpen) setInboxError(`读取收件箱失败：${describeError(inboxResult.reason)}`);
     } else {
       const res = inboxResult.value;
       if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.items)) {
         inboxItems = res.json.items as InboxEntry[];
         renderInbox();
         inboxOk = true;
-      } else {
-        const message = `读取收件箱失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
-        if (!inboxModalEl.hidden) setInboxError(message);
-        else showNotice(message, 'error');
+      } else if (modalOpen) {
+        setInboxError(`读取收件箱失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
       }
     }
     // --- node receipts (答/定)
     if (receiptsResult.status === 'rejected') {
-      const message = `读取节点收件失败：${describeError(receiptsResult.reason)}`;
-      if (!inboxModalEl.hidden) setInboxError(message);
+      if (modalOpen) setInboxError(`读取节点收件失败：${describeError(receiptsResult.reason)}`);
     } else {
       const res = receiptsResult.value;
       if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.receipts)) {
         receiptsList = res.json.receipts as BpReceipt[];
         renderReceipts();
         renderDetailReceiptsForSelected();
-      } else if (inboxOk || !inboxModalEl.hidden) {
-        const message = `读取节点收件失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
-        if (!inboxModalEl.hidden) setInboxError(message);
+      } else if (inboxOk && modalOpen) {
+        setInboxError(`读取节点收件失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
       }
     }
+    renderConfirmRail();
   } finally {
     inboxLoading = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Floating confirm rail (image 2): pending receipts + permission/form items
+// ---------------------------------------------------------------------------
+
+type RailItem = {
+  key: string;
+  label: string;
+  receipt?: BpReceipt;
+  entry?: InboxEntry;
+};
+
+function loadDismissedRail(): void {
+  try {
+    const raw = sessionStorage.getItem(RAIL_DISMISS_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) if (typeof item === 'string' && item) dismissedRail.add(item);
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function saveDismissedRail(): void {
+  try {
+    sessionStorage.setItem(RAIL_DISMISS_KEY, JSON.stringify([...dismissedRail]));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function currentRailItems(): RailItem[] {
+  const items: RailItem[] = [];
+  for (const receipt of receiptsList) {
+    items.push({ key: `r:${receipt.id}`, label: receiptLabel(receipt), receipt });
+  }
+  for (const entry of inboxItems) {
+    const num = typeof entry.nodeNumber === 'number' && entry.nodeNumber > 0 ? `N${entry.nodeNumber}` : '';
+    const title = entry.nodeTitle || entry.nodeId;
+    const kindText = entry.kind === 'permission' ? '待批准' : entry.kind === 'form' ? '待填表' : '';
+    items.push({
+      key: `p:${entry.nodeId}:${entry.kind}:${entry.id}`,
+      label: `${num ? `${num} ` : ''}${title}${kindText ? ` · ${kindText}` : ''}`,
+      entry,
+    });
+  }
+  return items;
+}
+
+function jumpToRailItem(item: RailItem): void {
+  const nodeId = item.receipt?.nodeId ?? item.entry?.nodeId ?? '';
+  if (!nodeId) return;
+  const node = currentState?.nodes.find((n) => n.id === nodeId);
+  if (!node) {
+    showNotice('这条提醒对应的节点不存在或已删除', 'warn', 4000);
+    return;
+  }
+  const nodeDir = node.directory ?? DEFAULT_DIR_FALLBACK;
+  if (projectFilter && projectFilter !== nodeDir) {
+    projectFilter = nodeDir;
+    projectSelectSig = '';
+    sidebarSignature = '';
+    if (currentState) applyState(currentState);
+  }
+  selectNode(nodeId);
+  if ((node.pendingCount ?? 0) > 0) void refreshPending(nodeId);
+}
+
+function positionConfirmRail(): void {
+  if (!railEl || !canvasWrap) return;
+  const topEl = canvasWrap.querySelector<HTMLElement>('.bp-float-top');
+  if (!topEl) return;
+  railEl.style.top = `${topEl.offsetTop + topEl.offsetHeight + 10}px`;
+}
+
+function renderConfirmRail(): void {
+  if (!railEl) return;
+  positionConfirmRail();
+  const all = currentRailItems();
+  const visible = all.filter((item) => !dismissedRail.has(item.key));
+  const sig = JSON.stringify([visible.map((item) => [item.key, item.label]), all.map((item) => item.key)]);
+  if (sig === railSignature) return;
+  railSignature = sig;
+  if (visible.length === 0) {
+    railEl.hidden = true;
+    railListEl.replaceChildren();
+    return;
+  }
+  railEl.hidden = false;
+  const confirmCount = visible.filter((item) => item.receipt && item.receipt.kind === 'confirm').length;
+  railYourEl.textContent = `待你 ${visible.length}`;
+  railConfirmEl.textContent = `待确认 ${confirmCount}`;
+  railConfirmEl.hidden = confirmCount === 0;
+  railListEl.replaceChildren();
+  for (const item of visible) {
+    const row = div('bp-rail-row');
+    row.dataset.railKey = item.key;
+    const box = span('bp-rail-box');
+    box.setAttribute('aria-hidden', 'true');
+    const main = button('', 'bp-rail-main');
+    const label = span('bp-rail-label', item.label);
+    label.title = item.label;
+    main.append(label, span('bp-rail-arrow', '→'));
+    main.title = `打开 ${item.label}`;
+    main.addEventListener('click', () => jumpToRailItem(item));
+    const dismiss = button('×', 'bp-rail-x');
+    dismiss.title = '忽略这条提醒（收件箱里仍在）';
+    dismiss.setAttribute('aria-label', `忽略提醒 ${item.label}`);
+    dismiss.addEventListener('click', (event) => {
+      event.stopPropagation();
+      dismissedRail.add(item.key);
+      saveDismissedRail();
+      renderConfirmRail();
+    });
+    row.append(box, main, dismiss);
+    railListEl.append(row);
   }
 }
 
@@ -5301,6 +6145,7 @@ function removeReceiptLocally(receiptId: string): void {
   receiptDrafts.delete(receiptId);
   renderReceipts();
   renderDetailReceiptsForSelected();
+  renderConfirmRail();
 }
 
 async function submitReceiptReply(
@@ -5415,6 +6260,7 @@ async function refreshReceipts(): Promise<void> {
       receiptsList = res.json.receipts as BpReceipt[];
       renderReceipts();
       renderDetailReceiptsForSelected();
+      renderConfirmRail();
     }
   } catch {
     /* transient; next tick retries */
@@ -5433,7 +6279,7 @@ function proposalLabelOf(proposal: BpProposal): string {
 
 function updateProposalsButton(): void {
   if (!proposalsBtn) return;
-  proposalsBtn.textContent = `方案 (${proposalsList.length})`;
+  setBtnLabel(proposalsBtn, `方案 (${proposalsList.length})`);
   proposalsBtn.title = '打开待确认方案（提案节点提出的新建 / 修改 / 删除）';
 }
 
@@ -5902,6 +6748,8 @@ function loadSettings(force = false): Promise<void> {
       const res = await call('GET', '/settings');
       if (res.status >= 200 && res.status < 300 && res.json && res.json.settings && typeof res.json.settings === 'object') {
         settings = normalizeSettings(res.json.settings);
+        sidebarSignature = '';
+        renderSidebar();
       }
     } catch {
       // Keep whatever we had; the settings modal reports when it cannot load.
@@ -6140,6 +6988,8 @@ async function saveSettings(): Promise<void> {
     if (res.status >= 200 && res.status < 300 && res.json?.settings && typeof res.json.settings === 'object') {
       settings = normalizeSettings(res.json.settings);
       settingsModalEl.hidden = true;
+      sidebarSignature = '';
+      renderSidebar();
       showNotice('设置已保存', 'ok', 3000);
       return;
     }
@@ -6348,7 +7198,7 @@ function applyModalTemplate(): void {
   promptInput.value = template.prompt;
 }
 
-type OpenModalOptions = { parentId?: string | null; directory?: string | null };
+type OpenModalOptions = { parentId?: string | null; directory?: string | null; templateIndex?: number };
 
 function ensureModalDirOption(dir: string): void {
   if (!dir) return;
@@ -6389,6 +7239,11 @@ function openModal(options: OpenModalOptions = {}): void {
   parentSelect.value = parentNode ? parentNode.id : '';
   if (parentSelect.value !== (parentNode ? parentNode.id : '')) parentSelect.value = '';
   populateTemplateSelect();
+  modalTemplateIndex = typeof options.templateIndex === 'number' && options.templateIndex >= 0 ? options.templateIndex : null;
+  if (modalTemplateIndex !== null && settings?.templates?.[modalTemplateIndex]) {
+    templateSelect.value = String(modalTemplateIndex);
+    applyModalTemplate();
+  }
   resetModalModel();
   resetModalAgent();
   modalEl.hidden = false;
@@ -6404,13 +7259,20 @@ function openModal(options: OpenModalOptions = {}): void {
       // Only where the user has not chosen anything yet.
       if (modalAgentChoice === null) resetModalAgent();
       if (modalModelChoice.key === '' && modalModelChoice.variant === '') resetModalModel();
-      if (templateSelect.value === '') populateTemplateSelect();
+      if (templateSelect.value === '') {
+        populateTemplateSelect();
+        if (modalTemplateIndex !== null && settings?.templates?.[modalTemplateIndex]) {
+          templateSelect.value = String(modalTemplateIndex);
+          applyModalTemplate();
+        }
+      }
     });
   }
 }
 
 function closeModal(): void {
   modalEl.hidden = true;
+  modalTemplateIndex = null;
 }
 
 function resetModalError(): void {

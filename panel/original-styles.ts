@@ -30,7 +30,7 @@ export const ORIGINAL_STYLES = `
   --sys-ink: #FFFFFF;
   --selection-line: #171717;
   --workspace: #F6F6F6;
-  --st-run-rail: #8FDDBD; --st-run-paper: #FFFFFF; --st-run-line: #171717; --st-run-ink: #0B2820;
+  --st-run-rail: #4DBDD6; --st-run-paper: #F1FAFD; --st-run-line: #7CCDE0; --st-run-ink: #06313B;
   --st-done-rail: #14A177; --st-done-paper: #EAF4EF; --st-done-line: #C9E0D6; --st-done-ink: #183D2D;
   --st-wait-rail: #E9A100; --st-wait-paper: #FFF7E2; --st-wait-line: #EFC24E; --st-wait-ink: #3A2600;
   --st-idle-rail: #B4B4B4; --st-idle-paper: #E4E4E4; --st-idle-line: #B4B4B4; --st-idle-ink: #393E3A;
@@ -448,7 +448,9 @@ export const ORIGINAL_STYLES = `
 .bp-node .s-stop .node-tree-status { color: var(--st-stop-ink); }
 .bp-node .s-dead .node-tree-status { color: var(--st-dead-ink); }
 .bp-node .s-wait .node-tree-status { color: var(--st-wait-ink); font-weight: 600; }
+.bp-node .s-run .node-tree-status { color: var(--st-run-ink); font-weight: 600; }
 .bp-node .s-idle .node-tree-status { color: var(--st-idle-ink); }
+.bp-node .ncompact.ntree > .band.s-run { background: var(--st-run-paper); }
 
 /* ------------------------------------------ drag handle + outer +/- buttons */
 .bp-node-drag {
@@ -635,7 +637,7 @@ export const ORIGINAL_STYLES = `
 .bp-vs-head > i { font-style: normal; font-weight: 700; color: var(--ink, #171717); letter-spacing: 0.02em; }
 .bp-vs-head > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .bp-vs-head > em { font-style: normal; font-weight: 600; letter-spacing: 0.08em; color: var(--ink, #171717); }
-.bp-vs-head > em.is-run { color: var(--st-run-rail, #3f9a6a); font-weight: 500; letter-spacing: 0; }
+.bp-vs-head > em.is-run { color: var(--st-run-rail, #1f8ea6); font-weight: 500; letter-spacing: 0; }
 .bp-vs-head > em.is-run::before { content: "● "; }
 .bp-vs-card.is-current .bp-vs-head > i { padding: 2px 4px; background: var(--ink, #171717); color: var(--surface, #fff); }
 .bp-vs-title {
