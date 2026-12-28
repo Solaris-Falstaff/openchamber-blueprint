@@ -14,7 +14,7 @@ var OC_TIMEOUT_MS = 12000;
 var MAX_BODY_BYTES = 512 * 1024;
 var MESSAGE_LIMIT = 100;
 var DEFAULT_START_PROMPT = "请开始工作。";
-var DEFAULT_AGENT = "build";
+var DEFAULT_AGENT = "orchestrator";
 var MAX_TEMPLATES = 20;
 var TEMPLATE_NAME_MAX = 80;
 function defaultSettings() {

@@ -1477,7 +1477,7 @@ async function runStandalone() {
         sentBody?.model && sentBody.model.providerID === 'fake-provider' && sentBody.model.id === 'fake-alpha' && sentBody.model.variant === 'high',
         `POST /api/session body.model mismatch: ${truncate(JSON.stringify(sentBody))}`,
       );
-      expect(sentBody.agent === 'build', `POST /api/session agent unexpected: ${sentBody?.agent}`);
+      expect(sentBody.agent === 'orchestrator', `POST /api/session agent unexpected: ${sentBody?.agent}`);
       const fakeSession = fakeOc.sessions.get(node.sessionId);
       expect(fakeSession?.model?.id === 'fake-alpha' && fakeSession.model.variant === 'high', `fake session model mismatch: ${truncate(JSON.stringify(fakeSession?.model))}`);
 
@@ -1668,7 +1668,7 @@ async function runStandalone() {
       const list = res.json?.agents;
       expect(Array.isArray(list), `agents is not an array: ${preview(res)}`);
       const ids = list.map((a) => a?.id);
-      for (const keep of ['build', 'plan', 'explorer']) {
+      for (const keep of ['orchestrator', 'build', 'plan', 'explorer']) {
         expect(ids.includes(keep), `expected agent ${keep} in /agents: ${truncate(JSON.stringify(ids))}`);
       }
       for (const internal of ['compaction', 'title', 'summary', 'openchamber-private-review']) {
@@ -1680,6 +1680,8 @@ async function runStandalone() {
       }
       const build = list.find((a) => a.id === 'build');
       expect(build?.name === 'Build', `build agent name=${truncate(JSON.stringify(build))}`);
+      const orchestrator = list.find((a) => a.id === 'orchestrator');
+      expect(orchestrator?.name === 'orchestrator', `orchestrator agent name=${truncate(JSON.stringify(orchestrator))}`);
       const explorer = list.find((a) => a.id === 'explorer');
       expect(explorer?.name === 'explorer', `explorer agent name=${truncate(JSON.stringify(explorer))}`);
       expect(
@@ -1701,7 +1703,7 @@ async function runStandalone() {
       return `agents=[${ids.join('|')}] internalFiltered=4 upstreamDirectory=tmpRoot defaultDirectory=${lastReq.directory}`;
     });
 
-    await runCase('12w', 'POST /nodes with agent=explorer -> 201; session body + /state + blueprint.json carry it; without agent -> build', async () => {
+    await runCase('12w', 'POST /nodes with agent=explorer -> 201; session body + /state + blueprint.json carry it; without agent -> orchestrator (no agent lookup); explicit agent=build still wins', async () => {
       const bodiesBefore = fakeOc.counters.sessionCreateBodies.length;
       const withAgent = await invoke('POST', '/nodes', { json: { title: 'reg-类型节点', prompt: '只回复一个词：pong。', directory: tmpRoot, agent: 'explorer' } });
       expectStatus(withAgent, 201, 'POST /nodes with agent=explorer');
@@ -1720,22 +1722,45 @@ async function runStandalone() {
       expect((storedA.nodes ?? []).find((n) => n.id === nodeA.id)?.agent === 'explorer', 'blueprint.json agent mismatch');
 
       const bodiesBeforeB = fakeOc.counters.sessionCreateBodies.length;
+      const agentReqsBefore = fakeOc.counters.agentListRequests.length;
       const noAgent = await invoke('POST', '/nodes', { json: { title: 'reg-默认类型节点', prompt: '', directory: tmpRoot } });
       expectStatus(noAgent, 201, 'POST /nodes without agent');
       const nodeB = noAgent.json?.node;
       expect(nodeB?.id && nodeB?.sessionId, `create response malformed: ${preview(noAgent)}`);
       created.push({ id: nodeB.id, sessionId: nodeB.sessionId, deleted: false });
-      expect(nodeB.agent === 'build', `default node.agent=${truncate(JSON.stringify(nodeB.agent))}`);
+      expect(nodeB.agent === 'orchestrator', `default node.agent=${truncate(JSON.stringify(nodeB.agent))}`);
       const bodyB = fakeOc.counters.sessionCreateBodies[bodiesBeforeB];
-      expect(bodyB?.agent === 'build', `POST /api/session default body.agent mismatch: ${truncate(JSON.stringify(bodyB))}`);
+      expect(bodyB?.agent === 'orchestrator', `POST /api/session default body.agent mismatch: ${truncate(JSON.stringify(bodyB))}`);
+      expect(fakeOc.sessions.get(nodeB.sessionId)?.agent === 'orchestrator', `fake session default agent=${fakeOc.sessions.get(nodeB.sessionId)?.agent}`);
+      expect(
+        fakeOc.counters.agentListRequests.length === agentReqsBefore,
+        `stock default agent must skip GET /api/agent validation, got ${fakeOc.counters.agentListRequests.length - agentReqsBefore} request(s)`,
+      );
       const stateB = await invoke('GET', '/state');
       expectStatus(stateB, 200, 'GET /state after default agent create');
       const inStateB = (stateB.json?.nodes ?? []).find((n) => n.id === nodeB.id);
-      expect(inStateB?.agent === 'build', `default state agent expected build, got ${truncate(JSON.stringify(inStateB?.agent))}`);
+      expect(inStateB?.agent === 'orchestrator', `default state agent expected orchestrator, got ${truncate(JSON.stringify(inStateB?.agent))}`);
+      const storedB = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
+      expect((storedB.nodes ?? []).find((n) => n.id === nodeB.id)?.agent === 'orchestrator', 'blueprint.json default agent mismatch');
+
+      const bodiesBeforeC = fakeOc.counters.sessionCreateBodies.length;
+      const explicitBuild = await invoke('POST', '/nodes', { json: { title: 'reg-显式build节点', prompt: '', directory: tmpRoot, agent: 'build' } });
+      expectStatus(explicitBuild, 201, 'POST /nodes with explicit agent=build');
+      const nodeC = explicitBuild.json?.node;
+      expect(nodeC?.id && nodeC?.sessionId, `create response malformed (build): ${preview(explicitBuild)}`);
+      created.push({ id: nodeC.id, sessionId: nodeC.sessionId, deleted: false });
+      expect(nodeC.agent === 'build', `explicit build node.agent=${truncate(JSON.stringify(nodeC.agent))}`);
+      const bodyC = fakeOc.counters.sessionCreateBodies[bodiesBeforeC];
+      expect(bodyC?.agent === 'build', `POST /api/session explicit build body.agent mismatch: ${truncate(JSON.stringify(bodyC))}`);
+      const stateC = await invoke('GET', '/state');
+      expectStatus(stateC, 200, 'GET /state after explicit build create');
+      const inStateC = (stateC.json?.nodes ?? []).find((n) => n.id === nodeC.id);
+      expect(inStateC?.agent === 'build', `explicit build state agent expected build, got ${truncate(JSON.stringify(inStateC?.agent))}`);
 
       await purgeTempNode(nodeA);
       await purgeTempNode(nodeB);
-      return 'explorer: create body/state/store=explorer; default: body/state=build; both deleted+purged';
+      await purgeTempNode(nodeC);
+      return 'explorer: create body/state/store=explorer; default: body/session/state/store=orchestrator, no /api/agent lookup; explicit build: body/state=build; all deleted+purged';
     });
 
     await runCase('12x', 'POST /nodes with unknown / internal / non-string agent -> 400 invalid-agent, no OpenCode session created', async () => {
@@ -1753,9 +1778,9 @@ async function runStandalone() {
       expectStatus(nonString, 400, 'POST /nodes non-string agent');
       expect(nonString.json?.error === 'invalid-agent', `non-string agent error=${nonString.json?.error}`);
       const blankString = await invoke('POST', '/nodes', { json: { title: 'reg-坏类型-空白', directory: tmpRoot, agent: '   ' } });
-      expectStatus(blankString, 201, 'POST /nodes blank agent defaults to build');
+      expectStatus(blankString, 201, 'POST /nodes blank agent defaults to orchestrator');
       const blankNode = blankString.json?.node;
-      expect(blankNode?.id && blankNode.agent === 'build', `blank agent should default to build: ${preview(blankString)}`);
+      expect(blankNode?.id && blankNode.agent === 'orchestrator', `blank agent should default to orchestrator: ${preview(blankString)}`);
       created.push({ id: blankNode.id, sessionId: blankNode.sessionId, deleted: false });
       await purgeTempNode(blankNode);
       // only the blank-agent default create may have created a session
@@ -1763,14 +1788,14 @@ async function runStandalone() {
         fakeOc.counters.sessionCreates === createsBefore + 1,
         `rejected agent requests must not create OpenCode sessions (before=${createsBefore}, after=${fakeOc.counters.sessionCreates})`,
       );
-      return 'unknown=400(invalid-agent) internal(4)=400(invalid-agent) non-string=400(invalid-agent); blank->201 build; rejected created 0 sessions';
+      return 'unknown=400(invalid-agent) internal(4)=400(invalid-agent) non-string=400(invalid-agent); blank->201 orchestrator; rejected created 0 sessions';
     });
 
     await runCase('12y', 'POST /nodes/:id/agent switches via OpenCode; rejects unknown/internal/missing agent and unknown node; state unchanged on failure', async () => {
       const createdRes = await invoke('POST', '/nodes', { json: { title: 'reg-切类型节点', prompt: '只回复一个词：pong。', directory: tmpRoot } });
       expectStatus(createdRes, 201, 'POST /nodes for agent switch');
       const node = createdRes.json?.node;
-      expect(node?.id && node?.sessionId && node.agent === 'build', `create response malformed: ${preview(createdRes)}`);
+      expect(node?.id && node?.sessionId && node.agent === 'orchestrator', `create response malformed: ${preview(createdRes)}`);
       created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
       try {
         const switchesBefore = fakeOc.counters.agentSwitches.length;
@@ -1809,10 +1834,10 @@ async function runStandalone() {
       } finally {
         await purgeTempNode(node);
       }
-      return 'switch build->plan: 200 + OpenCode body {agent:plan} + session/state updated; unknown/internal/missing=400(invalid-agent), unknown node=404; state unchanged on failure';
+      return 'switch orchestrator->plan: 200 + OpenCode body {agent:plan} + session/state updated; unknown/internal/missing=400(invalid-agent), unknown node=404; state unchanged on failure';
     });
 
-    await runCase('12z', 'legacy blueprint.json node without agent -> /state agent build; /agent on session-less node stores locally; cleanup', async () => {
+    await runCase('12z', 'legacy blueprint.json node without agent -> /state agent orchestrator; /agent on session-less node stores locally; cleanup', async () => {
       const storeFile = path.join(dataDir, 'blueprint.json');
       const legacyId = 'node-legacy-agent-reg';
       const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
@@ -1824,7 +1849,7 @@ async function runStandalone() {
         expectStatus(state, 200, 'GET /state with legacy agent node');
         const legacy = (state.json?.nodes ?? []).find((n) => n.id === legacyId);
         expect(legacy, `legacy agent node missing from /state: ${truncate(JSON.stringify(state.json?.nodes))}`);
-        expect(legacy.agent === 'build', `legacy node agent expected build, got ${truncate(JSON.stringify(legacy.agent))}`);
+        expect(legacy.agent === 'orchestrator', `legacy node agent expected orchestrator, got ${truncate(JSON.stringify(legacy.agent))}`);
         const switchesBefore = fakeOc.counters.agentSwitches.length;
         const switched = await invoke('POST', `/nodes/${legacyId}/agent`, { json: { agent: 'explorer' } });
         expectStatus(switched, 200, 'POST /nodes/legacy/agent');
@@ -1838,7 +1863,7 @@ async function runStandalone() {
         await invoke('DELETE', `/nodes/${legacyId}`);
         await invoke('DELETE', `/trash/${legacyId}`);
       }
-      return 'legacy no-agent -> /state agent build; session-less /agent stored locally (explorer), no OpenCode call; legacy deleted+purged';
+      return 'legacy no-agent -> /state agent orchestrator; session-less /agent stored locally (explorer), no OpenCode call; legacy deleted+purged';
     });
 
     // --- hundsun_ai variant filter + edit / soft delete / recycle bin cases (12l-12r)
@@ -2605,7 +2630,7 @@ async function runStandalone() {
       expectStatus(def, 200, 'GET /settings');
       const s0 = def.json?.settings;
       expect(s0 && typeof s0 === 'object', `settings missing: ${preview(def)}`);
-      expect(s0.defaultAgent === 'build', `default defaultAgent expected build, got ${JSON.stringify(s0.defaultAgent)}`);
+      expect(s0.defaultAgent === 'orchestrator', `default defaultAgent expected orchestrator, got ${JSON.stringify(s0.defaultAgent)}`);
       expect(s0.defaultModel === null, `default defaultModel expected null, got ${JSON.stringify(s0.defaultModel)}`);
       expect(Array.isArray(s0.templates) && s0.templates.length === 0, `default templates expected [], got ${JSON.stringify(s0.templates)}`);
 
@@ -2673,7 +2698,7 @@ async function runStandalone() {
       // Method check: POST /settings is not a thing.
       const post = await invoke('POST', '/settings', { json: {} });
       expectStatus(post, 405, 'POST /settings');
-      return `defaults {build,null,[]}; patch persisted (agent=plan, model=fake-alpha#low, 2 templates); partial patch kept agent/model; ${bad.length} invalid patches -> 400, settings + blueprint.json unchanged; POST=405`;
+      return `defaults {orchestrator,null,[]}; patch persisted (agent=plan, model=fake-alpha#low, 2 templates); partial patch kept agent/model; ${bad.length} invalid patches -> 400, settings + blueprint.json unchanged; POST=405`;
     });
 
     await runCase('13b', 'POST /nodes uses settings defaults (agent+model) when omitted; explicit values win; null model / null default -> no model field; stale default model still creates the node with OpenCode default', async () => {
@@ -2756,7 +2781,7 @@ async function runStandalone() {
         expect(staleMade.body && !('model' in staleMade.body), `stale default model must fall back to OpenCode default (no model field): ${truncate(JSON.stringify(staleMade.body))}`);
         expect(staleMade.node.model === null, `stale default node.model expected null, got ${truncate(JSON.stringify(staleMade.node.model))}`);
 
-        // 8) stale default agent: configured agent disappears -> falls back to build instead of failing
+        // 8) stale default agent: configured agent disappears -> falls back to orchestrator instead of failing
         const planIndex = fakeOc.agents.findIndex((a) => a.id === 'plan');
         expect(planIndex >= 0, 'plan agent missing from the fake catalogue');
         const [hiddenAgent] = fakeOc.agents.splice(planIndex, 1);
@@ -2767,11 +2792,11 @@ async function runStandalone() {
         } finally {
           fakeOc.agents.splice(planIndex, 0, hiddenAgent);
         }
-        expect(staleAgent.body?.agent === 'build', `stale default agent must fall back to build, got ${JSON.stringify(staleAgent.body?.agent)}`);
-        expect(staleAgent.node.agent === 'build', `stale default node.agent=${JSON.stringify(staleAgent.node.agent)}`);
+        expect(staleAgent.body?.agent === 'orchestrator', `stale default agent must fall back to orchestrator, got ${JSON.stringify(staleAgent.body?.agent)}`);
+        expect(staleAgent.node.agent === 'orchestrator', `stale default node.agent=${JSON.stringify(staleAgent.node.agent)}`);
 
         // Leaving defaults sane for the following cases.
-        const reset = await invoke('PATCH', '/settings', { json: { defaultAgent: 'build', defaultModel: null, templates: [] } });
+        const reset = await invoke('PATCH', '/settings', { json: { defaultAgent: 'orchestrator', defaultModel: null, templates: [] } });
         expectStatus(reset, 200, 'PATCH /settings reset');
         return [
           'omitted -> settings agent=plan + model=fake-alpha#low',
@@ -2781,7 +2806,7 @@ async function runStandalone() {
           'explicit null model -> no model field',
           'defaultModel null -> no model field',
           'stale default model -> 201 without model (OpenCode default)',
-          'stale default agent -> build',
+          'stale default agent -> orchestrator',
         ].join('; ');
       } finally {
         for (const node of made) {
@@ -2927,7 +2952,7 @@ async function runStandalone() {
       await startService();
       const legacy = (await invoke('GET', '/settings')).json?.settings;
       expect(
-        legacy?.defaultAgent === 'build' && legacy?.defaultModel === null && Array.isArray(legacy?.templates) && legacy.templates.length === 0,
+        legacy?.defaultAgent === 'orchestrator' && legacy?.defaultModel === null && Array.isArray(legacy?.templates) && legacy.templates.length === 0,
         `store without settings should yield defaults, got ${truncate(JSON.stringify(legacy))}`,
       );
       const broken = await invoke('PATCH', '/settings', { json: { defaultAgent: 'plan' } });
@@ -2941,13 +2966,13 @@ async function runStandalone() {
       await startService();
       const tolerated = (await invoke('GET', '/settings')).json?.settings;
       expect(
-        tolerated?.defaultAgent === 'build' && tolerated?.defaultModel === null && tolerated?.templates?.length === 1 && tolerated.templates[0].name === 'ok',
+        tolerated?.defaultAgent === 'orchestrator' && tolerated?.defaultModel === null && tolerated?.templates?.length === 1 && tolerated.templates[0].name === 'ok',
         `broken settings should fall back field by field, got ${truncate(JSON.stringify(tolerated))}`,
       );
       // The next save writes a well-formed settings block back.
       const health = await invoke('GET', '/health');
       expectStatus(health, 200, 'GET /health after tolerant load');
-      const reset = await invoke('PATCH', '/settings', { json: { defaultAgent: 'build', defaultModel: null, templates: [] } });
+      const reset = await invoke('PATCH', '/settings', { json: { defaultAgent: 'orchestrator', defaultModel: null, templates: [] } });
       expectStatus(reset, 200, 'PATCH /settings reset at the end');
       return `settings identical after kill+respawn (explorer / fake-beta / 1 template); new node used them; missing settings -> defaults; broken fields tolerated field by field`;
     });
@@ -3664,6 +3689,8 @@ async function runHost() {
       const list = agentsRes.json?.agents;
       expect(Array.isArray(list) && list.length > 0, `GET /agents returned no agents: ${preview(agentsRes)}`);
       const ids = list.map((a) => a?.id).filter((x) => typeof x === 'string' && x);
+      expect(ids.includes('orchestrator'), `orchestrator missing from host /agents: [${ids.join('|')}]`);
+      expect(ids.includes('build'), `build missing from host /agents: [${ids.join('|')}]`);
       const internal = ['compaction', 'title', 'summary', 'openchamber-private-review'];
       for (const name of internal) {
         expect(!ids.includes(name), `internal agent ${name} leaked into host /agents: [${ids.join('|')}]`);
@@ -3718,6 +3745,35 @@ async function runHost() {
       expect(s2.status === 200, `GET session after switch: HTTP ${s2.status}`);
       expect(s2.agent === secondAgent.id, `OpenCode session agent after switch: ${truncate(JSON.stringify(s2.agent))} expected ${secondAgent.id}`);
 
+      // Omitted agent uses the live settings defaultAgent (orchestrator on a fresh store;
+      // an older store may still hold a saved value such as build).
+      const settingsRes = await invoke('GET', '/settings');
+      expectStatus(settingsRes, 200, 'GET /settings (host)');
+      const settingsDefault = settingsRes.json?.settings?.defaultAgent;
+      expect(typeof settingsDefault === 'string' && settingsDefault, `settings.defaultAgent malformed: ${truncate(JSON.stringify(settingsRes.json))}`);
+      const expectedDefault = ids.includes(settingsDefault) ? settingsDefault : 'orchestrator';
+      const defaultTitle = 'reg-类型-默认';
+      const defaultRes = await invoke('POST', '/nodes', { json: { title: defaultTitle, prompt: '' }, timeoutMs: 40000 });
+      expectStatus(defaultRes, 201, 'POST /nodes without agent (host default)');
+      const defaultNode = defaultRes.json?.node;
+      expect(defaultNode?.id && defaultNode?.sessionId, `default-agent create malformed: ${preview(defaultRes)}`);
+      created.push({ id: defaultNode.id, sessionId: defaultNode.sessionId, deleted: false, sessionDeleted: false, label: defaultTitle });
+      expect(defaultNode.agent === expectedDefault, `default host node.agent=${truncate(JSON.stringify(defaultNode.agent))} expected ${expectedDefault}`);
+      const defaultState = await invoke('GET', '/state');
+      expectStatus(defaultState, 200, 'GET /state after default-agent create');
+      const defaultInState = (defaultState.json?.nodes ?? []).find((n) => n.id === defaultNode.id);
+      expect(defaultInState?.agent === expectedDefault, `default host state agent=${truncate(JSON.stringify(defaultInState?.agent))} expected ${expectedDefault}`);
+      const defaultSession = await readSessionAgent(defaultNode.sessionId);
+      expect(defaultSession.status === 200, `GET default-agent session: HTTP ${defaultSession.status}`);
+      expect(defaultSession.agent === expectedDefault, `OpenCode default-agent session agent=${truncate(JSON.stringify(defaultSession.agent))} expected ${expectedDefault}`);
+      const delDefault = await invoke('DELETE', `/nodes/${encodeURIComponent(defaultNode.id)}`);
+      expectStatus(delDefault, 200, 'DELETE default-agent node');
+      markDeleted(created, defaultNode.id);
+      const sdelDefault = await deleteHostSession(defaultNode.sessionId);
+      expect(sdelDefault.status >= 200 && sdelDefault.status < 300, `DELETE session ${defaultNode.sessionId}: HTTP ${sdelDefault.status} ${truncate(sdelDefault.text, 200)}`);
+      const defaultItem = created.find((c) => c.id === defaultNode.id);
+      if (defaultItem) defaultItem.sessionDeleted = true;
+
       const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
       expectStatus(del, 200, 'DELETE agent node');
       markDeleted(created, node.id);
@@ -3726,7 +3782,7 @@ async function runHost() {
       const item = created.find((c) => c.id === node.id);
       if (item) item.sessionDeleted = true;
 
-      return `agents=[${ids.join(',')}] internalFiltered=4; created with ${firstAgent.id}: session+state match; internal switch=400; switched to ${secondAgent.id}: session+state match; node+session deleted`;
+      return `agents=[${ids.join(',')}] internalFiltered=4; default settings=${settingsDefault} -> node/session agent=${expectedDefault}; created with ${firstAgent.id}: session+state match; internal switch=400; switched to ${secondAgent.id}: session+state match; nodes+sessions deleted`;
     });
   } finally {
     await cleanupHost();

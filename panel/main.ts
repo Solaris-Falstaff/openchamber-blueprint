@@ -45,7 +45,7 @@ type BpNode = {
   pendingCount?: number;
   waitingReason?: string | null;
   model?: BpModelRef | null;
-  /** OpenCode agent id (node type); 'build' when unset/legacy. */
+  /** OpenCode agent id (node type); 'orchestrator' when unset/legacy. */
   agent?: string;
   error?: string | null;
   /** Manually placed canvas position; null/absent = auto layered layout. */
@@ -182,7 +182,10 @@ const VIEW_KEY = 'bp-view';
 const DRAG_THRESHOLD = 4;
 
 /** Node type (OpenCode agent) used when a node / the create modal does not choose one. */
-const DEFAULT_AGENT_ID = 'build';
+const DEFAULT_AGENT_ID = 'orchestrator';
+
+/** Canvas grid cell size in content px (mirrors the CSS background-size default). */
+const GRID_STEP = 24;
 
 /** Fallback project directory when the host does not report one (matches the service's DEFAULT_DIRECTORY). */
 const DEFAULT_DIR_FALLBACK = 'C:\\Users\\hspcadmin';
@@ -915,6 +918,7 @@ function buildShell(): void {
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
+  applyViewTransform();
 }
 
 function bindEvents(emptyNew: HTMLButtonElement): void {
@@ -1436,6 +1440,12 @@ function renderEdges(nodes: BpNode[], coords: Map<string, { x: number; y: number
 
 function applyViewTransform(): void {
   canvasInner.style.transform = `translate(${viewX}px, ${viewY}px) scale(${zoom})`;
+  // The grid lives on the viewport (.bp-canvas) so it always fills the canvas;
+  // its offset/scale mirror the content transform, keeping the lines anchored
+  // to canvas coordinates while panning and zooming.
+  const gridSize = GRID_STEP * zoom;
+  canvasEl.style.backgroundSize = `${gridSize}px ${gridSize}px`;
+  canvasEl.style.backgroundPosition = `${viewX}px ${viewY}px`;
   zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
 }
 
@@ -2211,8 +2221,8 @@ async function applyDetailModel(): Promise<void> {
 // Node type / OpenCode agent (GET /agents, POST /nodes/:id/agent)
 //
 // Options always come from the service's `/agents` (which proxies OpenCode
-// `GET /api/agent` and hides internal plumbing agents). `build` is the default
-// for new nodes and for legacy nodes without an `agent` field.
+// `GET /api/agent` and hides internal plumbing agents). `orchestrator` is the
+// default for new nodes and for legacy nodes without an `agent` field.
 // ---------------------------------------------------------------------------
 
 /** Human label for an agent id: `name (id)`, or just the id when both match. */
@@ -2284,7 +2294,7 @@ function populateModalAgents(): void {
       agentSelect.append(option);
     }
     // Initial state pre-selects the configured default agent; if OpenCode no
-    // longer lists it, stay on "default" (the service then falls back to `build`).
+    // longer lists it, stay on "default" (the service then falls back to `orchestrator`).
     const wanted = modalAgentChoice === null ? defaultAgent : modalAgentChoice;
     agentSelect.value = wanted;
     if (agentSelect.value !== wanted) agentSelect.value = '';

@@ -855,6 +855,14 @@ select.bp-input { cursor: pointer; }
   inset: 0;
   overflow: hidden;
   background-color: var(--bp-bg);
+  /* Grid lives on the viewport so it always covers the whole canvas, even when
+     there is no content yet; applyViewTransform() keeps position/size in sync
+     with pan/zoom so the grid moves and scales with the canvas. */
+  background-image:
+    linear-gradient(var(--bp-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--bp-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: 0 0;
 }
 
 .bp-canvas.bp-panning { cursor: grabbing; }
@@ -865,12 +873,6 @@ select.bp-input { cursor: pointer; }
   top: 0;
   transform-origin: 0 0;
   will-change: transform;
-  background-color: var(--bp-bg);
-  background-image:
-    linear-gradient(var(--bp-grid) 1px, transparent 1px),
-    linear-gradient(90deg, var(--bp-grid) 1px, transparent 1px);
-  background-size: 24px 24px;
-  background-position: 0 0;
 }
 
 /* Bottom-right zoom controls (− / percentage / + / fit). */

@@ -45,7 +45,7 @@ type ModelInfo = { providerID: string; id: string; name: string; variants: Array
 type AgentInfo = { id: string; name: string };
 
 /** Node type (OpenCode agent) used when the node does not name one. */
-const DEFAULT_AGENT = 'build';
+const DEFAULT_AGENT = 'orchestrator';
 
 /** Manually pinned canvas position (card top-left, canvas px). Absent/null = auto layout. */
 type NodePosition = { x: number; y: number };
@@ -61,7 +61,7 @@ type StoredNode = {
   directory?: string;
   /** Absent/null = default model (also how legacy nodes without the field are read). */
   model?: NodeModel | null;
-  /** OpenCode agent id (node type); legacy nodes without the field read as `build`. */
+  /** OpenCode agent id (node type); legacy nodes without the field read as `orchestrator`. */
   agent?: string;
   /** Manually placed canvas position; absent/null = auto layered layout (legacy nodes). */
   position?: NodePosition | null;
@@ -129,7 +129,7 @@ type PublicNode = {
   pendingCount: number;
   waitingReason: string | null;
   model: NodeModel | null;
-  /** OpenCode agent id (node type); 'build' when unset/legacy. */
+  /** OpenCode agent id (node type); 'orchestrator' when unset/legacy. */
   agent: string;
   /** Short failure summary while the session has a recorded error; otherwise null. */
   error: string | null;
@@ -538,7 +538,7 @@ function sanitizeNode(value: unknown): StoredNode | null {
   const record = value as Record<string, unknown>;
   if (typeof record.id !== 'string' || !record.id) return null;
   const model = sanitizeStoredModel(record.model);
-  // Legacy nodes have no `agent` field: they were created as `build`.
+  // Legacy nodes have no `agent` field: they fall back to the default type.
   const agent = typeof record.agent === 'string' && record.agent.trim() ? record.agent.trim() : DEFAULT_AGENT;
   // Legacy nodes have no `position` field (and an invalid one is ignored): they render on auto layout.
   const position = sanitizePosition(record.position);
@@ -1697,10 +1697,10 @@ async function handleCreateNode(req: http.IncomingMessage, res: http.ServerRespo
   }
 
   // Optional node type (OpenCode agent); absent/null/empty = the configured
-  // default agent (settings, falling back to `build` when the configured agent
-  // no longer validates). With the stock default (`build`) nothing is looked
-  // up, exactly as before settings existed; a configured default is validated
-  // against GET /api/agent before any session is created.
+  // default agent (settings, falling back to `orchestrator` when the configured
+  // agent no longer validates). With the stock default (`orchestrator`) nothing
+  // is looked up, exactly as before settings existed; a configured default is
+  // validated against GET /api/agent before any session is created.
   let agent: string;
   const rawAgent = body.agent;
   const agentUnset =

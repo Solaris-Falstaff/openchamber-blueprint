@@ -1,6 +1,6 @@
 # Blueprint
 
-OpenChamber 本地扩展（MVP）：一张「多节点 agent 画布」。每个节点对应一个 OpenCode 会话（默认 `agent: build`，可按节点选择 OpenCode agent 作为节点类型），可以单独或批量启动、停止、发消息、看消息。
+OpenChamber 本地扩展（MVP）：一张「多节点 agent 画布」。每个节点对应一个 OpenCode 会话（默认 `agent: orchestrator`，可按节点选择 OpenCode agent 作为节点类型），可以单独或批量启动、停止、发消息、看消息。
 
 - 侧栏面板 + 全屏页面（`contributes.panel` + `contributes.page: true`，同一份 `panel/index.html`）
 - 全部数据经 `host.serviceRequest` 走本扩展的本地 service（Node，HTTP JSON），页面不直连网络
@@ -35,7 +35,7 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
 - 画布：节点卡片按父节点分层自动布局（`depth*160` 向下，同层 `x` 递增 `280`，卡片 `240x110`），父子之间画正交折线。卡片显示名称、状态点（运行中=绿色脉冲 / 空闲=灰 / 未知=黄 / 出错=红）、一行任务描述、`运行`/`停止`。
 - 画布操作：
   - 拖拽节点：按住卡片头部（标题区，不含按钮）拖动，卡片与连线实时跟随；松开后调 `PATCH /nodes/:id { position }` 保存到 `blueprint.json`。位移小于 4px 视为点击（仍会选中卡片）。保存失败时画布上保留新位置并显示错误条。拖动过的节点固定用其 `position` 渲染；没有 `position` 的节点仍按自动分层布局；连线端点跟随实际坐标。
-  - 平移：在空白处按住拖动。
+  - 平移：在空白处按住拖动。画布背景网格始终铺满整个视口（空画布、只有根节点或平移/缩放后都可见），并随画布一起平移、缩放。
   - 缩放：滚轮（或 Ctrl+滚轮）围绕鼠标位置缩放；右下角控件 `− / 百分比 / + / 适应`（`+`/`−` 围绕画布中心步进 10%，范围 40%–180%；`适应` 自动缩放到能看全所有节点，已经能看全时重置 100%；项目筛选生效时只框可见节点）。
   - 平移与缩放状态存在 `host.storage` 的 `bp-view` 键里，刷新后恢复（存储不可用时忽略，只在本次会话生效）。
 - 点击卡片（非按钮区域）打开左侧详情栏：节点信息（含「项目：<目录>」一行）、消息列表（user 右对齐、assistant 左对齐、tool 显示 `[tool] name`）、底部输入框 + `发送`（Ctrl+Enter 也可发送）、`运行`/`停止`/`删除节点`（删除需再点一次确认；只从画布移除，不删 OpenCode 会话）。
@@ -43,7 +43,7 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
   - **模板**：下拉首项是「不使用模板」，之后是设置里保存的模板名称（按名称填入，悬停可看内容）。选中后模板内容原样填入「任务描述」，仍可随意修改；每次打开弹层都重置为「不使用模板」。没有模板时下拉禁用。
   - **默认值跟随设置**：节点类型下拉首项显示「默认（<设置里的默认类型>）」，打开弹层时预选的正是设置里的默认类型；模型下拉首项显示「默认（<设置里的默认模型>）」，有默认模型时预选它及其档位，没有默认模型时首项为「默认（跟随 OpenCode）」。直接选首项表示「不指定、由 service 按设置决定」，与预选具体项的效果相同。
 - 设置弹层（顶栏 `⚙ 设置`）：
-  - **默认节点类型**：下拉来自 `/agents`，即新建节点不选类型时使用的 OpenCode agent（出厂值 `build`）。
+  - **默认节点类型**：下拉来自 `/agents`，即新建节点不选类型时使用的 OpenCode agent（出厂值 `orchestrator`）。
   - **默认模型 / 思考强度**：首项「跟随 OpenCode（不设置）」+ `/models` 里的模型，再配档位。设为「跟随 OpenCode」时新建节点不带模型字段。
   - **Prompt 模板**：每条一个名称输入框（最多 80 字）+ 内容文本域 + `删除`；底部「+ 添加模板」追加一条空行，最多 20 条。名称或内容为空的行无法保存（完全没填的新行在保存时自动忽略）。
   - `保存` → `PATCH /settings`，成功后关闭弹层并在顶部显示「设置已保存」；失败时弹层内显示错误条、表单保留。打开弹层总是重新读取 service 里的设置，所以别的窗口改过也能看到。
@@ -60,14 +60,14 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
 | 方法与路径 | Body | 返回 |
 |---|---|---|
 | `GET /health` | | `200 {}` |
-| `GET /state` | | `200 { nodes: [{id,title,prompt,parentId,sessionId,createdAt,directory,status,model,agent,position}], liveCount, inboxCount }`（`directory` 为节点项目目录，旧数据缺该字段时为 `null`；`model` 为 `{providerID,id,variant?}` 或 `null`=默认模型；`agent` 为 OpenCode agent id，未设置/旧数据为 `build`；`position` 为 `{x,y}` 或 `null`=按自动分层布局（旧数据/新节点为 `null`）；`inboxCount` 为所有可见节点待处理项（permission/form）总数 = 各节点 `pendingCount` 之和）；OpenCode 不可用时 `502/503 { error, detail, nodes(全部 unknown), liveCount: 0, inboxCount }` |
+| `GET /state` | | `200 { nodes: [{id,title,prompt,parentId,sessionId,createdAt,directory,status,model,agent,position}], liveCount, inboxCount }`（`directory` 为节点项目目录，旧数据缺该字段时为 `null`；`model` 为 `{providerID,id,variant?}` 或 `null`=默认模型；`agent` 为 OpenCode agent id，未设置/旧数据为 `orchestrator`；`position` 为 `{x,y}` 或 `null`=按自动分层布局（旧数据/新节点为 `null`）；`inboxCount` 为所有可见节点待处理项（permission/form）总数 = 各节点 `pendingCount` 之和）；OpenCode 不可用时 `502/503 { error, detail, nodes(全部 unknown), liveCount: 0, inboxCount }` |
 | `GET /inbox` | | `200 { items: [{nodeId, nodeTitle, sessionId, kind: "permission"\|"form", id, action?, resources?, message?, form?, ...}] }`：把所有有会话的可见节点（不含回收站）的待办聚合在一起；permission 条目带 `action`/`resources`/`message` 等，form 条目带 `title`/`form`（`Form.Info` 原样）；答复仍走 `POST /nodes/:id/reply`，答复成功或收到对应事件后条目立即从 `/inbox` 消失 |
 | `GET /projects` | 可带 `?current=<abs>` | `200 { projects: [{directory, name, nodeCount}] }`：从画布节点（不含回收站）按 `directory` 去重聚合，`name` 为目录 basename，按 `nodeCount` 降序（同数按目录路径排序）；旧数据无 `directory` 的节点计入缺省目录（服务进程家目录）；`?current=<abs>` 把当前项目也带出（可为 0 个节点） |
 | `GET /models` | 可带 `?directory=<abs>`（缺省为服务进程家目录） | `200 { models: [{providerID,id,name,variants:[{id}]}] }`，代理 OpenCode `GET /api/model`（精简，30s 缓存）；OpenCode 不可用 `502/503 { error, detail }` |
 | `GET /agents` | 可带 `?directory=<abs>`（缺省同 `/models`） | `200 { agents: [{id,name}] }`，代理 OpenCode `GET /api/agent`（精简，30s 缓存），过滤内部 agent（`compaction`、`title`、`summary`、`openchamber-private-review`）；OpenCode 不可用 `502/503 { error, detail }` |
-| `GET /settings` | | `200 { settings: { defaultAgent: "build", defaultModel: {providerID,id,variant?} \| null, templates: [{name,prompt}] } }`（存于 `blueprint.json` 的 `settings`；旧数据无该字段或字段损坏时逐项回落默认值：`build` / `null` / `[]`） |
+| `GET /settings` | | `200 { settings: { defaultAgent: "orchestrator", defaultModel: {providerID,id,variant?} \| null, templates: [{name,prompt}] } }`（存于 `blueprint.json` 的 `settings`；旧数据无该字段或字段损坏时逐项回落默认值：`orchestrator` / `null` / `[]`；旧存储里已保存的 `defaultAgent`（例如 `build`）保持不变，只改新默认） |
 | `PATCH /settings` | `{defaultAgent?, defaultModel?, templates?, directory?}`（任意子集，未传的字段保持不变） | `200 { settings }`（返回保存后的完整设置）。`defaultAgent` 校验同 `POST /nodes`（不存在/内部 agent/非字符串 → `400 invalid-agent`）；`defaultModel` 为 `null` 或 `{providerID,id,variant?}`，校验同 `POST /nodes`（`400 invalid-model` / `400 invalid-variant`，含 hundsun_ai `medium` 拦截）；`templates` 为数组，最多 20 条，每条 `name` 非空且 ≤80 字符、`prompt` 非空（名称/内容会去除首尾空白），否则 `400 invalid-templates`。**任一校验失败即整体不保存**。可选 `directory` 只用于这次校验向哪个项目取 agent/模型列表（缺省为服务进程家目录），不会被保存 |
-| `POST /nodes` | `{title, prompt, parentId?, directory?, model?: {providerID,id,variant?} \| null, agent?}` | `201 { node }`（先校验 model 与 agent 再调 OpenCode `POST /api/session` 建会话，会话 `location.directory` 取 `directory`（字符串且非空，缺省为服务进程家目录，即所选项目目录））。**显式传入优先**：非法模型 `400 invalid-model`，非法档位 `400 invalid-variant`，非法 agent `400 invalid-agent`；显式 `model: null` = 不带模型（OpenCode 默认）。**未传**时取设置里的默认值：`agent` 缺省/空白 → `settings.defaultAgent`（出厂 `build`；默认值为 `build` 时不查 agent 列表，与以前行为一致）；`model` 缺省 → `settings.defaultModel`。**默认值失效不会卡住建节点**：若默认模型已不在 `/api/model` 列表里、默认 agent 已不在 `/api/agent` 列表里，节点照常创建，分别回落到 OpenCode 默认模型 / `build`（节点记录 `model: null`） |
+| `POST /nodes` | `{title, prompt, parentId?, directory?, model?: {providerID,id,variant?} \| null, agent?}` | `201 { node }`（先校验 model 与 agent 再调 OpenCode `POST /api/session` 建会话，会话 `location.directory` 取 `directory`（字符串且非空，缺省为服务进程家目录，即所选项目目录））。**显式传入优先**：非法模型 `400 invalid-model`，非法档位 `400 invalid-variant`，非法 agent `400 invalid-agent`；显式 `model: null` = 不带模型（OpenCode 默认）。**未传**时取设置里的默认值：`agent` 缺省/空白 → `settings.defaultAgent`（出厂 `orchestrator`；默认值为 `orchestrator` 时不查 agent 列表，与以前行为一致）；`model` 缺省 → `settings.defaultModel`。**默认值失效不会卡住建节点**：若默认模型已不在 `/api/model` 列表里、默认 agent 已不在 `/api/agent` 列表里，节点照常创建，分别回落到 OpenCode 默认模型 / `orchestrator`（节点记录 `model: null`） |
 | `PATCH /nodes/:id` | `{title?, prompt?, position?: {x:number, y:number} \| null}` | `200 { node }`；`position` 为数字对象时保存手动位置（落盘 `blueprint.json`），`null` 清空回自动布局，其它形状（缺 x/y、非数字、NaN 等）`400 invalid-position` 且不改动任何字段；未知节点 `404 node-not-found`。不改 model/agent（切换模型用 `POST /nodes/:id/model`，切换节点类型用 `POST /nodes/:id/agent`） |
 | `POST /nodes/:id/model` | `{model: {providerID,id,variant?} \| null}` | `200 { node }`；非 null 时校验后转发 OpenCode `POST /api/session/{sid}/model`，成功才更新存储（节点无会话时只更新本地记录）；`null` 恢复默认：仅清空本地记录（OpenCode 没有清空会话模型的接口，会话实际模型以 OpenCode 为准） |
 | `POST /nodes/:id/agent` | `{agent}` | `200 { node }`；校验 agent 存在且非内部 agent（否则 `400 invalid-agent`），转发 OpenCode `POST /api/session/{sid}/agent`，成功才更新存储（节点无会话时只更新本地记录）；未知节点 `404` |
@@ -99,7 +99,7 @@ node tests/regression.mjs --mode standalone   # 临时端口/token/数据目录/
 node tests/regression.mjs --mode host         # 经宿主代理 POST http://127.0.0.1:57123/api/guests/blueprint/service/request 走真实链路（默认模式）
 ```
 
-- standalone：鉴权、坏请求、CRUD、父子节点、消息、say、stop、删除、重启持久化、空状态 start-all/stop-all、模型/档位（`/models` 透传、建节点带 model+variant、不带 model 为默认、非法 model/variant 400、`POST /nodes/:id/model` 切换与清空、旧数据无 model 字段兼容）、节点类型/agent（`/agents` 透传并过滤内部 agent、建节点带 agent、默认 build、非法/内部 agent 400 且不建会话、`POST /nodes/:id/agent` 切换、旧数据无 agent 字段为 build）、画布位置（`PATCH /nodes/:id {position:{x,y}}` 保存并落盘、`position:null` 清空、非法 position → `400 invalid-position`、旧数据无 position → `position: null`、回收站恢复保留 position）、多项目（`/state` 各节点 `directory`；`GET /projects` 去重聚合/nodeCount/`name`=basename/排序；软删后项目消失、`?current=` 带出零节点项目、恢复后 directory 保留；旧数据无 directory 字段在 `/state` 为 `null` 且计入缺省目录）、收件箱（`GET /inbox` 聚合各节点权限请求与表单、`/state.inboxCount` 同步、答复/事件/回收站移除条目）、设置与模板（`GET /settings` 默认值、`PATCH /settings` 更新默认类型/默认模型/模板并落盘、17 种非法输入 400 且不保存、`POST /nodes` 缺省时采用设置、显式传入覆盖、`defaultModel: null` 与显式 `model: null` 不带 model 字段、默认模型/类型失效时仍建节点并回落、重启后设置保持、旧数据无/坏 `settings` 字段容错）、批量并发（假 OpenCode 每个 prompt/interrupt 延迟 300ms，5 节点 `start-all`/`stop-all` 远低于串行耗时、`results` 顺序保持、单个会话失败其余照常）。共 47 条。
+- standalone：鉴权、坏请求、CRUD、父子节点、消息、say、stop、删除、重启持久化、空状态 start-all/stop-all、模型/档位（`/models` 透传、建节点带 model+variant、不带 model 为默认、非法 model/variant 400、`POST /nodes/:id/model` 切换与清空、旧数据无 model 字段兼容）、节点类型/agent（`/agents` 透传并过滤内部 agent、建节点带 agent、默认 orchestrator 且不额外查 agent 列表、显式 build 仍可用且优先、非法/内部 agent 400 且不建会话、`POST /nodes/:id/agent` 切换、旧数据无 agent 字段为 orchestrator）、画布位置（`PATCH /nodes/:id {position:{x,y}}` 保存并落盘、`position:null` 清空、非法 position → `400 invalid-position`、旧数据无 position → `position: null`、回收站恢复保留 position）、多项目（`/state` 各节点 `directory`；`GET /projects` 去重聚合/nodeCount/`name`=basename/排序；软删后项目消失、`?current=` 带出零节点项目、恢复后 directory 保留；旧数据无 directory 字段在 `/state` 为 `null` 且计入缺省目录）、收件箱（`GET /inbox` 聚合各节点权限请求与表单、`/state.inboxCount` 同步、答复/事件/回收站移除条目）、设置与模板（`GET /settings` 默认值、`PATCH /settings` 更新默认类型/默认模型/模板并落盘、17 种非法输入 400 且不保存、`POST /nodes` 缺省时采用设置、显式传入覆盖、`defaultModel: null` 与显式 `model: null` 不带 model 字段、默认模型/类型失效时仍建节点并回落、重启后设置保持、旧数据无/坏 `settings` 字段容错）、批量并发（假 OpenCode 每个 prompt/interrupt 延迟 300ms，5 节点 `start-all`/`stop-all` 远低于串行耗时、`results` 顺序保持、单个会话失败其余照常）。共 47 条。
 - host：真实 OpenCode 建节点/启动/回复/say/停止/删除；`/models` 与模型/档位切换；`/agents` 与节点类型切换（不额外发 prompt，创建后核对 OpenCode 会话 agent，再切到另一个 agent 并核对 `/state` 与会话，最后删除节点与会话）；节点标题统一 `reg-` 前缀，只操作自己创建的节点 id，结束后清理节点与对应的 OpenCode 会话（`DELETE /api/session/<sid>`）。若 `/state` 里存在非本轮创建的节点，`start-all`/`stop-all` 用例会 SKIP（避免启动/停止别人的节点）。
 - 每条用例打印 `PASS`/`FAIL`（或 `SKIP`），最后汇总；有 FAIL 时退出码 1，否则 0。
 
@@ -133,6 +133,6 @@ tests/regression.mjs 接口层回归脚本（--mode standalone / --mode host）
 - 画布平移/缩放状态（`host.storage` 的 `bp-view`）是宿主实例级偏好；存储不可用时只在本次会话生效。
 - 节点状态只区分 `running` / `idle`（由 `GET /api/session/active` 对照）、`unknown`（OpenCode 不可用）；`error` 预留给后续的逐节点错误检测。
 - 全部启动/停止以并发上限 4 执行（见上文）；节点很多（几十个）且 OpenCode 响应慢时，仍可能接近页面 `serviceRequest` 的 20 秒上限。
-- 设置里的默认模型/默认类型只在保存时校验一次。之后模型或 agent 从 OpenCode 列表里消失，新建节点不会报错，而是静默回落到 OpenCode 默认模型 / `build`（设置弹层里该项会保留显示并带提示，方便发现并改掉）。
+- 设置里的默认模型/默认类型只在保存时校验一次。之后模型或 agent 从 OpenCode 列表里消失，新建节点不会报错，而是静默回落到 OpenCode 默认模型 / `orchestrator`（设置弹层里该项会保留显示并带提示，方便发现并改掉）。
 - 新建弹层的模型下拉在设置了默认模型后没有单独的「跟随 OpenCode」项（首项即默认模型）；想让新节点不带模型，先在设置里把默认模型改回「跟随 OpenCode」。
 - 页面宽度 ≤ 640px 时详情栏改为覆盖在画布上方。
