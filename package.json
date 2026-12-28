@@ -1,0 +1,47 @@
+{
+  "name": "blueprint",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "author": "Solaris-Falstaff",
+  "description": "OpenChamber extension: Blueprint 2.0 style multi-node agent canvas (MVP).",
+  "keywords": [
+    "openchamber",
+    "openchamber-extension",
+    "blueprint",
+    "canvas",
+    "opencode",
+    "agents"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Solaris-Falstaff/openchamber-blueprint.git"
+  },
+  "homepage": "https://github.com/Solaris-Falstaff/openchamber-blueprint#readme",
+  "scripts": {
+    "build": "openchamber-guest-bundle panel/main.ts panel/main.js && openchamber-guest-bundle --node service/main.ts service/main.js",
+    "check": "openchamber-guest-check"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.12.2"
+    },
+    "id": "blueprint",
+    "name": "Blueprint",
+    "icon": "rocket",
+    "contributes": {
+      "panel": {
+        "entry": "panel/index.html"
+      },
+      "page": true,
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host"
+      }
+    }
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.12.2-canary.20261227.73"
+  }
+}

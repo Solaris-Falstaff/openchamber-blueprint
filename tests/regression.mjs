@@ -1,0 +1,3029 @@
+#!/usr/bin/env node
+/**
+ * Blueprint extension: interface-level functional regression.
+ *
+ * Usage:
+ *   node tests/regression.mjs                   # same as --mode host
+ *   node tests/regression.mjs --mode host       # through the running OpenChamber host proxy
+ *   node tests/regression.mjs --mode standalone # isolated service + in-process fake OpenCode
+ *
+ * --mode host
+ *   Talks to the live blueprint service through
+ *   POST http://127.0.0.1:57123/api/guests/blueprint/service/request
+ *   with { method, path, body? } where `body` is a JSON string and is OMITTED when there is no
+ *   body (sending `body: null` is rejected by the host as invalid-request).
+ *   Uses the real OpenCode via the desktop proxy: creates 2 sessions, sends at most two short
+ *   prompts (plus one start-all round that is stopped right away), then deletes the nodes it
+ *   created and their OpenCode sessions.
+ *   Only node ids created by this run are ever patched/deleted. start-all / stop-all are skipped
+ *   (SKIP) when /state contains nodes this run did not create, because the real service would
+ *   start/stop those user nodes too.
+ *
+ * --mode standalone
+ *   Spawns `node service/main.js` with a temp port, temp token, temp data dir and a temp HOME
+ *   whose settings.json points desktopLocalPort at a fake OpenCode HTTP server served in-process.
+ *   Nothing outside the temp directory is touched and no real OpenCode / model tokens are used.
+ *   Restart persistence is covered by killing and re-spawning the service on the same data dir.
+ *   The real OpenCode start/prompt path is covered by host mode (cases 14-19).
+ *
+ * Exit code: 0 when there is no FAIL case, 1 otherwise.
+ * Console output is ASCII; test payloads may contain UTF-8 (Chinese) text.
+ */
+import http from 'node:http';
+import net from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const EXT_DIR = path.resolve(HERE, '..');
+const SERVICE_ENTRY = path.join(EXT_DIR, 'service', 'main.js');
+
+const HOST_BASE = 'http://127.0.0.1:57123';
+const HOST_PROXY = `${HOST_BASE}/api/guests/blueprint/service/request`;
+const REG_PREFIX = 'reg-';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class SkipError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SkipError';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tiny test harness
+// ---------------------------------------------------------------------------
+
+const results = [];
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+function truncate(text, max = 360) {
+  const s = String(text ?? '');
+  return s.length > max ? `${s.slice(0, max)}...(+${s.length - max} chars)` : s;
+}
+
+function preview(res) {
+  if (!res) return '(no response)';
+  return truncate(String(res.raw ?? '').replace(/\s+/g, ' ').slice(0, 260));
+}
+
+async function runCase(id, name, fn) {
+  const t0 = Date.now();
+  try {
+    const detail = await fn();
+    const ms = Date.now() - t0;
+    const text = detail ? String(detail) : '';
+    results.push({ status: 'PASS', id, name, detail: text, ms });
+    console.log(`PASS [${pad2(id)}] ${name} (${ms}ms)${text ? ` -- ${text}` : ''}`);
+  } catch (error) {
+    const ms = Date.now() - t0;
+    if (error instanceof SkipError) {
+      results.push({ status: 'SKIP', id, name, detail: error.message, ms });
+      console.log(`SKIP [${pad2(id)}] ${name} -- ${error.message}`);
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    results.push({ status: 'FAIL', id, name, detail: message, ms });
+    console.log(`FAIL [${pad2(id)}] ${name} (${ms}ms) -- ${truncate(message, 800)}`);
+  }
+}
+
+function expect(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function expectStatus(res, expected, label) {
+  if (!res || res.status !== expected) {
+    throw new Error(`${label}: expected HTTP ${expected}, got ${res ? res.status : 'n/a'}; body=${preview(res)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mode: standalone helpers
+// ---------------------------------------------------------------------------
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const address = srv.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function makeStandaloneClient(state) {
+  return async function invoke(method, pathname, opts = {}) {
+    const headers = {};
+    if (opts.auth !== 'none') {
+      headers.authorization = opts.auth === 'wrong' ? 'Bearer definitely-wrong-token' : `Bearer ${state.token}`;
+    }
+    let body;
+    if (opts.json !== undefined) {
+      body = JSON.stringify(opts.json);
+      headers['content-type'] = 'application/json';
+    } else if (opts.raw !== undefined) {
+      body = opts.raw;
+      headers['content-type'] = 'application/json';
+    }
+    let res;
+    try {
+      res = await fetch(`http://127.0.0.1:${state.port}${pathname}`, {
+        method,
+        headers,
+        body,
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 15000),
+      });
+    } catch (error) {
+      throw new Error(`${method} ${pathname}: standalone service unreachable on port ${state.port}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const raw = await res.text();
+    let json = null;
+    try {
+      json = raw ? JSON.parse(raw) : null;
+    } catch {
+      /* not json */
+    }
+    return { status: res.status, json, raw };
+  };
+}
+
+/**
+ * In-process fake OpenCode / OpenChamber desktop proxy. Only the endpoints the blueprint service
+ * calls are implemented. Sessions live in memory; prompt calls append a user message and never
+ * generate an assistant reply, so nothing costs tokens.
+ */
+/** Fake OpenCode model catalogue, shaped like the real `GET /api/model` data[] entries. */
+const FAKE_MODELS = [
+  {
+    id: 'fake-alpha',
+    modelID: 'fake-alpha',
+    providerID: 'fake-provider',
+    type: 'chat',
+    name: 'Fake Alpha',
+    variants: [{ id: 'low', settings: { reasoningEffort: 'low' } }, { id: 'high', settings: { reasoningEffort: 'high' } }],
+    enabled: true,
+  },
+  {
+    id: 'fake-beta',
+    modelID: 'fake-beta',
+    providerID: 'fake-provider',
+    type: 'chat',
+    name: 'Fake Beta',
+    variants: [],
+    enabled: true,
+  },
+  {
+    // hundsun_ai lists `medium` in /api/model even though its gateway rejects it:
+    // the blueprint service must hide `medium` from GET /models and refuse it on write.
+    id: 'hs-deepseek-flash-latest',
+    modelID: 'hs-deepseek-flash-latest',
+    providerID: 'hundsun_ai',
+    type: 'chat',
+    name: 'DeepSeek Flash Latest',
+    variants: [
+      { id: 'low', settings: { reasoningEffort: 'low' } },
+      { id: 'medium', settings: { reasoningEffort: 'medium' } },
+      { id: 'high', settings: { reasoningEffort: 'high' } },
+    ],
+    enabled: true,
+  },
+];
+
+/** Fake OpenCode agent catalogue, shaped like the real `GET /api/agent` data[] entries. */
+const FAKE_AGENTS = [
+  { id: 'orchestrator', name: 'orchestrator', mode: 'primary', hidden: false },
+  { id: 'build', name: 'Build', mode: 'primary', hidden: false },
+  { id: 'plan', name: 'Plan', mode: 'primary', hidden: false },
+  { id: 'explorer', name: 'explorer', mode: 'subagent', hidden: false },
+  // internal plumbing agents: must never appear in GET /agents nor be accepted
+  { id: 'compaction', name: 'Compaction', mode: 'primary', hidden: true },
+  { id: 'title', name: 'Title', mode: 'primary', hidden: true },
+  { id: 'summary', name: 'Summary', mode: 'primary', hidden: true },
+  { id: 'openchamber-private-review', name: 'openchamber-private-review', mode: 'primary', hidden: true },
+];
+
+function startFakeOpencode() {
+  const sessions = new Map();
+  const active = new Set();
+  const counters = {
+    sessionCreates: 0,
+    sessionCreateBodies: [], // body of every POST /api/session (checks `model`/`agent`)
+    modelListRequests: [], // { directory } for every GET /api/model
+    modelSwitches: [], // { sessionId, body } for every POST /api/session/{sid}/model
+    agentListRequests: [], // { directory } for every GET /api/agent
+    agentSwitches: [], // { sessionId, body } for every POST /api/session/{sid}/agent
+    prompts: [],
+    interrupts: [],
+    sessionDeletes: [], // sessionId of every DELETE /api/session/{sid}
+    permissionReplies: [], // { sessionId, requestId, body }
+    formReplies: [], // { sessionId, formId, body }
+    formCancels: [], // { sessionId, formId, message }
+  };
+  const sseClients = new Set();
+  /** Test-controlled faults: promptStatus != 0 makes POST prompt fail; sessionDeleteDelayMs delays DELETE /api/session/{sid}. */
+  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0 };
+  const exposed = { sessions, active, counters, sseClients, models: FAKE_MODELS, agents: FAKE_AGENTS, faults };
+  /** Pushes one `data: {json}` SSE frame to every subscriber (blueprint service). */
+  exposed.pushEvent = (event) => {
+    const frame = `data: ${JSON.stringify(event)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    let body = null;
+    try {
+      body = raw ? JSON.parse(raw) : null;
+    } catch {
+      /* ignore */
+    }
+    const method = (req.method ?? 'GET').toUpperCase();
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const pathname = url.pathname;
+    const send = (status, payload) => {
+      const text = JSON.stringify(payload);
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(text) });
+      res.end(text);
+    };
+    const sendEmpty = (status) => {
+      res.writeHead(status);
+      res.end();
+    };
+
+    if (method === 'GET' && pathname === '/api/event') {
+      // SSE stream like OpenCode's /api/event: `data: {json}` frames, `: heartbeat` comments.
+      // The `types` query filter is accepted and ignored (the fake only pushes what tests push).
+      try {
+        res.socket?.setTimeout(0);
+      } catch {
+        /* ignore */
+      }
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      res.flushHeaders?.();
+      sseClients.add(res);
+      res.write(`data: ${JSON.stringify({ type: 'server.connected', data: {} })}\n\n`);
+      req.on('close', () => {
+        sseClients.delete(res);
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/model') {
+      const directory = url.searchParams.get('location[directory]') ?? '';
+      counters.modelListRequests.push({ directory });
+      return send(200, { location: { directory }, data: FAKE_MODELS });
+    }
+    if (method === 'GET' && pathname === '/api/agent') {
+      const directory = url.searchParams.get('location[directory]') ?? '';
+      counters.agentListRequests.push({ directory });
+      return send(200, { location: { directory }, data: FAKE_AGENTS });
+    }
+    if (method === 'POST' && pathname === '/api/session') {
+      counters.sessionCreates += 1;
+      counters.sessionCreateBodies.push(body);
+      const id = `ses-reg-${counters.sessionCreates}-${crypto.randomBytes(3).toString('hex')}`;
+      sessions.set(id, {
+        id,
+        title: typeof body?.title === 'string' ? body.title : '',
+        model: body?.model ?? null,
+        agent: typeof body?.agent === 'string' ? body.agent : null,
+        messages: [],
+      });
+      return send(200, { data: { id } });
+    }
+    if (method === 'GET' && pathname === '/api/session/active') {
+      return send(200, { data: [...active] });
+    }
+    const match = /^\/api\/session\/([^/]+)(?:\/(.*))?$/.exec(pathname);
+    if (match) {
+      const sid = decodeURIComponent(match[1]);
+      const rest = match[2] ?? '';
+      const session = sessions.get(sid);
+      if (!session) return send(404, { error: 'fake-session-not-found', sid });
+      // DELETE /api/session/{sid} -> 204 (session removed)
+      if (method === 'DELETE' && rest === '') {
+        if (faults.sessionDeleteDelayMs > 0) await sleep(faults.sessionDeleteDelayMs);
+        counters.sessionDeletes.push(sid);
+        sessions.delete(sid);
+        active.delete(sid);
+        return sendEmpty(204);
+      }
+      if (method === 'POST' && rest === 'prompt') {
+        if (faults.promptStatus) {
+          return send(faults.promptStatus, faults.promptBody ?? { error: 'fake-prompt-failed', message: 'simulated provider failure' });
+        }
+        const text = typeof body?.text === 'string' ? body.text : '';
+        counters.prompts.push({ sessionId: sid, text });
+        session.messages.push({ id: `msg-${sid}-u-${session.messages.length + 1}`, type: 'user', text, time: Date.now() });
+        return send(200, { ok: true });
+      }
+      if (method === 'POST' && rest === 'interrupt') {
+        counters.interrupts.push(sid);
+        return send(200, { ok: true });
+      }
+      if (method === 'GET' && rest === 'message') {
+        return send(200, { data: session.messages });
+      }
+      // POST /api/session/{sid}/permission/{requestID}/reply  body { decision: 'once'|'always'|'reject', message? } -> 204
+      const permReply = /^permission\/([^/]+)\/reply$/.exec(rest);
+      if (permReply && method === 'POST') {
+        const requestId = decodeURIComponent(permReply[1]);
+        const decision = body?.decision;
+        if (decision !== 'once' && decision !== 'always' && decision !== 'reject') {
+          return send(400, { error: 'fake-invalid-decision', decision });
+        }
+        counters.permissionReplies.push({ sessionId: sid, requestId, body });
+        return sendEmpty(204);
+      }
+      // POST /api/session/{sid}/form/{formID}/reply  body { answer: {...} } -> 204
+      const formReply = /^form\/([^/]+)\/reply$/.exec(rest);
+      if (formReply && method === 'POST') {
+        const formId = decodeURIComponent(formReply[1]);
+        if (!body || typeof body !== 'object' || !body.answer || typeof body.answer !== 'object' || Array.isArray(body.answer)) {
+          return send(400, { error: 'fake-invalid-form-reply' });
+        }
+        counters.formReplies.push({ sessionId: sid, formId, body });
+        return sendEmpty(204);
+      }
+      // DELETE /api/session/{sid}/form/{formID}?message=... -> 204
+      const formCancel = /^form\/([^/]+)$/.exec(rest);
+      if (formCancel && method === 'DELETE') {
+        const formId = decodeURIComponent(formCancel[1]);
+        counters.formCancels.push({ sessionId: sid, formId, message: url.searchParams.get('message') ?? undefined });
+        return sendEmpty(204);
+      }
+      // POST /api/session/{sid}/model  body { model: { providerID, id, variant? } } -> 200 {ok:true}
+      if (method === 'POST' && rest === 'model') {
+        const prev = counters.modelSwitches.length;
+        counters.modelSwitches.push({ sessionId: sid, body });
+        if (!body || typeof body !== 'object' || !body.model || typeof body.model.providerID !== 'string' || typeof body.model.id !== 'string') {
+          counters.modelSwitches.length = prev;
+          return send(400, { error: 'fake-invalid-model', body });
+        }
+        session.model = body.model;
+        return send(200, { ok: true });
+      }
+      // POST /api/session/{sid}/agent  body { agent } -> 200 {ok:true}
+      if (method === 'POST' && rest === 'agent') {
+        const prev = counters.agentSwitches.length;
+        counters.agentSwitches.push({ sessionId: sid, body });
+        if (!body || typeof body !== 'object' || typeof body.agent !== 'string' || !body.agent) {
+          counters.agentSwitches.length = prev;
+          return send(400, { error: 'fake-invalid-agent', body });
+        }
+        session.agent = body.agent;
+        return send(200, { ok: true });
+      }
+      if (method === 'GET' && rest === '') {
+        return send(200, {
+          data: {
+            id: sid,
+            title: session.title,
+            ...(session.model ? { model: session.model } : {}),
+            ...(session.agent ? { agent: session.agent } : {}),
+          },
+        });
+      }
+      return send(404, { error: 'fake-route-not-found', method, pathname });
+    }
+    return send(404, { error: 'fake-not-found', method, pathname });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      resolve({
+        port: typeof address === 'object' && address ? address.port : 0,
+        ...exposed,
+        close() {
+          try {
+            server.closeAllConnections?.();
+          } catch {
+            /* ignore */
+          }
+          try {
+            server.close();
+          } catch {
+            /* ignore */
+          }
+        },
+      });
+    });
+  });
+}
+
+function rmTmp(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
+  } catch (error) {
+    console.log(`CLEANUP rm temp dir failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mode: standalone cases (1-12)
+// ---------------------------------------------------------------------------
+
+async function runStandalone() {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'blueprint-reg-'));
+  const dataDir = path.join(tmpRoot, 'data');
+  const fakeHome = path.join(tmpRoot, 'home');
+  fs.mkdirSync(path.join(fakeHome, '.config', 'openchamber'), { recursive: true });
+
+  const fakeOc = await startFakeOpencode();
+  fs.writeFileSync(
+    path.join(fakeHome, '.config', 'openchamber', 'settings.json'),
+    JSON.stringify({ desktopLocalPort: fakeOc.port }),
+    'utf8',
+  );
+
+  const client = { port: 0, token: `reg-token-${crypto.randomBytes(6).toString('hex')}` };
+  const invoke = makeStandaloneClient(client);
+  const created = []; // { id, sessionId, deleted }
+  const ctx = { n1: null, n2: null, m1: null, m2: null };
+  let child = null;
+  let stderrBuf = '';
+
+  async function startService() {
+    const port = await getFreePort();
+    stderrBuf = '';
+    const env = {
+      ...process.env,
+      USERPROFILE: fakeHome,
+      HOME: fakeHome,
+      OPENCHAMBER_SERVICE_PORT: String(port),
+      OPENCHAMBER_SERVICE_TOKEN: client.token,
+      OPENCHAMBER_SERVICE_DATA_DIR: dataDir,
+    };
+    const proc = spawn(process.execPath, [SERVICE_ENTRY], {
+      cwd: EXT_DIR,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    proc.stderr.on('data', (d) => {
+      stderrBuf += String(d);
+    });
+    proc.stdout.on('data', () => {});
+    proc._exitPromise = new Promise((resolve) => proc.once('exit', (code, signal) => resolve({ code, signal })));
+    child = proc;
+
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      if (proc.exitCode !== null) {
+        throw new Error(`standalone service exited early (code ${proc.exitCode}): ${truncate(stderrBuf, 300)}`);
+      }
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/health`, { headers: { authorization: `Bearer ${client.token}` } });
+        await res.text().catch(() => {});
+        if (res.status === 200) {
+          client.port = port;
+          return;
+        }
+      } catch {
+        /* not listening yet */
+      }
+      await sleep(100);
+    }
+    throw new Error(`standalone service did not answer /health within 10s: ${truncate(stderrBuf, 300)}`);
+  }
+
+  async function stopService() {
+    const proc = child;
+    if (!proc) return;
+    child = null;
+    if (proc.exitCode !== null) return;
+    try {
+      proc.kill();
+    } catch {
+      /* ignore */
+    }
+    const done = await Promise.race([proc._exitPromise.then(() => true), sleep(4000).then(() => false)]);
+    if (!done) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+      await Promise.race([proc._exitPromise, sleep(2000)]);
+    }
+  }
+
+  async function cleanupStandalone() {
+    if (child) {
+      for (const item of created) {
+        if (item.deleted) continue;
+        try {
+          const res = await invoke('DELETE', `/nodes/${encodeURIComponent(item.id)}`);
+          if (res.status === 200 || res.status === 404) item.deleted = true;
+          console.log(`CLEANUP standalone node ${item.id}: HTTP ${res.status}`);
+        } catch (error) {
+          console.log(`CLEANUP standalone node ${item.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    await stopService();
+    try {
+      fakeOc.close();
+    } catch {
+      /* ignore */
+    }
+    rmTmp(tmpRoot);
+  }
+
+  process.once('SIGINT', () => {
+    cleanupStandalone()
+      .catch(() => {})
+      .finally(() => process.exit(130));
+  });
+
+  try {
+    await startService();
+
+    await runCase(1, 'auth: missing/wrong Bearer -> 401, valid Bearer -> /health 200', async () => {
+      const noAuthHealth = await invoke('GET', '/health', { auth: 'none' });
+      expect(noAuthHealth.status === 401, `GET /health without Authorization: expected 401, got ${noAuthHealth.status}; body=${preview(noAuthHealth)}`);
+      const noAuthState = await invoke('GET', '/state', { auth: 'none' });
+      expect(noAuthState.status === 401, `GET /state without Authorization: expected 401, got ${noAuthState.status}; body=${preview(noAuthState)}`);
+      const wrongState = await invoke('GET', '/state', { auth: 'wrong' });
+      expect(wrongState.status === 401, `GET /state with wrong Bearer: expected 401, got ${wrongState.status}; body=${preview(wrongState)}`);
+      const okHealth = await invoke('GET', '/health');
+      expectStatus(okHealth, 200, 'GET /health with valid Bearer');
+      return `no-auth /health=${noAuthHealth.status}, no-auth /state=${noAuthState.status}, wrong-bearer /state=${wrongState.status}, valid /health=${okHealth.status}`;
+    });
+
+    await runCase(2, 'initial GET /state is {nodes:[], liveCount:0}', async () => {
+      const res = await invoke('GET', '/state');
+      expectStatus(res, 200, 'GET /state');
+      const body = res.json;
+      expect(body && typeof body === 'object', `state body is not an object: ${preview(res)}`);
+      expect(Array.isArray(body.nodes), 'state.nodes is not an array');
+      expect(body.nodes.length === 0, `state.nodes should be empty, got ${body.nodes.length}`);
+      expect(body.liveCount === 0, `state.liveCount should be 0, got ${body.liveCount}`);
+      return 'nodes=[] liveCount=0';
+    });
+
+    await runCase(3, 'POST /nodes rejects missing title, bad JSON, unknown parentId -> 400', async () => {
+      const sessionsBefore = fakeOc.counters.sessionCreates;
+      const missingTitle = await invoke('POST', '/nodes', { json: { prompt: 'reg no title' } });
+      expectStatus(missingTitle, 400, 'POST /nodes without title');
+      expect(missingTitle.json?.error === 'title-required', `expected error title-required, got ${JSON.stringify(missingTitle.json)}`);
+      const blankTitle = await invoke('POST', '/nodes', { json: { title: '   ', prompt: 'reg blank title' } });
+      expectStatus(blankTitle, 400, 'POST /nodes with blank title');
+      const badJson = await invoke('POST', '/nodes', { raw: '{"title": "reg-bad-json"' });
+      expectStatus(badJson, 400, 'POST /nodes with malformed JSON');
+      expect(badJson.json?.error === 'invalid-json', `expected error invalid-json, got ${JSON.stringify(badJson.json)}`);
+      const badParent = await invoke('POST', '/nodes', { json: { title: 'reg-orphan', prompt: 'x', parentId: 'node-does-not-exist' } });
+      expectStatus(badParent, 400, 'POST /nodes with unknown parentId');
+      expect(badParent.json?.error === 'parent-not-found', `expected error parent-not-found, got ${JSON.stringify(badParent.json)}`);
+      expect(
+        fakeOc.counters.sessionCreates === sessionsBefore,
+        `bad requests must not create OpenCode sessions (before=${sessionsBefore}, after=${fakeOc.counters.sessionCreates})`,
+      );
+      return `missing-title=400(${missingTitle.json?.error}), blank-title=400, bad-json=400(${badJson.json?.error}), bad-parent=400(${badParent.json?.error}); no session created`;
+    });
+
+    await runCase(4, 'POST /nodes (Chinese title/prompt) -> 201, visible in /state and blueprint.json', async () => {
+      const title = 'reg-根节点-回归';
+      const prompt = '只回复一个词：pong。不要调用任何工具。';
+      const res = await invoke('POST', '/nodes', { json: { title, prompt, directory: tmpRoot } });
+      expectStatus(res, 201, 'POST /nodes');
+      const node = res.json?.node;
+      expect(node && typeof node.id === 'string' && node.id.length > 0, `response has no node.id: ${preview(res)}`);
+      expect(typeof node.sessionId === 'string' && node.sessionId.length > 0, `response has no node.sessionId: ${truncate(JSON.stringify(node))}`);
+      expect(node.title === title, `node.title expected ${title}, got ${node.title}`);
+      expect(node.prompt === prompt, 'node.prompt mismatch');
+      expect(node.parentId === null, `node.parentId expected null, got ${node.parentId}`);
+      expect(node.status === 'idle', `node.status expected idle, got ${node.status}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      ctx.n1 = node;
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after create');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(inState, `created node ${node.id} missing from /state`);
+      expect(inState.title === title && inState.prompt === prompt && inState.parentId === null, `state node mismatch: ${truncate(JSON.stringify(inState))}`);
+      expect(inState.sessionId === node.sessionId, 'state sessionId differs from create response');
+
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      expect(fs.existsSync(storeFile), `store file not found: ${storeFile}`);
+      const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(
+        Array.isArray(stored.nodes) && stored.nodes.some((n) => n.id === node.id && n.sessionId === node.sessionId),
+        `blueprint.json does not contain node ${node.id}: ${truncate(JSON.stringify(stored))}`,
+      );
+      return `id=${node.id} sessionId=${node.sessionId} stateNodes=${state.json.nodes.length} store=blueprint.json`;
+    });
+
+    await runCase(5, 'POST /nodes with parentId creates a child under the parent', async () => {
+      expect(ctx.n1, 'dependency missing: root node from case 4 was not created');
+      const title = 'reg-子节点-回归';
+      const res = await invoke('POST', '/nodes', { json: { title, prompt: '只回复一个词：pong。不要调用任何工具。', parentId: ctx.n1.id, directory: tmpRoot } });
+      expectStatus(res, 201, 'POST /nodes child');
+      const node = res.json?.node;
+      expect(node && typeof node.id === 'string' && node.id.length > 0, `child response has no node.id: ${preview(res)}`);
+      expect(typeof node.sessionId === 'string' && node.sessionId.length > 0, `child response has no node.sessionId: ${truncate(JSON.stringify(node))}`);
+      expect(node.parentId === ctx.n1.id, `child.parentId expected ${ctx.n1.id}, got ${node.parentId}`);
+      expect(node.id !== ctx.n1.id, 'child reused the parent id');
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      ctx.n2 = node;
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after child create');
+      const nodes = state.json?.nodes ?? [];
+      const childInState = nodes.find((n) => n.id === node.id);
+      const parentInState = nodes.find((n) => n.id === ctx.n1.id);
+      expect(childInState?.parentId === ctx.n1.id, `child parentId in state: ${childInState?.parentId}`);
+      expect(parentInState, 'parent node missing from state');
+      expect(nodes.length === 2, `expected 2 nodes in state, got ${nodes.length}`);
+      return `child=${node.id} parentId=${childInState.parentId} stateNodes=${nodes.length}`;
+    });
+
+    await runCase(6, 'PATCH /nodes/:id renames the node and /state reflects it', async () => {
+      expect(ctx.n2, 'dependency missing: child node from case 5 was not created');
+      const newTitle = 'reg-子节点-已改名';
+      const res = await invoke('PATCH', `/nodes/${encodeURIComponent(ctx.n2.id)}`, { json: { title: newTitle } });
+      expectStatus(res, 200, 'PATCH /nodes/:id');
+      expect(res.json?.node?.title === newTitle, `PATCH response title=${res.json?.node?.title}`);
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after PATCH');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === ctx.n2.id);
+      expect(inState?.title === newTitle, `state title after PATCH=${inState?.title}`);
+      const missing = await invoke('PATCH', '/nodes/node-does-not-exist', { json: { title: 'x' } });
+      expectStatus(missing, 404, 'PATCH unknown node');
+      return `title=${newTitle}; unknown node PATCH=404`;
+    });
+
+    await runCase(7, 'GET /nodes/:id/messages -> 200 {messages:[]}; unknown node -> 404', async () => {
+      expect(ctx.n1, 'dependency missing: root node from case 4 was not created');
+      const res = await invoke('GET', `/nodes/${encodeURIComponent(ctx.n1.id)}/messages`);
+      expectStatus(res, 200, 'GET /nodes/:id/messages');
+      expect(res.json && Array.isArray(res.json.messages), `messages missing in body: ${preview(res)}`);
+      expect(res.json.messages.length === 0, `expected empty messages, got ${res.json.messages.length}`);
+      const unknown = await invoke('GET', '/nodes/node-does-not-exist/messages');
+      expectStatus(unknown, 404, 'GET messages for unknown node');
+      expect(unknown.json?.error === 'node-not-found', `unknown node error=${unknown.json?.error}`);
+      return 'messages=[]; unknown node=404(node-not-found)';
+    });
+
+    await runCase(8, 'POST /nodes/:id/say with empty text -> 400 (nothing sent to OpenCode)', async () => {
+      expect(ctx.n1, 'dependency missing: root node from case 4 was not created');
+      const promptsBefore = fakeOc.counters.prompts.length;
+      const empty = await invoke('POST', `/nodes/${encodeURIComponent(ctx.n1.id)}/say`, { json: { text: '' } });
+      expectStatus(empty, 400, 'say empty text');
+      expect(empty.json?.error === 'text-required', `say empty error=${empty.json?.error}`);
+      const blank = await invoke('POST', `/nodes/${encodeURIComponent(ctx.n1.id)}/say`, { json: { text: '   ' } });
+      expectStatus(blank, 400, 'say blank text');
+      const missing = await invoke('POST', `/nodes/${encodeURIComponent(ctx.n1.id)}/say`, { json: {} });
+      expectStatus(missing, 400, 'say without text field');
+      expect(fakeOc.counters.prompts.length === promptsBefore, 'empty say must not reach the OpenCode prompt endpoint');
+      return `empty=400(${empty.json?.error}) blank=400 missing-field=400; promptsSent=0`;
+    });
+
+    await runCase(9, 'POST /nodes/:id/stop -> 200 {ok:true} (fake OpenCode interrupt)', async () => {
+      expect(ctx.n1, 'dependency missing: root node from case 4 was not created');
+      const res = await invoke('POST', `/nodes/${encodeURIComponent(ctx.n1.id)}/stop`);
+      expectStatus(res, 200, 'POST /nodes/:id/stop');
+      expect(res.json?.ok === true, `stop body=${preview(res)}`);
+      const target = fakeOc.sessions.get(ctx.n1.sessionId);
+      expect(target, `fake OpenCode has no session ${ctx.n1.sessionId}`);
+      const interrupts = fakeOc.counters.interrupts.filter((sid) => sid === ctx.n1.sessionId).length;
+      expect(interrupts >= 1, 'service did not call OpenCode interrupt');
+      return `ok=true interruptCalls=${interrupts}`;
+    });
+
+    await runCase(10, 'DELETE /nodes/:id -> 200 and node leaves /state; unknown route -> 404', async () => {
+      expect(ctx.n2 && ctx.n1, 'dependency missing: nodes from cases 4/5 were not created');
+      const res = await invoke('DELETE', `/nodes/${encodeURIComponent(ctx.n2.id)}`);
+      expectStatus(res, 200, 'DELETE /nodes/:id');
+      expect(res.json?.ok === true, `delete body=${preview(res)}`);
+      const entry = created.find((c) => c.id === ctx.n2.id);
+      if (entry) entry.deleted = true;
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after delete');
+      const nodes = state.json?.nodes ?? [];
+      expect(!nodes.some((n) => n.id === ctx.n2.id), 'deleted node is still in /state');
+      expect(nodes.some((n) => n.id === ctx.n1.id), 'root node disappeared from /state');
+      const notFound = await invoke('GET', '/no-such-route');
+      expectStatus(notFound, 404, 'GET /no-such-route');
+      const badSub = await invoke('GET', `/nodes/${encodeURIComponent(ctx.n1.id)}/no-such-action`);
+      expectStatus(badSub, 404, 'GET /nodes/:id/no-such-action');
+      return `deleted child; stateNodes=${nodes.length}; GET /no-such-route=404; GET /nodes/:id/no-such-action=404`;
+    });
+
+    await runCase(11, 'restart persistence: kill + respawn on the same data dir restores the node', async () => {
+      expect(ctx.n1, 'dependency missing: root node from case 4 was not created');
+      const before = await invoke('GET', '/state');
+      expectStatus(before, 200, 'GET /state before restart');
+      expect((before.json?.nodes ?? []).some((n) => n.id === ctx.n1.id), 'node missing before restart');
+      await stopService();
+      await sleep(200);
+      client.token = `reg-token-restart-${crypto.randomBytes(6).toString('hex')}`;
+      await startService();
+      const after = await invoke('GET', '/state');
+      expectStatus(after, 200, 'GET /state after restart');
+      const nodes = after.json?.nodes ?? [];
+      const restored = nodes.find((n) => n.id === ctx.n1.id);
+      expect(restored, `node ${ctx.n1.id} not restored after restart; state titles=${JSON.stringify(nodes.map((n) => n.title))}`);
+      expect(
+        restored.title === ctx.n1.title && restored.sessionId === ctx.n1.sessionId && restored.prompt === ctx.n1.prompt,
+        `restored node differs: ${truncate(JSON.stringify(restored))}`,
+      );
+      expect(!nodes.some((n) => n.id === ctx.n2.id), 'deleted node reappeared after restart');
+      expect(after.json.liveCount === 0, `liveCount after restart=${after.json.liveCount}`);
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(ctx.n1.id)}`);
+      expectStatus(del, 200, 'DELETE /nodes/:id after restart');
+      const entry = created.find((c) => c.id === ctx.n1.id);
+      if (entry) entry.deleted = true;
+      const finalState = await invoke('GET', '/state');
+      expectStatus(finalState, 200, 'GET /state after post-restart cleanup');
+      expect((finalState.json?.nodes ?? []).length === 0, `state should be empty after deleting our nodes, got ${(finalState.json?.nodes ?? []).length}`);
+      return `restored id=${restored.id} title=${restored.title} prompt=${restored.prompt}; deleted after restart`;
+    });
+
+    await runCase(12, 'POST /start-all and /stop-all on empty state -> 200 with results []', async () => {
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state before start-all');
+      expect((state.json?.nodes ?? []).length === 0, `expected empty state, got ${(state.json?.nodes ?? []).length} nodes`);
+      const startAll = await invoke('POST', '/start-all');
+      expectStatus(startAll, 200, 'POST /start-all on empty state');
+      expect(startAll.json?.ok === true, `start-all ok=${startAll.json?.ok}`);
+      expect(Array.isArray(startAll.json?.results) && startAll.json.results.length === 0, `start-all results=${truncate(JSON.stringify(startAll.json?.results))}`);
+      const stopAll = await invoke('POST', '/stop-all');
+      expectStatus(stopAll, 200, 'POST /stop-all on empty state');
+      expect(stopAll.json?.ok === true, `stop-all ok=${stopAll.json?.ok}`);
+      expect(Array.isArray(stopAll.json?.results) && stopAll.json.results.length === 0, `stop-all results=${truncate(JSON.stringify(stopAll.json?.results))}`);
+      return 'start-all={ok:true,results:[]} stop-all={ok:true,results:[]}';
+    });
+
+    await runCase('12b', 'start-all / stop-all with one of our nodes (fake OpenCode): 200 + results structure + prompt/interrupt sent', async () => {
+      const title = 'reg-start-all-临时';
+      const prompt = '只回复一个词：pong。';
+      const createdRes = await invoke('POST', '/nodes', { json: { title, prompt, directory: tmpRoot } });
+      expectStatus(createdRes, 201, 'POST /nodes for start-all check');
+      const node = createdRes.json?.node;
+      expect(node?.id && node?.sessionId, `node missing id/sessionId: ${preview(createdRes)}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+
+      const promptsBefore = fakeOc.counters.prompts.length;
+      const startAll = await invoke('POST', '/start-all');
+      expectStatus(startAll, 200, 'POST /start-all');
+      const sbody = startAll.json;
+      expect(sbody?.ok === true, `start-all ok=${sbody?.ok}`);
+      expect(Array.isArray(sbody?.results) && sbody.results.length === 1, `start-all results expected 1 item, got ${truncate(JSON.stringify(sbody?.results))}`);
+      const sitem = sbody.results[0];
+      expect(sitem.id === node.id && sitem.title === title && sitem.ok === true, `start-all result item=${truncate(JSON.stringify(sitem))}`);
+      const sentAfterStart = fakeOc.counters.prompts.slice(promptsBefore);
+      expect(sentAfterStart.length === 1, `expected 1 prompt after start-all, got ${sentAfterStart.length}`);
+      expect(sentAfterStart[0].sessionId === node.sessionId && sentAfterStart[0].text === prompt, `unexpected prompt sent=${truncate(JSON.stringify(sentAfterStart[0]))}`);
+
+      const stopAll = await invoke('POST', '/stop-all');
+      expectStatus(stopAll, 200, 'POST /stop-all');
+      const tbody = stopAll.json;
+      expect(tbody?.ok === true, `stop-all ok=${tbody?.ok}`);
+      expect(Array.isArray(tbody?.results) && tbody.results.length === 1, `stop-all results expected 1 item, got ${truncate(JSON.stringify(tbody?.results))}`);
+      const titem = tbody.results[0];
+      expect(titem.id === node.id && titem.title === title && titem.ok === true, `stop-all result item=${truncate(JSON.stringify(titem))}`);
+      expect(fakeOc.counters.interrupts.includes(node.sessionId), 'stop-all did not call the OpenCode interrupt endpoint');
+
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'DELETE /nodes/:id after start-all check');
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      const stateAfter = await invoke('GET', '/state');
+      expectStatus(stateAfter, 200, 'GET /state after start-all check cleanup');
+      expect((stateAfter.json?.nodes ?? []).length === 0, `state should be empty again, got ${(stateAfter.json?.nodes ?? []).length}`);
+      return `start-all results=[{id:${node.id}, ok:true}]; stop-all results=[{id:${node.id}, ok:true}]; prompt sent=1; interrupt sent=1`;
+    });
+
+    // --- helpers for the event-stream cases (12c-12e)
+    async function waitFor(description, probe, timeoutMs = 5000, intervalMs = 50) {
+      const deadline = Date.now() + timeoutMs;
+      let last;
+      for (;;) {
+        last = await probe();
+        if (last) return last;
+        if (Date.now() >= deadline) {
+          throw new Error(`timed out waiting for ${description}; last=${truncate(JSON.stringify(last ?? null))}`);
+        }
+        await sleep(intervalMs);
+      }
+    }
+
+    async function createTempNode(title) {
+      const res = await invoke('POST', '/nodes', { json: { title, prompt: '只回复一个词：pong。', directory: tmpRoot } });
+      expectStatus(res, 201, `POST /nodes (${title})`);
+      const node = res.json?.node;
+      expect(node?.id && node?.sessionId, `node missing id/sessionId: ${preview(res)}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      return node;
+    }
+
+    async function deleteTempNode(node) {
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, `DELETE temp node ${node.id}`);
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+    }
+
+    async function waitSseClient() {
+      await waitFor('blueprint service SSE subscriber on fake /api/event', () => fakeOc.sseClients.size >= 1, 8000);
+    }
+
+    await runCase('12c', 'permission.asked -> waiting; /pending + /reply forwards every decision enum; pending cleared immediately; permission.replied removes', async () => {
+      await waitSseClient();
+      const node = await createTempNode('reg-权限-临时');
+      const sid = node.sessionId;
+      try {
+        const push = (type, data) =>
+          fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+
+        // 1) permission.asked -> waiting + pendingCount=1 + waitingReason
+        push('permission.asked', {
+          id: 'per_1',
+          sessionID: sid,
+          action: 'bash',
+          resources: ['rm -rf /tmp/demo'],
+          save: ['bash'],
+          message: '需要执行 bash 命令',
+          metadata: { command: 'rm -rf /tmp/demo' },
+        });
+        const waiting = await waitFor('node status waiting after permission.asked', async () => {
+          const st = await invoke('GET', '/state');
+          expectStatus(st, 200, 'GET /state');
+          const n = (st.json?.nodes ?? []).find((x) => x.id === node.id);
+          return n && n.status === 'waiting' ? n : null;
+        });
+        expect(waiting.pendingCount === 1, `pendingCount expected 1, got ${waiting.pendingCount}`);
+        const reason = String(waiting.waitingReason ?? '');
+        expect(reason.includes('permission') && reason.includes('bash'), `waitingReason=${JSON.stringify(waiting.waitingReason)}`);
+        const stWaiting = await invoke('GET', '/state');
+        expect(stWaiting.json?.liveCount === 0, `liveCount expected 0 while only waiting, got ${stWaiting.json?.liveCount}`);
+
+        // 2) GET /nodes/:id/pending shape
+        const pend = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+        expectStatus(pend, 200, 'GET /pending');
+        const list = pend.json?.pending ?? [];
+        expect(list.length === 1, `pending length expected 1, got ${list.length}: ${truncate(JSON.stringify(list))}`);
+        const p0 = list[0];
+        expect(p0.kind === 'permission' && p0.id === 'per_1' && p0.action === 'bash', `pending[0]=${truncate(JSON.stringify(p0))}`);
+        expect(Array.isArray(p0.resources) && p0.resources[0] === 'rm -rf /tmp/demo', `resources=${JSON.stringify(p0.resources)}`);
+        expect(p0.message === '需要执行 bash 命令', `message=${p0.message}`);
+
+        // 3) reply with each decision enum value: once / always / reject
+        const decisions = ['once', 'always', 'reject'];
+        let receivedCount = fakeOc.counters.permissionReplies.length;
+        for (let i = 0; i < decisions.length; i += 1) {
+          const decision = decisions[i];
+          const reqId = i === 0 ? 'per_1' : `per_${i + 1}`;
+          if (i > 0) {
+            push('permission.asked', { id: reqId, sessionID: sid, action: 'edit', resources: ['src/app.ts'] });
+            await waitFor(`pending ${reqId}`, async () => {
+              const p = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+              return (p.json?.pending ?? []).some((it) => it.id === reqId);
+            });
+          }
+          if (i === 0) {
+            const bad = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/reply`, {
+              json: { kind: 'permission', id: reqId, decision: 'always-please' },
+            });
+            expectStatus(bad, 400, 'reply with invalid decision');
+            expect(bad.json?.error === 'invalid-decision', `invalid decision error=${bad.json?.error}`);
+            expect(fakeOc.counters.permissionReplies.length === receivedCount, 'invalid decision must not reach OpenCode');
+          }
+          const rep = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/reply`, { json: { kind: 'permission', id: reqId, decision } });
+          expectStatus(rep, 200, `reply permission ${reqId} (${decision})`);
+          expect(rep.json?.ok === true && rep.json?.kind === 'permission' && rep.json?.id === reqId, `reply body=${preview(rep)}`);
+          const received = fakeOc.counters.permissionReplies[receivedCount];
+          receivedCount += 1;
+          expect(received, `fake OpenCode did not receive permission reply for ${reqId}`);
+          expect(received.sessionId === sid && received.requestId === reqId, `permission reply routed wrong: ${truncate(JSON.stringify(received))}`);
+          expect(received.body && received.body.decision === decision, `permission reply body=${truncate(JSON.stringify(received.body))}`);
+          expect(
+            Object.keys(received.body).every((k) => k === 'decision' || k === 'message'),
+            `permission reply body has unexpected keys: ${JSON.stringify(received.body)}`,
+          );
+          // removed right away, without a permission.replied event
+          const after = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+          expectStatus(after, 200, 'GET /pending after reply');
+          expect((after.json?.pending ?? []).length === 0, `pending not empty right after reply: ${truncate(JSON.stringify(after.json?.pending))}`);
+          const stAfter = await invoke('GET', '/state');
+          const nAfter = (stAfter.json?.nodes ?? []).find((x) => x.id === node.id);
+          expect(
+            nAfter?.status === 'idle' && nAfter?.pendingCount === 0 && nAfter?.waitingReason === null,
+            `state right after reply=${truncate(JSON.stringify(nAfter))}`,
+          );
+        }
+
+        const unknown = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/reply`, {
+          json: { kind: 'permission', id: 'per_missing', decision: 'once' },
+        });
+        expectStatus(unknown, 404, 'reply for unknown pending id');
+        expect(unknown.json?.error === 'pending-not-found', `unknown pending error=${unknown.json?.error}`);
+
+        // 4) permission.replied event removes pending
+        push('permission.asked', { id: 'per_9', sessionID: sid, action: 'webfetch', resources: ['https://example.com'] });
+        await waitFor('pending per_9', async () => {
+          const p = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+          return (p.json?.pending ?? []).some((it) => it.id === 'per_9');
+        });
+        push('permission.replied', { sessionID: sid, requestID: 'per_9', reply: 'once' });
+        await waitFor('per_9 removed by permission.replied event', async () => {
+          const p = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+          return (p.json?.pending ?? []).length === 0;
+        });
+        const stFinal = await invoke('GET', '/state');
+        const nFinal = (stFinal.json?.nodes ?? []).find((x) => x.id === node.id);
+        expect(nFinal?.status === 'idle' && nFinal?.pendingCount === 0, `state after permission.replied=${truncate(JSON.stringify(nFinal))}`);
+        return `waiting{pendingCount=1,reason="${reason}"} -> decisions [${decisions.join('+')}] forwarded by fake, invalid=400, unknown=404, event removal ok`;
+      } finally {
+        await deleteTempNode(node);
+      }
+    });
+
+    await runCase('12d', 'form.created -> waiting; /pending carries full Form.Info; /reply forwards {answer}; cancel + form.cancelled remove', async () => {
+      await waitSseClient();
+      const node = await createTempNode('reg-表单-临时');
+      const sid = node.sessionId;
+      try {
+        const push = (type, data) =>
+          fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+        const formInfo = {
+          id: 'frm_1',
+          sessionID: sid,
+          title: '部署确认',
+          metadata: { source: 'regression' },
+          fields: [
+            { key: 'env', type: 'string', title: '环境', required: true, options: [{ value: 'staging', label: '预发' }, { value: 'prod', label: '生产' }] },
+            { key: 'replicas', type: 'integer', title: '副本数', default: 2, minimum: 1, maximum: 10 },
+            { key: 'dryRun', type: 'boolean', title: '仅演练', default: true },
+            { key: 'note', type: 'string', title: '备注', placeholder: '可选' },
+          ],
+        };
+        push('form.created', { form: formInfo });
+        const waiting = await waitFor('node status waiting after form.created', async () => {
+          const st = await invoke('GET', '/state');
+          expectStatus(st, 200, 'GET /state');
+          const n = (st.json?.nodes ?? []).find((x) => x.id === node.id);
+          return n && n.status === 'waiting' ? n : null;
+        });
+        expect(waiting.pendingCount === 1, `pendingCount=${waiting.pendingCount}`);
+        expect(waiting.waitingReason === 'form: 部署确认', `waitingReason=${JSON.stringify(waiting.waitingReason)}`);
+
+        const pend = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+        expectStatus(pend, 200, 'GET /pending for form');
+        const p0 = (pend.json?.pending ?? [])[0];
+        expect(p0 && p0.kind === 'form' && p0.id === 'frm_1', `pending[0]=${truncate(JSON.stringify(p0))}`);
+        expect(p0.form && typeof p0.form === 'object', `pending[0].form missing: ${truncate(JSON.stringify(p0))}`);
+        expect(p0.title === '部署确认' && p0.form.title === '部署确认' && p0.form.sessionID === sid, `form title/session mismatch: ${truncate(JSON.stringify(p0))}`);
+        expect(Array.isArray(p0.form.fields) && p0.form.fields.length === 4, `form.fields length=${p0.form.fields?.length}`);
+        const fieldKeys = p0.form.fields.map((f) => `${f.key}:${f.type}`);
+        expect(fieldKeys.join(',') === 'env:string,replicas:integer,dryRun:boolean,note:string', `fields=${fieldKeys.join(',')}`);
+        expect(
+          p0.form.fields[0].options?.[0]?.value === 'staging' && p0.form.fields[0].options?.[1]?.value === 'prod',
+          `string field options not preserved: ${truncate(JSON.stringify(p0.form.fields[0]))}`,
+        );
+
+        // invalid form replies must not reach OpenCode and must keep the pending item
+        const beforeReplies = fakeOc.counters.formReplies.length;
+        const noBody = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/reply`, { json: { kind: 'form', id: 'frm_1' } });
+        expectStatus(noBody, 400, 'form reply without body');
+        expect(noBody.json?.error === 'body-required', `no body error=${noBody.json?.error}`);
+        expect(fakeOc.counters.formReplies.length === beforeReplies, 'invalid form reply must not reach OpenCode');
+
+        const answer = { env: 'staging', replicas: 2, dryRun: true, note: '回归测试' };
+        const rep = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/reply`, { json: { kind: 'form', id: 'frm_1', body: { answer } } });
+        expectStatus(rep, 200, 'reply form');
+        expect(rep.json?.ok === true && rep.json?.kind === 'form' && rep.json?.id === 'frm_1', `form reply body=${preview(rep)}`);
+        const received = fakeOc.counters.formReplies[beforeReplies];
+        expect(received, 'fake OpenCode did not receive form reply');
+        expect(received.sessionId === sid && received.formId === 'frm_1', `form reply routed wrong: ${truncate(JSON.stringify(received))}`);
+        expect(JSON.stringify(received.body) === JSON.stringify({ answer }), `form reply body=${truncate(JSON.stringify(received.body))}`);
+        const afterReply = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+        expect((afterReply.json?.pending ?? []).length === 0, `pending not cleared right after form reply: ${truncate(JSON.stringify(afterReply.json))}`);
+        const stReply = await invoke('GET', '/state');
+        const nReply = (stReply.json?.nodes ?? []).find((x) => x.id === node.id);
+        expect(nReply?.status === 'idle' && nReply?.pendingCount === 0, `state after form reply=${truncate(JSON.stringify(nReply))}`);
+
+        // form.cancelled event removes pending
+        push('form.created', { form: { ...formInfo, id: 'frm_2', title: '第二个表单', fields: [{ key: 'ok', type: 'boolean', title: '确认' }] } });
+        await waitFor('pending frm_2', async () => {
+          const p = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+          return (p.json?.pending ?? []).some((it) => it.id === 'frm_2');
+        });
+        push('form.cancelled', { id: 'frm_2', sessionID: sid });
+        await waitFor('frm_2 removed by form.cancelled event', async () => {
+          const p = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+          return (p.json?.pending ?? []).length === 0;
+        });
+
+        // cancel through our endpoint -> OpenCode DELETE
+        push('form.created', { form: { ...formInfo, id: 'frm_3', title: '待取消表单', fields: [{ key: 'ok', type: 'boolean', title: '确认' }] } });
+        await waitFor('pending frm_3', async () => {
+          const p = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+          return (p.json?.pending ?? []).some((it) => it.id === 'frm_3');
+        });
+        const beforeCancels = fakeOc.counters.formCancels.length;
+        const cancel = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/reply`, { json: { kind: 'form', id: 'frm_3', cancel: true, message: '先不部署' } });
+        expectStatus(cancel, 200, 'cancel form');
+        expect(cancel.json?.cancelled === true, `cancel body=${preview(cancel)}`);
+        const cancelled = fakeOc.counters.formCancels[beforeCancels];
+        expect(
+          cancelled && cancelled.sessionId === sid && cancelled.formId === 'frm_3' && cancelled.message === '先不部署',
+          `cancel routed wrong: ${truncate(JSON.stringify(cancelled))}`,
+        );
+        const afterCancel = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/pending`);
+        expect((afterCancel.json?.pending ?? []).length === 0, 'pending not cleared after form cancel');
+        return `waiting{reason="${waiting.waitingReason}"}; Form.Info 4 fields preserved; answer forwarded verbatim; cancel -> DELETE; events remove`;
+      } finally {
+        await deleteTempNode(node);
+      }
+    });
+
+    await runCase('12e', 'SSE live output: text/reasoning/tool aggregation, 50KB + 30 tools caps, archive to lastRun and idle', async () => {
+      await waitSseClient();
+      const node = await createTempNode('reg-实时-临时');
+      const sid = node.sessionId;
+      const push = (type, data) =>
+        fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+      try {
+        const live0 = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+        expectStatus(live0, 200, 'GET /live initial');
+        expect(live0.json?.status === 'idle', `initial live status=${live0.json?.status}`);
+        expect(
+          live0.json?.current?.text === '' && live0.json?.current?.reasoning === '' && Array.isArray(live0.json?.current?.tools) && live0.json?.current?.tools.length === 0,
+          `initial live body=${truncate(JSON.stringify(live0.json))}`,
+        );
+        expect(live0.json?.lastRun === null && Array.isArray(live0.json?.pending), `initial live body=${truncate(JSON.stringify(live0.json))}`);
+
+        push('session.execution.started', { sessionID: sid });
+        push('session.text.started', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0 });
+        push('session.text.delta', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0, delta: '你好，' });
+        push('session.text.delta', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0, delta: '世界' });
+        push('session.reasoning.delta', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0, delta: '思考' });
+        push('session.reasoning.delta', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0, delta: '一下' });
+        push('session.tool.input.started', { sessionID: sid, assistantMessageID: 'msg_a1', id: 'call_1', name: 'bash' });
+        push('session.tool.called', { sessionID: sid, assistantMessageID: 'msg_a1', id: 'call_1', input: { command: 'ls -la' }, executed: false });
+        push('session.tool.progress', { sessionID: sid, assistantMessageID: 'msg_a1', id: 'call_1', metadata: { status: 'running' } });
+        const mid = await waitFor('live text/reasoning/tools aggregated', async () => {
+          const l = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+          expectStatus(l, 200, 'GET /live');
+          const cur = l.json?.current;
+          return cur?.text === '你好，世界' && cur?.reasoning === '思考一下' && cur?.tools?.[0]?.state === 'progress' ? l.json : null;
+        });
+        expect(mid.status === 'running', `live status during run=${mid.status}`);
+        expect(mid.current.tools.length === 1 && mid.current.tools[0].name === 'bash', `tools=${truncate(JSON.stringify(mid.current.tools))}`);
+        expect(mid.current.tools[0].detail === 'ls -la', `tool detail=${mid.current.tools[0].detail}`);
+        expect(typeof mid.current.tools[0].time === 'number', 'tool time missing');
+        expect(typeof mid.current.startedAt === 'number', 'current.startedAt missing');
+        expect(Array.isArray(mid.pending) && mid.pending.length === 0, 'live.pending should be an empty array');
+        const stRunning = await invoke('GET', '/state');
+        const nRunning = (stRunning.json?.nodes ?? []).find((x) => x.id === node.id);
+        expect(nRunning?.status === 'running', `state status while running=${nRunning?.status}`);
+
+        push('session.tool.success', { sessionID: sid, assistantMessageID: 'msg_a1', id: 'call_1', content: [{ type: 'text', text: 'ok' }], executed: false });
+        await waitFor('tool success state', async () => {
+          const l = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+          return l.json?.current?.tools?.[0]?.state === 'success';
+        });
+
+        // > 50KB text: capped to the newest 50*1024 chars, service keeps working
+        const big = 'x'.repeat(60 * 1024);
+        push('session.text.delta', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0, delta: big });
+        const capped = await waitFor('live text capped to latest 50KB', async () => {
+          const l = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+          const text = l.json?.current?.text;
+          return typeof text === 'string' && text.length <= 50 * 1024 && text.endsWith('x'.repeat(64)) ? l.json : null;
+        });
+        expect(capped.current.text.length === 50 * 1024, `capped text length=${capped.current.text.length}`);
+        expect(capped.current.text.endsWith('x'.repeat(1024)), 'capped text does not keep the newest characters');
+        push('session.text.delta', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0, delta: 'END' });
+        const cappedEnd = await waitFor('live text continues after cap', async () => {
+          const l = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+          return typeof l.json?.current?.text === 'string' && l.json.current.text.endsWith('END') ? l.json : null;
+        });
+        expect(cappedEnd.current.text.length === 50 * 1024, `text length after small delta=${cappedEnd.current.text.length}`);
+
+        push('session.reasoning.delta', { sessionID: sid, assistantMessageID: 'msg_a1', ordinal: 0, delta: 'r'.repeat(55 * 1024) });
+        await waitFor('reasoning capped to latest 50KB', async () => {
+          const l = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+          const reasoning = l.json?.current?.reasoning;
+          return typeof reasoning === 'string' && reasoning.length <= 50 * 1024 && reasoning.endsWith('r'.repeat(64));
+        });
+        const health = await invoke('GET', '/health');
+        expectStatus(health, 200, 'GET /health after large deltas');
+
+        // > 30 tool calls: only the newest 30 stay
+        for (let i = 1; i <= 35; i += 1) {
+          push('session.tool.input.started', { sessionID: sid, assistantMessageID: 'msg_a1', id: `call_x${i}`, name: `tool-${i}` });
+          push('session.tool.called', { sessionID: sid, assistantMessageID: 'msg_a1', id: `call_x${i}`, input: { command: `echo ${i}` }, executed: false });
+        }
+        const tools30 = await waitFor('tools capped to newest 30', async () => {
+          const l = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+          const tools = l.json?.current?.tools ?? [];
+          return tools.length === 30 && tools[29]?.name === 'tool-35' && tools[29]?.state === 'called' ? l.json : null;
+        });
+        expect(tools30.current.tools[0].name === 'tool-6', `oldest kept tool should be tool-6, got ${tools30.current.tools[0].name}`);
+        expect(!tools30.current.tools.some((t) => t.name === 'bash'), 'oldest tool (bash) should have been dropped');
+
+        // succeeded -> archive current into lastRun, reset current, status idle
+        push('session.execution.succeeded', { sessionID: sid });
+        const done = await waitFor('idle with lastRun archived after execution.succeeded', async () => {
+          const l = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+          return l.json?.status === 'idle' && l.json?.lastRun ? l.json : null;
+        });
+        expect(
+          done.current.text === '' && done.current.reasoning === '' && done.current.tools.length === 0,
+          `current not reset after finish: ${truncate(JSON.stringify(done.current))}`,
+        );
+        expect(done.lastRun.text.endsWith('END') && done.lastRun.text.length === 50 * 1024, `lastRun.text length=${done.lastRun.text?.length}`);
+        expect(done.lastRun.reasoning.length === 50 * 1024, `lastRun.reasoning length=${done.lastRun.reasoning?.length}`);
+        expect(done.lastRun.tools.length === 30 && done.lastRun.tools[29].name === 'tool-35', `lastRun.tools length=${done.lastRun.tools?.length}`);
+        const stDone = await invoke('GET', '/state');
+        const nDone = (stDone.json?.nodes ?? []).find((x) => x.id === node.id);
+        expect(nDone?.status === 'idle', `state status after finish=${nDone?.status}`);
+
+        // a trailing session.idle must not overwrite lastRun with the empty current run
+        push('session.idle', { sessionID: sid });
+        await sleep(150);
+        const afterIdle = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+        expect(afterIdle.json?.status === 'idle', `live status after session.idle=${afterIdle.json?.status}`);
+        expect(
+          typeof afterIdle.json?.lastRun?.text === 'string' && afterIdle.json.lastRun.text.endsWith('END') && afterIdle.json.lastRun.tools.length === 30,
+          `lastRun wiped by trailing session.idle: ${truncate(JSON.stringify(afterIdle.json?.lastRun))}`,
+        );
+        return 'text/reasoning capped at 50KB (newest kept); tools 36->30 (bash dropped, tool-35 kept); lastRun archived; trailing idle kept lastRun; status idle';
+      } finally {
+        await deleteTempNode(node);
+      }
+    });
+
+    // --- failure state / retry cases (12s-12u)
+    await runCase('12s', 'failure state: execution.failed -> error(status+summary); retry/start/succeeded/messages-idle clear it; interrupted user vs non-user', async () => {
+      await waitSseClient();
+      const node = await createTempNode('reg-失败-临时');
+      const sid = node.sessionId;
+      const push = (type, data) =>
+        fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+      const stateNode = async () => {
+        const st = await invoke('GET', '/state');
+        expectStatus(st, 200, 'GET /state (failure state case)');
+        return (st.json?.nodes ?? []).find((n) => n.id === node.id);
+      };
+      try {
+        const initial = await stateNode();
+        expect(initial?.status === 'idle' && initial?.error === null, `initial node=${truncate(JSON.stringify(initial))}`);
+
+        // failed event -> status error + truncated summary (StructuredError {type, message, ...})
+        push('session.execution.failed', {
+          sessionID: sid,
+          error: { type: 'provider_error', message: `模型调用失败：${'x'.repeat(400)}`, status: 502, response: { body: 'upstream boom' } },
+        });
+        const longErr = await waitFor('state error after execution.failed', async () => {
+          const n = await stateNode();
+          return n?.status === 'error' && typeof n.error === 'string' && n.error.includes('模型调用失败') ? n : null;
+        });
+        expect(longErr.error.length <= 301, `error not truncated to ~300 chars: length=${longErr.error.length}`);
+        const liveErr = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+        expectStatus(liveErr, 200, 'GET /live in error state');
+        expect(liveErr.json?.status === 'error', `live status=${liveErr.json?.status}`);
+        expect(
+          typeof liveErr.json?.error === 'string' && liveErr.json.error.includes('模型调用失败'),
+          `live error=${truncate(JSON.stringify(liveErr.json?.error))}`,
+        );
+
+        // retry -> prompt sent, error cleared, status no longer error
+        const promptsBeforeRetry = fakeOc.counters.prompts.length;
+        const retry = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/retry`);
+        expectStatus(retry, 200, 'POST /nodes/:id/retry');
+        expect(retry.json?.ok === true, `retry body=${preview(retry)}`);
+        const retryPrompts = fakeOc.counters.prompts.slice(promptsBeforeRetry);
+        expect(
+          retryPrompts.length === 1 && retryPrompts[0].sessionId === sid && retryPrompts[0].text === node.prompt,
+          `retry prompt=${truncate(JSON.stringify(retryPrompts))}`,
+        );
+        const afterRetry = await stateNode();
+        expect(
+          afterRetry?.error === null && (afterRetry?.status === 'idle' || afterRetry?.status === 'running'),
+          `after retry node=${truncate(JSON.stringify(afterRetry))}`,
+        );
+
+        // fail again, then /start also clears the error
+        push('session.execution.failed', { sessionID: sid, error: { type: 'runtime', message: '第二次失败' } });
+        await waitFor('state error after second failed event', async () => {
+          const n = await stateNode();
+          return n?.status === 'error' && n.error === '第二次失败' ? n : null;
+        });
+        const promptsBeforeStart = fakeOc.counters.prompts.length;
+        const startAfterError = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+        expectStatus(startAfterError, 200, 'POST /nodes/:id/start after error');
+        expect(fakeOc.counters.prompts.length === promptsBeforeStart + 1, 'start after error did not prompt');
+        const afterStart = await stateNode();
+        expect(afterStart?.error === null && afterStart?.status === 'idle', `after start node=${truncate(JSON.stringify(afterStart))}`);
+
+        // execution.succeeded clears any residual error
+        push('session.execution.started', { sessionID: sid });
+        push('session.execution.failed', { sessionID: sid, error: { type: 'runtime', message: '残留错误' } });
+        await waitFor('error before succeeded', async () => {
+          const n = await stateNode();
+          return n?.status === 'error' ? n : null;
+        });
+        push('session.execution.started', { sessionID: sid });
+        push('session.execution.succeeded', { sessionID: sid });
+        const afterSucceeded = await waitFor('idle + error null after execution.succeeded', async () => {
+          const n = await stateNode();
+          return n?.status === 'idle' && n.error === null ? n : null;
+        });
+        expect(afterSucceeded.error === null, 'error not cleared by execution.succeeded');
+
+        // interrupted reason=user is a normal stop: not an error
+        push('session.execution.started', { sessionID: sid });
+        push('session.execution.interrupted', { sessionID: sid, reason: 'user' });
+        await sleep(200);
+        const afterUserStop = await stateNode();
+        expect(afterUserStop?.status === 'idle' && afterUserStop?.error === null, `after user interrupt node=${truncate(JSON.stringify(afterUserStop))}`);
+
+        // interrupted non-user reason -> error carrying the reason
+        push('session.execution.started', { sessionID: sid });
+        push('session.execution.interrupted', { sessionID: sid, reason: 'superseded' });
+        const afterSuperseded = await waitFor('error after interrupted superseded', async () => {
+          const n = await stateNode();
+          return n?.status === 'error' && typeof n.error === 'string' && n.error.includes('superseded') ? n : null;
+        });
+        expect(afterSuperseded.error.includes('superseded'), `interrupted error=${afterSuperseded.error}`);
+
+        // idle message outcome=succeeded clears a stale error (SSE-missed fallback)
+        push('session.execution.failed', { sessionID: sid, error: { type: 'runtime', message: '待清除' } });
+        await waitFor('error before messages reconcile', async () => {
+          const n = await stateNode();
+          return n?.status === 'error' ? n : null;
+        });
+        const session = fakeOc.sessions.get(sid);
+        expect(session, 'fake session missing');
+        session.messages.push({ id: `msg-${sid}-idle-ok`, type: 'idle', outcome: 'succeeded', time: Date.now() });
+        const msgs = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/messages`);
+        expectStatus(msgs, 200, 'GET messages with idle outcome=succeeded');
+        const afterMsgs = await stateNode();
+        expect(afterMsgs?.status === 'idle' && afterMsgs.error === null, `after messages outcome=succeeded node=${truncate(JSON.stringify(afterMsgs))}`);
+
+        return `failed -> error(summary len=${longErr.error.length}, live status=error); retry -> prompt sent + error null; start -> error null; succeeded -> error null; interrupted user -> idle/no error; interrupted superseded -> error 带 reason; messages idle succeeded -> error null`;
+      } finally {
+        await deleteTempNode(node);
+        await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`).catch(() => {});
+      }
+    });
+
+    await runCase('12t', 'prompt failure (OpenCode 500): /start, /retry, /say, /start-all keep API error and record error summary; recovery clears it', async () => {
+      const node = await createTempNode('reg-失败请求-临时');
+      const stateNode = async () => {
+        const st = await invoke('GET', '/state');
+        expectStatus(st, 200, 'GET /state (prompt failure case)');
+        return (st.json?.nodes ?? []).find((n) => n.id === node.id);
+      };
+      try {
+        fakeOc.faults.promptStatus = 500;
+        const startFail = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+        expect(startFail.status >= 500 && startFail.status < 600, `start failure expected 5xx, got ${startFail.status} body=${preview(startFail)}`);
+        expect(startFail.json?.error === 'opencode-failed', `start failure body=${preview(startFail)}`);
+        const afterStartFail = await waitFor('error recorded after prompt 500', async () => {
+          const n = await stateNode();
+          return n?.status === 'error' && typeof n.error === 'string' && n.error.length > 0 ? n : null;
+        });
+        expect(
+          afterStartFail.error.includes('500') || afterStartFail.error.includes('simulated'),
+          `error summary=${afterStartFail.error}`,
+        );
+        expect(afterStartFail.error.length <= 301, `error summary length=${afterStartFail.error.length}`);
+
+        // retry while still failing -> still 5xx, error kept
+        const retryFail = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/retry`);
+        expect(retryFail.status >= 500 && retryFail.status < 600, `retry failure expected 5xx, got ${retryFail.status}`);
+        const afterRetryFail = await stateNode();
+        expect(
+          afterRetryFail?.status === 'error' && typeof afterRetryFail.error === 'string' && afterRetryFail.error.length > 0,
+          `after retry failure node=${truncate(JSON.stringify(afterRetryFail))}`,
+        );
+
+        // recover -> retry succeeds, prompt sent, error cleared
+        fakeOc.faults.promptStatus = 0;
+        const promptsBefore = fakeOc.counters.prompts.length;
+        const retryOk = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/retry`);
+        expectStatus(retryOk, 200, 'retry after recovery');
+        expect(fakeOc.counters.prompts.length === promptsBefore + 1, 'retry after recovery did not prompt');
+        const afterRetryOk = await stateNode();
+        expect(afterRetryOk?.status === 'idle' && afterRetryOk.error === null, `after recovered retry node=${truncate(JSON.stringify(afterRetryOk))}`);
+
+        // say failure -> 5xx + error recorded
+        fakeOc.faults.promptStatus = 500;
+        const sayFail = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/say`, { json: { text: '你好' } });
+        expect(sayFail.status >= 500 && sayFail.status < 600, `say failure expected 5xx, got ${sayFail.status}`);
+        expect(sayFail.json?.error === 'opencode-failed', `say failure body=${preview(sayFail)}`);
+        const afterSayFail = await stateNode();
+        expect(
+          afterSayFail?.status === 'error' && typeof afterSayFail.error === 'string' && afterSayFail.error.length > 0,
+          `after say failure node=${truncate(JSON.stringify(afterSayFail))}`,
+        );
+
+        // start-all: failed node reported in results, node recorded as error
+        const startAllFail = await invoke('POST', '/start-all');
+        expectStatus(startAllFail, 200, 'start-all with failing prompt');
+        const sbody = startAllFail.json;
+        expect(sbody?.ok === false, `start-all ok=${sbody?.ok}`);
+        const item = (sbody?.results ?? []).find((r) => r.id === node.id);
+        expect(item && item.ok === false && item.error === 'opencode-failed', `start-all item=${truncate(JSON.stringify(item))}`);
+        const afterStartAllFail = await stateNode();
+        expect(
+          afterStartAllFail?.status === 'error' && typeof afterStartAllFail.error === 'string' && afterStartAllFail.error.length > 0,
+          `after start-all failure node=${truncate(JSON.stringify(afterStartAllFail))}`,
+        );
+
+        fakeOc.faults.promptStatus = 0;
+        const okAgain = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/retry`);
+        expectStatus(okAgain, 200, 'retry after start-all failure');
+        const final = await stateNode();
+        expect(final?.status === 'idle' && final.error === null, `after start-all recovery node=${truncate(JSON.stringify(final))}`);
+
+        return `start 5xx + error summary; retry while failing 5xx; recovered retry -> 200 + prompt + error null; say 5xx + error summary; start-all ok=false item ok=false + error; recovery -> idle/error null`;
+      } finally {
+        fakeOc.faults.promptStatus = 0;
+        await deleteTempNode(node);
+        await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`).catch(() => {});
+      }
+    });
+
+    await runCase('12u', 'DELETE deleteSession=true waits at most SESSION_DELETE_WAIT_MS; a slow OpenCode deletion returns sessionDeletePending and finishes in background', async () => {
+      const node = await createTempNode('reg-慢删-临时');
+      const sid = node.sessionId;
+      try {
+        fakeOc.faults.sessionDeleteDelayMs = 4000;
+        const t0 = Date.now();
+        const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}?deleteSession=true`, { timeoutMs: 15000 });
+        const elapsed = Date.now() - t0;
+        expectStatus(del, 200, 'DELETE node deleteSession=true (slow fake OpenCode)');
+        expect(del.json?.ok === true && del.json?.trashed === true, `body=${preview(del)}`);
+        expect(del.json?.sessionDeletePending === true, `expected sessionDeletePending=true, body=${preview(del)}`);
+        expect(del.json?.sessionDeleted === undefined, `sessionDeleted must not be set while pending: ${preview(del)}`);
+        expect(elapsed < 3500, `DELETE waited ${elapsed}ms despite 4000ms OpenCode delete delay (bound should be ~2000ms)`);
+        const entry = created.find((c) => c.id === node.id);
+        if (entry) entry.deleted = true;
+
+        // background deletion completes on its own
+        await waitFor(
+          'fake OpenCode session deleted in background',
+          () => !fakeOc.sessions.has(sid) && fakeOc.counters.sessionDeletes.includes(sid),
+          8000,
+        );
+        const trash = await invoke('GET', '/trash');
+        expectStatus(trash, 200, 'GET /trash after pending session delete');
+        expect((trash.json?.items ?? []).some((t) => t.id === node.id), 'node missing from /trash after DELETE');
+        const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+        expectStatus(purge, 200, 'purge slow-delete node');
+        return `DELETE answered in ${elapsed}ms (< 4000ms fake delay) with sessionDeletePending=true,sessionDeleted absent; background delete finished`;
+      } finally {
+        fakeOc.faults.sessionDeleteDelayMs = 0;
+        const entry = created.find((c) => c.id === node.id);
+        if (entry && !entry.deleted) {
+          await deleteTempNode(node).catch(() => {});
+          entry.deleted = true;
+        }
+        await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`).catch(() => {});
+      }
+    });
+
+    // --- model / thinking-variant cases (12f-12k)
+    await runCase('12f', 'GET /models proxies OpenCode /api/model into trimmed {models:[{providerID,id,name,variants:[{id}]}]}', async () => {
+      const before = fakeOc.counters.modelListRequests.length;
+      const res = await invoke('GET', `/models?directory=${encodeURIComponent(tmpRoot)}`);
+      expectStatus(res, 200, 'GET /models');
+      const list = res.json?.models;
+      expect(Array.isArray(list), `models is not an array: ${preview(res)}`);
+      expect(list.length === FAKE_MODELS.length, `expected ${FAKE_MODELS.length} models, got ${list.length}`);
+      const alpha = list.find((m) => m.providerID === 'fake-provider' && m.id === 'fake-alpha');
+      expect(alpha, `fake-alpha missing from /models: ${truncate(JSON.stringify(list))}`);
+      expect(alpha.name === 'Fake Alpha', `fake-alpha name=${alpha.name}`);
+      expect(
+        Array.isArray(alpha.variants) && alpha.variants.length === 2 && alpha.variants.every((v) => v && typeof v === 'object' && typeof v.id === 'string'),
+        `fake-alpha variants shape unexpected: ${truncate(JSON.stringify(alpha.variants))}`,
+      );
+      expect(alpha.variants.map((v) => v.id).join(',') === 'low,high', `fake-alpha variant ids=${alpha.variants.map((v) => v.id).join(',')}`);
+      const beta = list.find((m) => m.providerID === 'fake-provider' && m.id === 'fake-beta');
+      expect(beta && Array.isArray(beta.variants) && beta.variants.length === 0, `fake-beta variants should be []: ${truncate(JSON.stringify(beta))}`);
+      expect(fakeOc.counters.modelListRequests.length === before + 1, `expected 1 upstream GET /api/model, got ${fakeOc.counters.modelListRequests.length - before}`);
+      expect(fakeOc.counters.modelListRequests[before].directory === tmpRoot, `upstream directory=${fakeOc.counters.modelListRequests[before].directory}`);
+
+      const noDir = await invoke('GET', '/models');
+      expectStatus(noDir, 200, 'GET /models without directory');
+      expect(Array.isArray(noDir.json?.models) && noDir.json.models.length === FAKE_MODELS.length, `no-directory /models body malformed: ${preview(noDir)}`);
+      const lastReq = fakeOc.counters.modelListRequests[fakeOc.counters.modelListRequests.length - 1];
+      expect(typeof lastReq.directory === 'string' && lastReq.directory.length > 0, `no-directory /models sent empty location[directory]: ${JSON.stringify(lastReq)}`);
+      return `models=${list.length} alpha.variants=${alpha.variants.map((v) => v.id).join('|')} beta.variants=[] forwardedDirectory=${lastReq.directory}`;
+    });
+
+    await runCase('12g', 'POST /nodes with model+variant -> 201; OpenCode session body carries model; /state + blueprint.json store it', async () => {
+      const bodiesBefore = fakeOc.counters.sessionCreateBodies.length;
+      const model = { providerID: 'fake-provider', id: 'fake-alpha', variant: 'high' };
+      const res = await invoke('POST', '/nodes', { json: { title: 'reg-模型节点', prompt: '只回复一个词：pong。', directory: tmpRoot, model } });
+      expectStatus(res, 201, 'POST /nodes with model');
+      const node = res.json?.node;
+      expect(node && typeof node.id === 'string' && node.id, `response has no node.id: ${preview(res)}`);
+      expect(typeof node.sessionId === 'string' && node.sessionId, `response has no node.sessionId: ${truncate(JSON.stringify(node))}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      ctx.m1 = node;
+      expect(
+        node.model && node.model.providerID === 'fake-provider' && node.model.id === 'fake-alpha' && node.model.variant === 'high',
+        `create response model mismatch: ${truncate(JSON.stringify(node.model))}`,
+      );
+      const sentBody = fakeOc.counters.sessionCreateBodies[bodiesBefore];
+      expect(
+        sentBody?.model && sentBody.model.providerID === 'fake-provider' && sentBody.model.id === 'fake-alpha' && sentBody.model.variant === 'high',
+        `POST /api/session body.model mismatch: ${truncate(JSON.stringify(sentBody))}`,
+      );
+      expect(sentBody.agent === 'build', `POST /api/session agent unexpected: ${sentBody?.agent}`);
+      const fakeSession = fakeOc.sessions.get(node.sessionId);
+      expect(fakeSession?.model?.id === 'fake-alpha' && fakeSession.model.variant === 'high', `fake session model mismatch: ${truncate(JSON.stringify(fakeSession?.model))}`);
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after model create');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(
+        inState?.model && inState.model.providerID === 'fake-provider' && inState.model.id === 'fake-alpha' && inState.model.variant === 'high',
+        `state model mismatch: ${truncate(JSON.stringify(inState))}`,
+      );
+      const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
+      const storedNode = (stored.nodes ?? []).find((n) => n.id === node.id);
+      expect(
+        storedNode?.model && storedNode.model.providerID === 'fake-provider' && storedNode.model.id === 'fake-alpha' && storedNode.model.variant === 'high',
+        `blueprint.json model mismatch: ${truncate(JSON.stringify(storedNode))}`,
+      );
+      return `id=${node.id} model=${node.model.providerID}/${node.model.id}#${node.model.variant}; session body carries it; state+store match`;
+    });
+
+    await runCase('12h', 'POST /nodes without model -> 201, model null, OpenCode session body has no model field', async () => {
+      const bodiesBefore = fakeOc.counters.sessionCreateBodies.length;
+      const res = await invoke('POST', '/nodes', { json: { title: 'reg-默认模型节点', prompt: '只回复一个词：pong。', directory: tmpRoot } });
+      expectStatus(res, 201, 'POST /nodes without model');
+      const node = res.json?.node;
+      expect(node && typeof node.id === 'string' && node.id && typeof node.sessionId === 'string' && node.sessionId, `response malformed: ${preview(res)}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      ctx.m2 = node;
+      expect(node.model === null, `expected node.model null, got ${truncate(JSON.stringify(node.model))}`);
+      const sentBody = fakeOc.counters.sessionCreateBodies[bodiesBefore];
+      expect(sentBody && !('model' in sentBody), `POST /api/session must not carry model when none chosen: ${truncate(JSON.stringify(sentBody))}`);
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state (default model node)');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(inState && inState.model === null, `state model expected null, got ${truncate(JSON.stringify(inState?.model))}`);
+      return `id=${node.id} model=null; session body keys=${Object.keys(sentBody ?? {}).join(',')}`;
+    });
+
+    await runCase('12i', 'POST /nodes with unknown model / bad shape / invalid variant -> 400, no OpenCode session created', async () => {
+      const createsBefore = fakeOc.counters.sessionCreates;
+      const unknownId = await invoke('POST', '/nodes', { json: { title: 'reg-坏模型-1', directory: tmpRoot, model: { providerID: 'fake-provider', id: 'no-such-model' } } });
+      expectStatus(unknownId, 400, 'POST /nodes unknown model id');
+      expect(unknownId.json?.error === 'invalid-model', `unknown model id error=${unknownId.json?.error}`);
+      const unknownProvider = await invoke('POST', '/nodes', { json: { title: 'reg-坏模型-2', directory: tmpRoot, model: { providerID: 'nobody', id: 'fake-alpha' } } });
+      expectStatus(unknownProvider, 400, 'POST /nodes unknown providerID');
+      expect(unknownProvider.json?.error === 'invalid-model', `unknown provider error=${unknownProvider.json?.error}`);
+      const badShape = await invoke('POST', '/nodes', { json: { title: 'reg-坏模型-3', directory: tmpRoot, model: 'fake-alpha' } });
+      expectStatus(badShape, 400, 'POST /nodes model not an object');
+      expect(badShape.json?.error === 'invalid-model', `bad shape error=${badShape.json?.error}`);
+      const missingId = await invoke('POST', '/nodes', { json: { title: 'reg-坏模型-4', directory: tmpRoot, model: { providerID: 'fake-provider' } } });
+      expectStatus(missingId, 400, 'POST /nodes model missing id');
+      expect(missingId.json?.error === 'invalid-model', `missing id error=${missingId.json?.error}`);
+      const badVariant = await invoke('POST', '/nodes', { json: { title: 'reg-坏档位-1', directory: tmpRoot, model: { providerID: 'fake-provider', id: 'fake-alpha', variant: 'medium' } } });
+      expectStatus(badVariant, 400, 'POST /nodes invalid variant');
+      expect(badVariant.json?.error === 'invalid-variant', `bad variant error=${badVariant.json?.error}`);
+      const noVariants = await invoke('POST', '/nodes', { json: { title: 'reg-坏档位-2', directory: tmpRoot, model: { providerID: 'fake-provider', id: 'fake-beta', variant: 'low' } } });
+      expectStatus(noVariants, 400, 'POST /nodes variant on model without variants');
+      expect(noVariants.json?.error === 'invalid-variant', `no-variant model error=${noVariants.json?.error}`);
+      expect(
+        fakeOc.counters.sessionCreates === createsBefore,
+        `rejected model requests must not create OpenCode sessions (before=${createsBefore}, after=${fakeOc.counters.sessionCreates})`,
+      );
+      return `unknown-id=400(invalid-model) unknown-provider=400(bad-shape=400) missing-id=400 bad-variant=400(invalid-variant) no-variants=400(invalid-variant); sessionsCreated=0`;
+    });
+
+    await runCase('12j', 'POST /nodes/:id/model switches variant via OpenCode, clears to default locally, rejects bad variant/unknown node', async () => {
+      expect(ctx.m1, 'dependency missing: model node from case 12g was not created');
+      const node = ctx.m1;
+      const switchesBefore = fakeOc.counters.modelSwitches.length;
+      const nextModel = { providerID: 'fake-provider', id: 'fake-alpha', variant: 'low' };
+      const res = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, { json: { model: nextModel } });
+      expectStatus(res, 200, 'POST /nodes/:id/model');
+      expect(
+        res.json?.node?.model && res.json.node.model.variant === 'low' && res.json.node.model.id === 'fake-alpha' && res.json.node.model.providerID === 'fake-provider',
+        `response node.model mismatch: ${truncate(JSON.stringify(res.json?.node?.model))}`,
+      );
+      expect(fakeOc.counters.modelSwitches.length === switchesBefore + 1, `expected 1 OpenCode session model switch, got ${fakeOc.counters.modelSwitches.length - switchesBefore}`);
+      const sw = fakeOc.counters.modelSwitches[switchesBefore];
+      expect(sw.sessionId === node.sessionId, `model switch sessionId=${sw.sessionId} expected ${node.sessionId}`);
+      expect(
+        sw.body?.model && sw.body.model.providerID === 'fake-provider' && sw.body.model.id === 'fake-alpha' && sw.body.model.variant === 'low',
+        `OpenCode model switch body mismatch: ${truncate(JSON.stringify(sw.body))}`,
+      );
+      expect(fakeOc.sessions.get(node.sessionId)?.model?.variant === 'low', 'fake session model not updated by switch');
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after model switch');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(inState?.model?.variant === 'low' && inState.model.id === 'fake-alpha', `state model after switch: ${truncate(JSON.stringify(inState?.model))}`);
+
+      // invalid variant -> 400, store and OpenCode untouched
+      const switchesBeforeBad = fakeOc.counters.modelSwitches.length;
+      const badVariant = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, { json: { model: { providerID: 'fake-provider', id: 'fake-alpha', variant: 'medium' } } });
+      expectStatus(badVariant, 400, 'POST /nodes/:id/model invalid variant');
+      expect(badVariant.json?.error === 'invalid-variant', `bad variant error=${badVariant.json?.error}`);
+      expect(fakeOc.counters.modelSwitches.length === switchesBeforeBad, 'invalid variant must not reach OpenCode');
+      const stateAfterBad = await invoke('GET', '/state');
+      const nodeAfterBad = (stateAfterBad.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(nodeAfterBad?.model?.variant === 'low', `state changed after rejected variant: ${truncate(JSON.stringify(nodeAfterBad?.model))}`);
+
+      // missing model field -> 400
+      const missingField = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, { json: {} });
+      expectStatus(missingField, 400, 'POST /nodes/:id/model without model field');
+      expect(missingField.json?.error === 'invalid-model', `missing model field error=${missingField.json?.error}`);
+
+      // unknown node -> 404
+      const unknownNode = await invoke('POST', '/nodes/node-does-not-exist/model', { json: { model: nextModel } });
+      expectStatus(unknownNode, 404, 'POST /nodes/unknown/model');
+      expect(unknownNode.json?.error === 'node-not-found', `unknown node error=${unknownNode.json?.error}`);
+
+      // null -> back to default, local record only (no OpenCode call)
+      const switchesBeforeClear = fakeOc.counters.modelSwitches.length;
+      const cleared = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, { json: { model: null } });
+      expectStatus(cleared, 200, 'POST /nodes/:id/model null');
+      expect(cleared.json?.node?.model === null, `node.model after clear=${truncate(JSON.stringify(cleared.json?.node?.model))}`);
+      expect(fakeOc.counters.modelSwitches.length === switchesBeforeClear, 'null model must not call OpenCode');
+      const stateAfterClear = await invoke('GET', '/state');
+      expectStatus(stateAfterClear, 200, 'GET /state after model cleared');
+      const clearedInState = (stateAfterClear.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(clearedInState && clearedInState.model === null, `state model after clear=${truncate(JSON.stringify(clearedInState?.model))}`);
+      const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
+      const storedNode = (stored.nodes ?? []).find((n) => n.id === node.id);
+      expect(storedNode && storedNode.model === null, `blueprint.json model after clear=${truncate(JSON.stringify(storedNode?.model))}`);
+
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'DELETE model node');
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      ctx.m1 = null;
+      return 'switch low -> 200 + OpenCode body {model:{providerID,id,variant:low}} + state/store; bad variant=400(invalid-variant); missing field=400; unknown node=404; null -> local default, no OpenCode call';
+    });
+
+    await runCase('12k', 'legacy blueprint.json node without model field -> /state model null; /model on session-less node stores locally; cleanup', async () => {
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const legacyId = 'node-legacy-reg';
+      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      store.nodes = store.nodes.filter((n) => n.id !== legacyId);
+      store.nodes.push({ id: legacyId, title: 'reg-旧数据节点', prompt: '', parentId: null, sessionId: null, createdAt: Date.now() - 60000 });
+      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state with legacy node');
+      const legacy = (state.json?.nodes ?? []).find((n) => n.id === legacyId);
+      expect(legacy, `legacy node missing from /state: ${truncate(JSON.stringify(state.json?.nodes))}`);
+      expect(legacy.model === null, `legacy node model expected null, got ${truncate(JSON.stringify(legacy.model))}`);
+      expect(legacy.sessionId === null && legacy.status === 'idle', `legacy node unexpected fields: ${truncate(JSON.stringify(legacy))}`);
+
+      // node without sessionId: model change is stored locally, OpenCode is not called
+      const switchesBefore = fakeOc.counters.modelSwitches.length;
+      const switched = await invoke('POST', `/nodes/${legacyId}/model`, { json: { model: { providerID: 'fake-provider', id: 'fake-alpha' } } });
+      expectStatus(switched, 200, 'POST /nodes/legacy/model');
+      expect(
+        switched.json?.node?.model && switched.json.node.model.providerID === 'fake-provider' && switched.json.node.model.id === 'fake-alpha' && switched.json.node.model.variant === undefined,
+        `legacy node model after set: ${truncate(JSON.stringify(switched.json?.node?.model))}`,
+      );
+      expect(fakeOc.counters.modelSwitches.length === switchesBefore, 'session-less node must not call OpenCode model switch');
+      const state2 = await invoke('GET', '/state');
+      expectStatus(state2, 200, 'GET /state after legacy model set');
+      const legacy2 = (state2.json?.nodes ?? []).find((n) => n.id === legacyId);
+      expect(legacy2?.model?.id === 'fake-alpha' && legacy2.model.providerID === 'fake-provider', `legacy state model=${truncate(JSON.stringify(legacy2?.model))}`);
+
+      const del = await invoke('DELETE', `/nodes/${legacyId}`);
+      expectStatus(del, 200, 'DELETE legacy node');
+      if (ctx.m2) {
+        const del2 = await invoke('DELETE', `/nodes/${encodeURIComponent(ctx.m2.id)}`);
+        expectStatus(del2, 200, 'DELETE default-model node');
+        const entry = created.find((c) => c.id === ctx.m2.id);
+        if (entry) entry.deleted = true;
+        ctx.m2 = null;
+      }
+      const finalState = await invoke('GET', '/state');
+      expectStatus(finalState, 200, 'GET /state after model cases cleanup');
+      expect((finalState.json?.nodes ?? []).length === 0, `state should be empty after model cases, got ${(finalState.json?.nodes ?? []).length}`);
+      return 'legacy node: model null in /state; /model without session stored locally only; legacy + default-model nodes deleted; state empty';
+    });
+
+    // --- agent (node type) cases (12v-12z)
+    async function purgeTempNode(node) {
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, `DELETE temp node ${node.id}`);
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+    }
+
+    await runCase('12v', 'GET /agents proxies OpenCode /api/agent into trimmed {agents:[{id,name}]} and filters internal agents', async () => {
+      const before = fakeOc.counters.agentListRequests.length;
+      const res = await invoke('GET', `/agents?directory=${encodeURIComponent(tmpRoot)}`);
+      expectStatus(res, 200, 'GET /agents');
+      const list = res.json?.agents;
+      expect(Array.isArray(list), `agents is not an array: ${preview(res)}`);
+      const ids = list.map((a) => a?.id);
+      for (const keep of ['build', 'plan', 'explorer']) {
+        expect(ids.includes(keep), `expected agent ${keep} in /agents: ${truncate(JSON.stringify(ids))}`);
+      }
+      for (const internal of ['compaction', 'title', 'summary', 'openchamber-private-review']) {
+        expect(!ids.includes(internal), `internal agent ${internal} leaked into /agents: ${truncate(JSON.stringify(ids))}`);
+      }
+      expect(ids.length === FAKE_AGENTS.length - 4, `expected ${FAKE_AGENTS.length - 4} public agents, got ${ids.length}: ${truncate(JSON.stringify(ids))}`);
+      for (const a of list) {
+        expect(typeof a?.id === 'string' && a.id && typeof a?.name === 'string' && a.name, `agent entry shape: ${truncate(JSON.stringify(a))}`);
+      }
+      const build = list.find((a) => a.id === 'build');
+      expect(build?.name === 'Build', `build agent name=${truncate(JSON.stringify(build))}`);
+      const explorer = list.find((a) => a.id === 'explorer');
+      expect(explorer?.name === 'explorer', `explorer agent name=${truncate(JSON.stringify(explorer))}`);
+      expect(
+        fakeOc.counters.agentListRequests.length === before + 1,
+        `expected 1 upstream GET /api/agent, got ${fakeOc.counters.agentListRequests.length - before}`,
+      );
+      expect(
+        fakeOc.counters.agentListRequests[before].directory === tmpRoot,
+        `upstream agent directory=${fakeOc.counters.agentListRequests[before].directory}`,
+      );
+
+      const noDir = await invoke('GET', '/agents');
+      expectStatus(noDir, 200, 'GET /agents without directory');
+      const noDirList = noDir.json?.agents;
+      expect(Array.isArray(noDirList) && noDirList.length === list.length, `no-directory /agents body malformed: ${preview(noDir)}`);
+      expect(!noDirList.some((a) => a.id === 'compaction'), `no-directory /agents leaked internal agent: ${truncate(JSON.stringify(noDirList))}`);
+      const lastReq = fakeOc.counters.agentListRequests[fakeOc.counters.agentListRequests.length - 1];
+      expect(typeof lastReq.directory === 'string' && lastReq.directory.length > 0, `no-directory /agents sent empty location[directory]: ${JSON.stringify(lastReq)}`);
+      return `agents=[${ids.join('|')}] internalFiltered=4 upstreamDirectory=tmpRoot defaultDirectory=${lastReq.directory}`;
+    });
+
+    await runCase('12w', 'POST /nodes with agent=explorer -> 201; session body + /state + blueprint.json carry it; without agent -> build', async () => {
+      const bodiesBefore = fakeOc.counters.sessionCreateBodies.length;
+      const withAgent = await invoke('POST', '/nodes', { json: { title: 'reg-类型节点', prompt: '只回复一个词：pong。', directory: tmpRoot, agent: 'explorer' } });
+      expectStatus(withAgent, 201, 'POST /nodes with agent=explorer');
+      const nodeA = withAgent.json?.node;
+      expect(nodeA?.id && nodeA?.sessionId, `create response malformed: ${preview(withAgent)}`);
+      created.push({ id: nodeA.id, sessionId: nodeA.sessionId, deleted: false });
+      expect(nodeA.agent === 'explorer', `node.agent=${truncate(JSON.stringify(nodeA.agent))}`);
+      const bodyA = fakeOc.counters.sessionCreateBodies[bodiesBefore];
+      expect(bodyA?.agent === 'explorer', `POST /api/session body.agent mismatch: ${truncate(JSON.stringify(bodyA))}`);
+      expect(fakeOc.sessions.get(nodeA.sessionId)?.agent === 'explorer', `fake session agent=${fakeOc.sessions.get(nodeA.sessionId)?.agent}`);
+      const stateA = await invoke('GET', '/state');
+      expectStatus(stateA, 200, 'GET /state after agent=explorer create');
+      const inStateA = (stateA.json?.nodes ?? []).find((n) => n.id === nodeA.id);
+      expect(inStateA?.agent === 'explorer', `state agent mismatch: ${truncate(JSON.stringify(inStateA))}`);
+      const storedA = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
+      expect((storedA.nodes ?? []).find((n) => n.id === nodeA.id)?.agent === 'explorer', 'blueprint.json agent mismatch');
+
+      const bodiesBeforeB = fakeOc.counters.sessionCreateBodies.length;
+      const noAgent = await invoke('POST', '/nodes', { json: { title: 'reg-默认类型节点', prompt: '', directory: tmpRoot } });
+      expectStatus(noAgent, 201, 'POST /nodes without agent');
+      const nodeB = noAgent.json?.node;
+      expect(nodeB?.id && nodeB?.sessionId, `create response malformed: ${preview(noAgent)}`);
+      created.push({ id: nodeB.id, sessionId: nodeB.sessionId, deleted: false });
+      expect(nodeB.agent === 'build', `default node.agent=${truncate(JSON.stringify(nodeB.agent))}`);
+      const bodyB = fakeOc.counters.sessionCreateBodies[bodiesBeforeB];
+      expect(bodyB?.agent === 'build', `POST /api/session default body.agent mismatch: ${truncate(JSON.stringify(bodyB))}`);
+      const stateB = await invoke('GET', '/state');
+      expectStatus(stateB, 200, 'GET /state after default agent create');
+      const inStateB = (stateB.json?.nodes ?? []).find((n) => n.id === nodeB.id);
+      expect(inStateB?.agent === 'build', `default state agent expected build, got ${truncate(JSON.stringify(inStateB?.agent))}`);
+
+      await purgeTempNode(nodeA);
+      await purgeTempNode(nodeB);
+      return 'explorer: create body/state/store=explorer; default: body/state=build; both deleted+purged';
+    });
+
+    await runCase('12x', 'POST /nodes with unknown / internal / non-string agent -> 400 invalid-agent, no OpenCode session created', async () => {
+      const createsBefore = fakeOc.counters.sessionCreates;
+      const unknown = await invoke('POST', '/nodes', { json: { title: 'reg-坏类型-1', directory: tmpRoot, agent: 'nope' } });
+      expectStatus(unknown, 400, 'POST /nodes unknown agent');
+      expect(unknown.json?.error === 'invalid-agent', `unknown agent error=${unknown.json?.error}`);
+      const internals = ['compaction', 'title', 'summary', 'openchamber-private-review'];
+      for (const internal of internals) {
+        const res = await invoke('POST', '/nodes', { json: { title: `reg-坏类型-${internal}`, directory: tmpRoot, agent: internal } });
+        expectStatus(res, 400, `POST /nodes internal agent ${internal}`);
+        expect(res.json?.error === 'invalid-agent', `internal agent ${internal} error=${res.json?.error}`);
+      }
+      const nonString = await invoke('POST', '/nodes', { json: { title: 'reg-坏类型-数值', directory: tmpRoot, agent: 123 } });
+      expectStatus(nonString, 400, 'POST /nodes non-string agent');
+      expect(nonString.json?.error === 'invalid-agent', `non-string agent error=${nonString.json?.error}`);
+      const blankString = await invoke('POST', '/nodes', { json: { title: 'reg-坏类型-空白', directory: tmpRoot, agent: '   ' } });
+      expectStatus(blankString, 201, 'POST /nodes blank agent defaults to build');
+      const blankNode = blankString.json?.node;
+      expect(blankNode?.id && blankNode.agent === 'build', `blank agent should default to build: ${preview(blankString)}`);
+      created.push({ id: blankNode.id, sessionId: blankNode.sessionId, deleted: false });
+      await purgeTempNode(blankNode);
+      // only the blank-agent default create may have created a session
+      expect(
+        fakeOc.counters.sessionCreates === createsBefore + 1,
+        `rejected agent requests must not create OpenCode sessions (before=${createsBefore}, after=${fakeOc.counters.sessionCreates})`,
+      );
+      return 'unknown=400(invalid-agent) internal(4)=400(invalid-agent) non-string=400(invalid-agent); blank->201 build; rejected created 0 sessions';
+    });
+
+    await runCase('12y', 'POST /nodes/:id/agent switches via OpenCode; rejects unknown/internal/missing agent and unknown node; state unchanged on failure', async () => {
+      const createdRes = await invoke('POST', '/nodes', { json: { title: 'reg-切类型节点', prompt: '只回复一个词：pong。', directory: tmpRoot } });
+      expectStatus(createdRes, 201, 'POST /nodes for agent switch');
+      const node = createdRes.json?.node;
+      expect(node?.id && node?.sessionId && node.agent === 'build', `create response malformed: ${preview(createdRes)}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      try {
+        const switchesBefore = fakeOc.counters.agentSwitches.length;
+        const res = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/agent`, { json: { agent: 'plan' } });
+        expectStatus(res, 200, 'POST /nodes/:id/agent');
+        expect(res.json?.node?.agent === 'plan', `switch response node.agent=${truncate(JSON.stringify(res.json?.node?.agent))}`);
+        expect(fakeOc.counters.agentSwitches.length === switchesBefore + 1, `expected 1 OpenCode agent switch, got ${fakeOc.counters.agentSwitches.length - switchesBefore}`);
+        const sw = fakeOc.counters.agentSwitches[switchesBefore];
+        expect(sw.sessionId === node.sessionId, `agent switch sessionId=${sw.sessionId} expected ${node.sessionId}`);
+        expect(sw.body?.agent === 'plan', `OpenCode agent switch body mismatch: ${truncate(JSON.stringify(sw.body))}`);
+        expect(fakeOc.sessions.get(node.sessionId)?.agent === 'plan', `fake session agent not updated: ${fakeOc.sessions.get(node.sessionId)?.agent}`);
+        const state = await invoke('GET', '/state');
+        expectStatus(state, 200, 'GET /state after agent switch');
+        const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(inState?.agent === 'plan', `state agent after switch: ${truncate(JSON.stringify(inState))}`);
+
+        const switchesBeforeBad = fakeOc.counters.agentSwitches.length;
+        const bad = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/agent`, { json: { agent: 'nope' } });
+        expectStatus(bad, 400, 'POST /nodes/:id/agent unknown agent');
+        expect(bad.json?.error === 'invalid-agent', `unknown agent switch error=${bad.json?.error}`);
+        const internal = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/agent`, { json: { agent: 'compaction' } });
+        expectStatus(internal, 400, 'POST /nodes/:id/agent internal agent');
+        expect(internal.json?.error === 'invalid-agent', `internal agent switch error=${internal.json?.error}`);
+        const missing = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/agent`, { json: {} });
+        expectStatus(missing, 400, 'POST /nodes/:id/agent missing field');
+        expect(missing.json?.error === 'invalid-agent', `missing agent switch error=${missing.json?.error}`);
+        expect(fakeOc.counters.agentSwitches.length === switchesBeforeBad, 'rejected agent switches must not reach OpenCode');
+        const stateAfterBad = await invoke('GET', '/state');
+        expectStatus(stateAfterBad, 200, 'GET /state after rejected agent switches');
+        const nodeAfterBad = (stateAfterBad.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(nodeAfterBad?.agent === 'plan', `state changed after rejected agent switch: ${truncate(JSON.stringify(nodeAfterBad?.agent))}`);
+
+        const unknownNode = await invoke('POST', '/nodes/node-does-not-exist/agent', { json: { agent: 'plan' } });
+        expectStatus(unknownNode, 404, 'POST /nodes/unknown/agent');
+        expect(unknownNode.json?.error === 'node-not-found', `unknown node error=${unknownNode.json?.error}`);
+      } finally {
+        await purgeTempNode(node);
+      }
+      return 'switch build->plan: 200 + OpenCode body {agent:plan} + session/state updated; unknown/internal/missing=400(invalid-agent), unknown node=404; state unchanged on failure';
+    });
+
+    await runCase('12z', 'legacy blueprint.json node without agent -> /state agent build; /agent on session-less node stores locally; cleanup', async () => {
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const legacyId = 'node-legacy-agent-reg';
+      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      store.nodes = store.nodes.filter((n) => n.id !== legacyId);
+      store.nodes.push({ id: legacyId, title: 'reg-旧类型节点', prompt: '', parentId: null, sessionId: null, createdAt: Date.now() - 60000, model: null });
+      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
+      try {
+        const state = await invoke('GET', '/state');
+        expectStatus(state, 200, 'GET /state with legacy agent node');
+        const legacy = (state.json?.nodes ?? []).find((n) => n.id === legacyId);
+        expect(legacy, `legacy agent node missing from /state: ${truncate(JSON.stringify(state.json?.nodes))}`);
+        expect(legacy.agent === 'build', `legacy node agent expected build, got ${truncate(JSON.stringify(legacy.agent))}`);
+        const switchesBefore = fakeOc.counters.agentSwitches.length;
+        const switched = await invoke('POST', `/nodes/${legacyId}/agent`, { json: { agent: 'explorer' } });
+        expectStatus(switched, 200, 'POST /nodes/legacy/agent');
+        expect(switched.json?.node?.agent === 'explorer', `legacy node agent after set: ${truncate(JSON.stringify(switched.json?.node?.agent))}`);
+        expect(fakeOc.counters.agentSwitches.length === switchesBefore, 'session-less node must not call OpenCode agent switch');
+        const state2 = await invoke('GET', '/state');
+        expectStatus(state2, 200, 'GET /state after legacy agent set');
+        const legacy2 = (state2.json?.nodes ?? []).find((n) => n.id === legacyId);
+        expect(legacy2?.agent === 'explorer', `legacy state agent=${truncate(JSON.stringify(legacy2?.agent))}`);
+      } finally {
+        await invoke('DELETE', `/nodes/${legacyId}`);
+        await invoke('DELETE', `/trash/${legacyId}`);
+      }
+      return 'legacy no-agent -> /state agent build; session-less /agent stored locally (explorer), no OpenCode call; legacy deleted+purged';
+    });
+
+    // --- hundsun_ai variant filter + edit / soft delete / recycle bin cases (12l-12r)
+
+    await runCase('12l', 'hundsun_ai: GET /models hides medium; POST /nodes and /nodes/:id/model reject medium (400 invalid-variant); low/high work', async () => {
+      const modelsRes = await invoke('GET', `/models?directory=${encodeURIComponent(tmpRoot)}`);
+      expectStatus(modelsRes, 200, 'GET /models (hundsun_ai filter)');
+      const list = modelsRes.json?.models ?? [];
+      const hs = list.find((m) => m.providerID === 'hundsun_ai' && m.id === 'hs-deepseek-flash-latest');
+      expect(hs, `hundsun_ai/hs-deepseek-flash-latest missing from /models: ${truncate(JSON.stringify(list))}`);
+      const vIds = (hs.variants ?? []).map((v) => v.id);
+      expect(!vIds.includes('medium'), `hundsun_ai medium variant must be hidden, got [${vIds.join('|')}]`);
+      expect(vIds.includes('low') && vIds.includes('high'), `hundsun_ai should keep low/high, got [${vIds.join('|')}]`);
+      const alpha = list.find((m) => m.providerID === 'fake-provider' && m.id === 'fake-alpha');
+      expect(alpha && alpha.variants.map((v) => v.id).join(',') === 'low,high', 'fake-provider variants must be untouched');
+
+      const createsBefore = fakeOc.counters.sessionCreates;
+      const badCreate = await invoke('POST', '/nodes', {
+        json: {
+          title: 'reg-hundsun-medium',
+          prompt: 'x',
+          directory: tmpRoot,
+          model: { providerID: 'hundsun_ai', id: 'hs-deepseek-flash-latest', variant: 'medium' },
+        },
+      });
+      expectStatus(badCreate, 400, 'POST /nodes hundsun_ai medium');
+      expect(badCreate.json?.error === 'invalid-variant', `hundsun medium create error=${badCreate.json?.error}`);
+      expect(fakeOc.counters.sessionCreates === createsBefore, 'rejected hundsun medium must not create an OpenCode session');
+
+      const okCreate = await invoke('POST', '/nodes', {
+        json: {
+          title: 'reg-hundsun-low',
+          prompt: '只回复一个词：pong。',
+          directory: tmpRoot,
+          model: { providerID: 'hundsun_ai', id: 'hs-deepseek-flash-latest', variant: 'low' },
+        },
+      });
+      expectStatus(okCreate, 201, 'POST /nodes hundsun_ai low');
+      const node = okCreate.json?.node;
+      expect(node?.id && node?.sessionId, `hundsun node malformed: ${preview(okCreate)}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+
+      const badSwitch = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, {
+        json: { model: { providerID: 'hundsun_ai', id: 'hs-deepseek-flash-latest', variant: 'medium' } },
+      });
+      expectStatus(badSwitch, 400, 'POST /nodes/:id/model hundsun_ai medium');
+      expect(badSwitch.json?.error === 'invalid-variant', `hundsun medium switch error=${badSwitch.json?.error}`);
+      const okSwitch = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, {
+        json: { model: { providerID: 'hundsun_ai', id: 'hs-deepseek-flash-latest', variant: 'high' } },
+      });
+      expectStatus(okSwitch, 200, 'POST /nodes/:id/model hundsun_ai high');
+      expect(okSwitch.json?.node?.model?.variant === 'high', `hundsun high switch model=${truncate(JSON.stringify(okSwitch.json?.node?.model))}`);
+
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}?deleteSession=true`);
+      expectStatus(del, 200, 'DELETE hundsun node');
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      expectStatus(purge, 200, 'purge hundsun node from trash');
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after hundsun case');
+      expect(!(state.json?.nodes ?? []).some((n) => n.id === node.id), 'hundsun node still in /state');
+      return `hundsun_ai variants=[${vIds.join('|')}] (medium hidden); POST medium=400(invalid-variant); low create=201; switch medium=400; high=200`;
+    });
+
+    await runCase('12m', 'DELETE /nodes/:id soft-deletes by default: trashed=true, leaves /state, enters /trash with deletedAt, no OpenCode DELETE', async () => {
+      const emptied = await invoke('POST', '/trash/empty', { json: {} });
+      expectStatus(emptied, 200, 'POST /trash/empty (start of 12m)');
+      const node = await createTempNode('reg-软删-临时');
+      const sessionDeletesBefore = fakeOc.counters.sessionDeletes.length;
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'DELETE /nodes/:id (soft)');
+      expect(del.json?.ok === true && del.json?.trashed === true, `soft delete body=${preview(del)}`);
+      expect(
+        del.json?.sessionDeleted === undefined && del.json?.sessionDeleteError === undefined,
+        `soft delete should not report session deletion: ${preview(del)}`,
+      );
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      expect(fakeOc.counters.sessionDeletes.length === sessionDeletesBefore, 'default DELETE must not call OpenCode DELETE /api/session');
+      expect(fakeOc.sessions.has(node.sessionId), 'OpenCode session should still exist after default soft delete');
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after soft delete');
+      expect(!(state.json?.nodes ?? []).some((n) => n.id === node.id), 'soft-deleted node still in /state nodes');
+      expect(state.json?.trashCount === 1, `state.trashCount expected 1, got ${state.json?.trashCount}`);
+
+      const trash = await invoke('GET', '/trash');
+      expectStatus(trash, 200, 'GET /trash');
+      const items = trash.json?.items ?? [];
+      expect(items.length === 1, `trash should hold 1 item, got ${items.length}`);
+      const item = items.find((t) => t.id === node.id);
+      expect(item, `trash item ${node.id} missing: ${truncate(JSON.stringify(items))}`);
+      expect(
+        item.title === node.title &&
+          item.prompt === node.prompt &&
+          item.parentId === null &&
+          item.sessionId === node.sessionId &&
+          item.model === null &&
+          item.createdAt === node.createdAt,
+        `trash item fields mismatch: ${truncate(JSON.stringify(item))}`,
+      );
+      expect(typeof item.deletedAt === 'number' && item.deletedAt >= node.createdAt, `trash deletedAt unexpected: ${item.deletedAt}`);
+      const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
+      expect(Array.isArray(stored.trash) && stored.trash.some((t) => t.id === node.id), 'blueprint.json trash missing the soft-deleted node');
+
+      const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      expectStatus(purge, 200, 'DELETE /trash/:id (cleanup)');
+      fakeOc.sessions.delete(node.sessionId);
+      return `trashed=true; node gone from /state; trashCount=1; trash item has deletedAt=${item.deletedAt}; OpenCode DELETE calls=0`;
+    });
+
+    await runCase('12n', 'DELETE /nodes/:id with deleteSession=true deletes the OpenCode session and still trashes the node', async () => {
+      const node = await createTempNode('reg-删会话-临时');
+      const sessionDeletesBefore = fakeOc.counters.sessionDeletes.length;
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`, { json: { deleteSession: true } });
+      expectStatus(del, 200, 'DELETE /nodes/:id deleteSession=true');
+      expect(
+        del.json?.ok === true && del.json?.trashed === true && del.json?.sessionDeleted === true,
+        `deleteSession body=${preview(del)}`,
+      );
+      expect(del.json?.sessionDeleteError === undefined, `unexpected sessionDeleteError: ${preview(del)}`);
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      const deletes = fakeOc.counters.sessionDeletes.slice(sessionDeletesBefore);
+      expect(
+        deletes.length === 1 && deletes[0] === node.sessionId,
+        `expected 1 OpenCode session DELETE for ${node.sessionId}, got ${truncate(JSON.stringify(deletes))}`,
+      );
+      expect(!fakeOc.sessions.has(node.sessionId), 'fake OpenCode session still exists after deleteSession=true');
+      const trash = await invoke('GET', '/trash');
+      expect((trash.json?.items ?? []).some((t) => t.id === node.id), 'node missing from /trash after deleteSession=true');
+
+      const deletesBeforePurge = fakeOc.counters.sessionDeletes.length;
+      const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      expectStatus(purge, 200, 'DELETE /trash/:id');
+      expect(fakeOc.counters.sessionDeletes.length === deletesBeforePurge, 'purge without deleteSession must not call OpenCode DELETE');
+      return `sessionDeleted=true; OpenCode DELETE called for ${node.sessionId}; node in trash then purged`;
+    });
+
+    await runCase('12o', 'POST /trash/:id/restore moves the node back; parentId kept when parent lives, null when parent is gone; unknown -> 404', async () => {
+      await invoke('POST', '/trash/empty', { json: {} });
+      const parentRes = await invoke('POST', '/nodes', { json: { title: 'reg-父-恢复', prompt: 'p', directory: tmpRoot } });
+      expectStatus(parentRes, 201, 'POST /nodes parent');
+      const parent = parentRes.json?.node;
+      expect(parent?.id && parent?.sessionId, `parent malformed: ${preview(parentRes)}`);
+      created.push({ id: parent.id, sessionId: parent.sessionId, deleted: false });
+      const childRes = await invoke('POST', '/nodes', {
+        json: { title: 'reg-子-恢复', prompt: 'p', parentId: parent.id, directory: tmpRoot },
+      });
+      expectStatus(childRes, 201, 'POST /nodes child');
+      const child = childRes.json?.node;
+      expect(child?.id && child.parentId === parent.id, `child malformed: ${preview(childRes)}`);
+      created.push({ id: child.id, sessionId: child.sessionId, deleted: false });
+
+      // 1) child restored while the parent is still on the canvas -> parentId kept
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(child.id)}`), 200, 'soft delete child');
+      const restored1 = await invoke('POST', `/trash/${encodeURIComponent(child.id)}/restore`);
+      expectStatus(restored1, 200, 'POST /trash/child/restore (parent alive)');
+      expect(
+        restored1.json?.node?.id === child.id && restored1.json?.node?.parentId === parent.id,
+        `restore with parent alive=${truncate(JSON.stringify(restored1.json))}`,
+      );
+      const state1 = await invoke('GET', '/state');
+      expect(
+        (state1.json?.nodes ?? []).some((n) => n.id === child.id && n.parentId === parent.id),
+        'restored child missing or wrong parentId in /state',
+      );
+      const trashAfterRestore = await invoke('GET', '/trash');
+      expect(!(trashAfterRestore.json?.items ?? []).some((t) => t.id === child.id), 'restored child still in /trash');
+
+      // 2) parent soft-deleted, then child soft-deleted; restoring the child drops the dangling parentId
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(parent.id)}`), 200, 'soft delete parent');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(child.id)}`), 200, 'soft delete child (again)');
+      const restored2 = await invoke('POST', `/trash/${encodeURIComponent(child.id)}/restore`);
+      expectStatus(restored2, 200, 'POST /trash/child/restore (parent missing)');
+      expect(
+        restored2.json?.node?.id === child.id && restored2.json?.node?.parentId === null,
+        `restore with parent missing=${truncate(JSON.stringify(restored2.json))}`,
+      );
+      const state2 = await invoke('GET', '/state');
+      const childInState = (state2.json?.nodes ?? []).find((n) => n.id === child.id);
+      expect(childInState && childInState.parentId === null, `state child parentId expected null, got ${childInState?.parentId}`);
+
+      const restoredParent = await invoke('POST', `/trash/${encodeURIComponent(parent.id)}/restore`);
+      expectStatus(restoredParent, 200, 'POST /trash/parent/restore');
+      expect(restoredParent.json?.node?.id === parent.id, `parent restore body=${preview(restoredParent)}`);
+
+      const unknown = await invoke('POST', '/trash/node-does-not-exist/restore');
+      expectStatus(unknown, 404, 'restore unknown trash id');
+      const unknownPurge = await invoke('DELETE', '/trash/node-does-not-exist');
+      expectStatus(unknownPurge, 404, 'purge unknown trash id');
+
+      // cleanup
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(child.id)}`), 200, 'cleanup delete child');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(parent.id)}`), 200, 'cleanup delete parent');
+      for (const id of [child.id, parent.id]) {
+        const e = created.find((c) => c.id === id);
+        if (e) e.deleted = true;
+      }
+      const empty = await invoke('POST', '/trash/empty', { json: {} });
+      expectStatus(empty, 200, 'cleanup POST /trash/empty');
+      fakeOc.sessions.delete(parent.sessionId);
+      fakeOc.sessions.delete(child.sessionId);
+      return `parent alive -> parentId kept (${parent.id}); parent missing -> parentId=null; unknown restore/purge=404`;
+    });
+
+    await runCase('12p', 'DELETE /trash/:id: without deleteSession keeps the OpenCode session; with deleteSession=true deletes it', async () => {
+      await invoke('POST', '/trash/empty', { json: {} });
+      const a = await createTempNode('reg-彻底删-甲');
+      const b = await createTempNode('reg-彻底删-乙');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(a.id)}`), 200, 'soft delete a');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(b.id)}`), 200, 'soft delete b');
+      for (const n of [a, b]) {
+        const e = created.find((c) => c.id === n.id);
+        if (e) e.deleted = true;
+      }
+
+      const deletesBefore = fakeOc.counters.sessionDeletes.length;
+      const purgeA = await invoke('DELETE', `/trash/${encodeURIComponent(a.id)}`);
+      expectStatus(purgeA, 200, 'DELETE /trash/a (no deleteSession)');
+      expect(purgeA.json?.ok === true, `purge a body=${preview(purgeA)}`);
+      expect(purgeA.json?.sessionDeleted === undefined, `purge a should not report sessionDeleted: ${preview(purgeA)}`);
+      expect(fakeOc.counters.sessionDeletes.length === deletesBefore, 'purge without deleteSession must not call OpenCode DELETE');
+      expect(fakeOc.sessions.has(a.sessionId), 'OpenCode session a should still exist');
+
+      const purgeB = await invoke('DELETE', `/trash/${encodeURIComponent(b.id)}?deleteSession=true`);
+      expectStatus(purgeB, 200, 'DELETE /trash/b?deleteSession=true');
+      expect(purgeB.json?.ok === true && purgeB.json?.sessionDeleted === true, `purge b body=${preview(purgeB)}`);
+      expect(fakeOc.counters.sessionDeletes.includes(b.sessionId), `OpenCode DELETE not called for ${b.sessionId}`);
+      expect(!fakeOc.sessions.has(b.sessionId), 'OpenCode session b still exists');
+
+      const trash = await invoke('GET', '/trash');
+      const items = trash.json?.items ?? [];
+      expect(items.length === 0, `trash should be empty after purges, got ${truncate(JSON.stringify(items))}`);
+      const state = await invoke('GET', '/state');
+      expect(state.json?.trashCount === 0, `state.trashCount expected 0, got ${state.json?.trashCount}`);
+      fakeOc.sessions.delete(a.sessionId);
+      return 'purge without deleteSession: session kept; purge with deleteSession=true: sessionDeleted=true; trash empty';
+    });
+
+    await runCase('12q', 'POST /trash/empty: deleteSession=false keeps sessions; deleteSession=true deletes them; removed/sessionsDeleted counts', async () => {
+      await invoke('POST', '/trash/empty', { json: {} });
+      const f = await createTempNode('reg-清空-甲');
+      const g = await createTempNode('reg-清空-乙');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(f.id)}`), 200, 'soft delete f');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(g.id)}`), 200, 'soft delete g');
+      for (const n of [f, g]) {
+        const e = created.find((c) => c.id === n.id);
+        if (e) e.deleted = true;
+      }
+      const deletesBefore = fakeOc.counters.sessionDeletes.length;
+      const emptyKeep = await invoke('POST', '/trash/empty', { json: { deleteSession: false } });
+      expectStatus(emptyKeep, 200, 'POST /trash/empty deleteSession=false');
+      expect(
+        emptyKeep.json?.ok === true && emptyKeep.json?.removed === 2 && emptyKeep.json?.sessionsDeleted === 0,
+        `empty keep body=${preview(emptyKeep)}`,
+      );
+      expect(fakeOc.counters.sessionDeletes.length === deletesBefore, 'empty without deleteSession must not call OpenCode DELETE');
+      expect(fakeOc.sessions.has(f.sessionId) && fakeOc.sessions.has(g.sessionId), 'sessions f/g should survive empty without deleteSession');
+      const trash0 = await invoke('GET', '/trash');
+      expect((trash0.json?.items ?? []).length === 0, `trash should be empty, got ${(trash0.json?.items ?? []).length}`);
+
+      const h = await createTempNode('reg-清空-丙');
+      const i = await createTempNode('reg-清空-丁');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(h.id)}`), 200, 'soft delete h');
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(i.id)}`), 200, 'soft delete i');
+      for (const n of [h, i]) {
+        const e = created.find((c) => c.id === n.id);
+        if (e) e.deleted = true;
+      }
+      const deletesBefore2 = fakeOc.counters.sessionDeletes.length;
+      const emptyDel = await invoke('POST', '/trash/empty', { json: { deleteSession: true } });
+      expectStatus(emptyDel, 200, 'POST /trash/empty deleteSession=true');
+      expect(
+        emptyDel.json?.ok === true && emptyDel.json?.removed === 2 && emptyDel.json?.sessionsDeleted === 2,
+        `empty delete body=${preview(emptyDel)}`,
+      );
+      const newDeletes = fakeOc.counters.sessionDeletes.slice(deletesBefore2);
+      expect(
+        newDeletes.length === 2 && newDeletes.includes(h.sessionId) && newDeletes.includes(i.sessionId),
+        `expected 2 OpenCode session deletes for h/i, got ${truncate(JSON.stringify(newDeletes))}`,
+      );
+      expect(!fakeOc.sessions.has(h.sessionId) && !fakeOc.sessions.has(i.sessionId), 'sessions h/i still exist after empty deleteSession=true');
+      const trash1 = await invoke('GET', '/trash');
+      expect((trash1.json?.items ?? []).length === 0, 'trash should be empty after emptying');
+      const state1 = await invoke('GET', '/state');
+      expect(state1.json?.trashCount === 0, `state.trashCount expected 0 after empty, got ${state1.json?.trashCount}`);
+      const emptyAgain = await invoke('POST', '/trash/empty', { json: {} });
+      expectStatus(emptyAgain, 200, 'POST /trash/empty on empty trash');
+      expect(emptyAgain.json?.removed === 0 && emptyAgain.json?.sessionsDeleted === 0, `empty again body=${preview(emptyAgain)}`);
+      fakeOc.sessions.delete(f.sessionId);
+      fakeOc.sessions.delete(g.sessionId);
+      return 'deleteSession=false: removed=2 sessionsDeleted=0 sessions kept; deleteSession=true: removed=2 sessionsDeleted=2 sessions gone; empty -> 0/0';
+    });
+
+    await runCase('12r', 'PATCH /nodes/:id edits title + prompt; blank title -> 400; /state reflects; unknown -> 404', async () => {
+      const node = await createTempNode('reg-编辑-旧名');
+      const newTitle = 'reg-编辑-新名';
+      const newPrompt = '新的任务描述：只回复 pong。';
+      const res = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, {
+        json: { title: `  ${newTitle}  `, prompt: newPrompt },
+      });
+      expectStatus(res, 200, 'PATCH title+prompt');
+      expect(
+        res.json?.node?.title === newTitle && res.json?.node?.prompt === newPrompt,
+        `PATCH response=${truncate(JSON.stringify(res.json?.node))}`,
+      );
+      const state = await invoke('GET', '/state');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(inState?.title === newTitle && inState?.prompt === newPrompt, `state after PATCH=${truncate(JSON.stringify(inState))}`);
+
+      const blank = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, {
+        json: { title: '   ', prompt: '不应生效' },
+      });
+      expectStatus(blank, 400, 'PATCH blank title');
+      expect(blank.json?.error === 'title-required', `blank title error=${blank.json?.error}`);
+      const stateAfterBlank = await invoke('GET', '/state');
+      const unchanged = (stateAfterBlank.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(
+        unchanged?.title === newTitle && unchanged?.prompt === newPrompt,
+        `blank title PATCH must not change the node: ${truncate(JSON.stringify(unchanged))}`,
+      );
+
+      const unknown = await invoke('PATCH', '/nodes/node-does-not-exist', { json: { title: 'x' } });
+      expectStatus(unknown, 404, 'PATCH unknown node');
+      expect(unknown.json?.error === 'node-not-found', `unknown PATCH error=${unknown.json?.error}`);
+
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'cleanup delete edited node');
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      expectStatus(purge, 200, 'cleanup purge edited node');
+      fakeOc.sessions.delete(node.sessionId);
+      return 'title/prompt updated in response + /state; blank title=400(title-required) unchanged; unknown=404';
+    });
+
+    console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
+  } finally {
+    await cleanupStandalone();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mode: host helpers
+// ---------------------------------------------------------------------------
+
+function makeHostClient() {
+  return async function invoke(method, p, opts = {}) {
+    const payload = { method, path: p };
+    let bodyStr;
+    if (opts.json !== undefined) bodyStr = JSON.stringify(opts.json);
+    else if (opts.raw !== undefined) bodyStr = opts.raw;
+    // The host rejects `body: null` as invalid-request: omit the field when there is no body.
+    if (bodyStr !== undefined) payload.body = bodyStr;
+
+    let res;
+    try {
+      res = await fetch(HOST_PROXY, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 30000),
+      });
+    } catch (error) {
+      throw new Error(`host proxy unreachable (${method} ${HOST_PROXY}): ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const text = await res.text();
+    let envelope = null;
+    try {
+      envelope = text ? JSON.parse(text) : null;
+    } catch {
+      /* not json */
+    }
+    if (!envelope || typeof envelope !== 'object' || typeof envelope.status !== 'number') {
+      return { status: res.status, json: envelope, raw: text, hostLevel: true };
+    }
+    const rawBody = typeof envelope.body === 'string' ? envelope.body : '';
+    let json = null;
+    try {
+      json = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      /* not json */
+    }
+    return { status: envelope.status, json, raw: rawBody, hostLevel: false };
+  };
+}
+
+async function deleteHostSession(sessionId) {
+  const res = await fetch(`${HOST_BASE}/api/session/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text().catch(() => '');
+  return { status: res.status, text };
+}
+
+/** Reads an OpenCode session through the desktop proxy (to check its current model). */
+async function fetchHostSession(sessionId) {
+  const res = await fetch(`${HOST_BASE}/api/session/${encodeURIComponent(sessionId)}`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text().catch(() => '');
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    /* not json */
+  }
+  return { status: res.status, json, text };
+}
+
+function markDeleted(created, id) {
+  const item = created.find((c) => c.id === id);
+  if (item) item.deleted = true;
+}
+
+async function createHostNode(invoke, created, title, prompt, parentId) {
+  const payload = { title, prompt };
+  if (parentId) payload.parentId = parentId;
+  const res = await invoke('POST', '/nodes', { json: payload, timeoutMs: 40000 });
+  expectStatus(res, 201, `POST /nodes (${title})`);
+  const node = res.json?.node;
+  expect(node && typeof node.id === 'string' && node.id.length > 0, `POST /nodes (${title}) returned no node.id: ${preview(res)}`);
+  expect(typeof node.sessionId === 'string' && node.sessionId.length > 0, `POST /nodes (${title}) returned no node.sessionId: ${truncate(JSON.stringify(node))}`);
+  expect(node.title === title, `POST /nodes title mismatch: ${node.title}`);
+  if (parentId) expect(node.parentId === parentId, `POST /nodes parentId expected ${parentId}, got ${node.parentId}`);
+  else expect(node.parentId === null, `POST /nodes parentId expected null, got ${node.parentId}`);
+  created.push({ id: node.id, sessionId: node.sessionId, deleted: false, sessionDeleted: false, label: title });
+  return node;
+}
+
+// ---------------------------------------------------------------------------
+// Mode: host cases (13-20)
+// ---------------------------------------------------------------------------
+
+async function runHost() {
+  const invoke = makeHostClient();
+  const created = []; // { id, sessionId, deleted, sessionDeleted, label }
+  const ctx = { A: null, B: null };
+
+  async function cleanupHost() {
+    // DELETE /nodes/:id is now a soft delete (moves the node into the trash).
+    for (const item of created) {
+      if (item.deleted) continue;
+      try {
+        const res = await invoke('DELETE', `/nodes/${encodeURIComponent(item.id)}`);
+        if (res.status === 200 || res.status === 404) item.deleted = true;
+        console.log(`CLEANUP host node ${item.label} (${item.id}): HTTP ${res.status}`);
+      } catch (error) {
+        console.log(`CLEANUP host node ${item.label} (${item.id}) failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    // Permanently remove only this run's nodes from the trash (never empty the
+    // whole trash: it may hold the user's own deleted nodes).
+    const ourTrashIds = new Set(created.map((c) => c.id));
+    if (ourTrashIds.size > 0) {
+      try {
+        const trashRes = await invoke('GET', '/trash');
+        const trashItems = trashRes.status === 200 && Array.isArray(trashRes.json?.items) ? trashRes.json.items : [];
+        for (const trashed of trashItems) {
+          if (!trashed || !ourTrashIds.has(trashed.id)) continue;
+          try {
+            const purge = await invoke('DELETE', `/trash/${encodeURIComponent(trashed.id)}`);
+            console.log(`CLEANUP host trash ${trashed.id}: HTTP ${purge.status}`);
+          } catch (error) {
+            console.log(`CLEANUP host trash ${trashed.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      } catch (error) {
+        console.log(`CLEANUP host trash scan failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    for (const item of created) {
+      if (!item.sessionId || item.sessionDeleted) continue;
+      try {
+        const res = await deleteHostSession(item.sessionId);
+        if ((res.status >= 200 && res.status < 300) || res.status === 404) item.sessionDeleted = true;
+        console.log(`CLEANUP host session ${item.label} (${item.sessionId}): HTTP ${res.status}`);
+      } catch (error) {
+        console.log(`CLEANUP host session ${item.label} (${item.sessionId}) failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  process.once('SIGINT', () => {
+    cleanupHost()
+      .catch(() => {})
+      .finally(() => process.exit(130));
+  });
+
+  try {
+    await runCase(13, 'GET /state -> 200 with well-formed shape (host instance)', async () => {
+      const res = await invoke('GET', '/state');
+      expect(!res.hostLevel, `host proxy rejected the request: HTTP ${res.status} ${preview(res)}`);
+      expectStatus(res, 200, 'GET /state');
+      const body = res.json;
+      expect(body && typeof body === 'object' && Array.isArray(body.nodes), `state body malformed: ${preview(res)}`);
+      expect(typeof body.liveCount === 'number', `liveCount is not a number: ${typeof body.liveCount}`);
+      const running = body.nodes.filter((n) => n.status === 'running').length;
+      expect(body.liveCount === running, `liveCount=${body.liveCount} but ${running} node(s) have status running`);
+      for (const n of body.nodes) {
+        expect(typeof n.id === 'string' && typeof n.title === 'string', `unexpected node shape: ${truncate(JSON.stringify(n))}`);
+      }
+      const preReg = body.nodes.filter((n) => String(n.title ?? '').startsWith(REG_PREFIX));
+      return `nodes=${body.nodes.length} liveCount=${body.liveCount} preExistingRegNodes=${preReg.length}`;
+    });
+
+    await runCase(14, 'POST /nodes x2 (root + child) -> 201 each; /state lists both', async () => {
+      const prompt = '只回复一个词：pong。不要调用任何工具。';
+      const root = await createHostNode(invoke, created, 'reg-根-回归', prompt, null);
+      ctx.A = root;
+      const child = await createHostNode(invoke, created, 'reg-子-回归', prompt, root.id);
+      ctx.B = child;
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after create');
+      const nodes = state.json?.nodes ?? [];
+      const a = nodes.find((n) => n.id === root.id);
+      const b = nodes.find((n) => n.id === child.id);
+      expect(a && a.title === 'reg-根-回归' && a.parentId === null, `root node in state mismatch: ${truncate(JSON.stringify(a))}`);
+      expect(b && b.parentId === root.id && b.title === 'reg-子-回归', `child node in state mismatch: ${truncate(JSON.stringify(b))}`);
+      expect(a.sessionId === root.sessionId && b.sessionId === child.sessionId, 'sessionId mismatch between create response and /state');
+      return `A.id=${root.id} A.sessionId=${root.sessionId}; B.id=${child.id} B.sessionId=${child.sessionId}; stateNodes=${nodes.length}`;
+    });
+
+    await runCase(15, 'POST /nodes/A/start -> 200; real OpenCode replies; status settles back to idle', async () => {
+      const A = ctx.A;
+      expect(A, 'dependency missing: node A was not created (see case 14)');
+      const t0 = Date.now();
+      const start = await invoke('POST', `/nodes/${encodeURIComponent(A.id)}/start`);
+      expectStatus(start, 200, 'POST /nodes/A/start');
+      expect(start.json?.ok === true, `start body=${preview(start)}`);
+
+      const deadline = t0 + 60_000;
+      const statusSeq = [];
+      let messagesDone = false;
+      let messagesDoneAt = 0;
+      let finalStatus = null;
+      let msgs = [];
+      while (Date.now() < deadline) {
+        const state = await invoke('GET', '/state');
+        expectStatus(state, 200, 'GET /state while waiting for A');
+        const node = (state.json?.nodes ?? []).find((n) => n.id === A.id);
+        finalStatus = node ? node.status : null;
+        if (finalStatus && statusSeq[statusSeq.length - 1] !== finalStatus) statusSeq.push(finalStatus);
+        const mres = await invoke('GET', `/nodes/${encodeURIComponent(A.id)}/messages`);
+        expectStatus(mres, 200, 'GET /nodes/A/messages while waiting');
+        msgs = mres.json?.messages ?? [];
+        const assistantTexts = msgs.filter((m) => m.role === 'assistant' && typeof m.text === 'string' && m.text.trim() !== '');
+        if (!messagesDone && msgs.some((m) => m.role === 'user') && assistantTexts.length > 0) {
+          messagesDone = true;
+          messagesDoneAt = Date.now();
+        }
+        if (messagesDone && (finalStatus === 'idle' || Date.now() - messagesDoneAt > 8000)) break;
+        await sleep(2000);
+      }
+      const elapsed = Date.now() - t0;
+      const assistantText = msgs
+        .filter((m) => m.role === 'assistant')
+        .map((m) => String(m.text ?? '').trim())
+        .filter(Boolean)
+        .join(' | ');
+      expect(messagesDone, `no assistant reply within 60s (elapsed=${elapsed}ms statusSeq=${statusSeq.join('->') || 'none'} msgs=${msgs.length} roles=${msgs.map((m) => m.role).join(',')})`);
+      expect(msgs.length >= 2, `expected >=2 messages (user+assistant), got ${msgs.length} roles=${msgs.map((m) => m.role).join(',')}`);
+      expect(assistantText.length > 0, 'assistant reply text is empty');
+      expect(finalStatus === 'idle', `node status should settle to idle, saw ${statusSeq.join('->') || 'nothing'}`);
+      expect(statusSeq.includes('running') || statusSeq.includes('idle'), `unexpected status sequence: ${statusSeq.join('->')}`);
+      expect(!statusSeq.includes('error'), `normal pong run misclassified as error: ${statusSeq.join('->')}`);
+      const stFinal = await invoke('GET', '/state');
+      expectStatus(stFinal, 200, 'GET /state after A settled');
+      const aFinal = (stFinal.json?.nodes ?? []).find((n) => n.id === A.id);
+      expect(aFinal?.status === 'idle' && aFinal.error === null, `normal run left error state: ${truncate(JSON.stringify(aFinal))}`);
+      return `elapsed=${(elapsed / 1000).toFixed(1)}s statusSeq=${statusSeq.join('->')} messages=${msgs.length} assistant="${truncate(assistantText, 80)}"`;
+    });
+
+    await runCase('15b', 'live chain: create -> start -> poll /live shows non-empty text -> idle -> /messages has the full reply', async () => {
+      const prompt = '只回复一个词：pong。不要调用任何工具。';
+      const node = await createHostNode(invoke, created, 'reg-实时-回归', prompt, null);
+      const t0 = Date.now();
+      const start = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+      expectStatus(start, 200, 'POST /nodes/reg-实时/start');
+      expect(start.json?.ok === true, `start body=${preview(start)}`);
+
+      const deadline = t0 + 60_000;
+      let currentText = '';
+      let currentReasoningLen = 0;
+      let currentToolsSeen = 0;
+      const statusSeq = [];
+      let finalLive = null;
+      let sawStartedAt = false;
+      while (Date.now() < deadline) {
+        const lres = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+        expectStatus(lres, 200, 'GET /nodes/reg-实时/live');
+        const lenv = lres.json ?? {};
+        finalLive = lenv;
+        if (typeof lenv.status === 'string' && statusSeq[statusSeq.length - 1] !== lenv.status) statusSeq.push(lenv.status);
+        const cur = lenv.current ?? {};
+        if (typeof cur.text === 'string' && cur.text.trim() !== '' && !currentText) currentText = cur.text.trim();
+        if (typeof cur.reasoning === 'string') currentReasoningLen = Math.max(currentReasoningLen, cur.reasoning.length);
+        if (Array.isArray(cur.tools)) currentToolsSeen = Math.max(currentToolsSeen, cur.tools.length);
+        if (typeof cur.startedAt === 'number') sawStartedAt = true;
+        if (lenv.status === 'idle' && lenv.lastRun) break;
+        await sleep(60);
+      }
+
+      // /state must settle to idle; then /messages holds the complete reply
+      let nodeStatus = null;
+      const stateDeadline = Date.now() + 15_000;
+      while (Date.now() < stateDeadline) {
+        const st = await invoke('GET', '/state');
+        expectStatus(st, 200, 'GET /state after live');
+        const sn = (st.json?.nodes ?? []).find((x) => x.id === node.id);
+        nodeStatus = sn?.status ?? null;
+        if (nodeStatus === 'idle') break;
+        await sleep(300);
+      }
+      expect(nodeStatus === 'idle', `node did not settle to idle after live run; statuses=${statusSeq.join('->')}`);
+
+      const mres = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/messages`);
+      expectStatus(mres, 200, 'GET /nodes/reg-实时/messages');
+      const msgs = mres.json?.messages ?? [];
+      const assistant = msgs.filter((m) => m.role === 'assistant' && typeof m.text === 'string' && m.text.trim() !== '');
+      expect(msgs.some((m) => m.role === 'user'), `messages has no user message: ${truncate(JSON.stringify(msgs))}`);
+      expect(assistant.length > 0, `messages has no assistant reply: ${truncate(JSON.stringify(msgs))}`);
+      const assistantText = assistant[assistant.length - 1].text.trim();
+
+      const lDone = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+      expectStatus(lDone, 200, 'GET /live after finish');
+      const done = lDone.json ?? {};
+      const lastRunText = done.lastRun && typeof done.lastRun.text === 'string' ? done.lastRun.text.trim() : '';
+      const lastRunTools = Array.isArray(done.lastRun?.tools) ? done.lastRun.tools.length : 0;
+      expect(done.status === 'idle', `live status after finish=${done.status} (statuses=${statusSeq.join('->')})`);
+      expect(done.error === null || done.error === undefined, `live error after normal finish=${truncate(JSON.stringify(done.error))}`);
+      const stAfterLive = await invoke('GET', '/state');
+      expectStatus(stAfterLive, 200, 'GET /state after live finish');
+      const nAfterLive = (stAfterLive.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(nAfterLive?.status === 'idle' && nAfterLive.error === null, `state after live finish=${truncate(JSON.stringify(nAfterLive))}`);
+      expect(!statusSeq.includes('error'), `normal live run misclassified as error; statuses=${statusSeq.join('->')}`);
+      expect(
+        currentText !== '' || lastRunText !== '',
+        `no live text observed (statuses=${statusSeq.join('->')} finalLive=${truncate(JSON.stringify(finalLive))})`,
+      );
+      expect(lastRunText !== '', `lastRun.text empty after finish; live=${truncate(JSON.stringify(done))}`);
+      expect(typeof done.lastRun.startedAt === 'number', 'lastRun.startedAt missing');
+      const elapsed = Date.now() - t0;
+
+      // cleanup this case's node + OpenCode session right away (case 18 expects only A/B)
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'DELETE reg-实时 node');
+      markDeleted(created, node.id);
+      const sdel = await deleteHostSession(node.sessionId);
+      expect(sdel.status >= 200 && sdel.status < 300, `DELETE session reg-实时 (${node.sessionId}): HTTP ${sdel.status}`);
+      const item = created.find((c) => c.id === node.id);
+      if (item) item.sessionDeleted = true;
+
+      return `elapsed=${(elapsed / 1000).toFixed(1)}s statusSeq=${statusSeq.join('->')} liveCurrentText=${currentText !== '' ? `"${truncate(currentText, 40)}"` : 'not caught (fast run)'} lastRun.text="${truncate(lastRunText, 60)}" lastRun.tools=${lastRunTools} messagesAssistant="${truncate(assistantText, 60)}" startedAt=${sawStartedAt} toolsSeen=${currentToolsSeen} reasoningLen=${currentReasoningLen}`;
+    });
+
+    await runCase('15c', 'deleted session: POST /start -> 5xx + node error summary; POST /retry still 5xx and error stays; cleanup', async () => {
+      const prompt = '只回复一个词：pong。不要调用任何工具。';
+      const node = await createHostNode(invoke, created, 'reg-失败-回归', prompt, null);
+      const item = created.find((c) => c.id === node.id);
+
+      // make the OpenCode session disappear behind the node's back
+      const sdel = await deleteHostSession(node.sessionId);
+      expect(sdel.status >= 200 && sdel.status < 300, `DELETE /api/session/${node.sessionId}: HTTP ${sdel.status} ${truncate(sdel.text, 200)}`);
+      if (item) item.sessionDeleted = true;
+      let gone = false;
+      for (let i = 0; i < 30; i += 1) {
+        const g = await fetchHostSession(node.sessionId);
+        if (g.status === 404) {
+          gone = true;
+          break;
+        }
+        await sleep(200);
+      }
+      expect(gone, `OpenCode session ${node.sessionId} did not disappear (GET not 404)`);
+
+      const start = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`, { timeoutMs: 40000 });
+      expect(start.status >= 500 && start.status < 600, `start on deleted session expected 5xx, got ${start.status} body=${preview(start)}`);
+      expect(typeof start.json?.error === 'string' && start.json.error.length > 0, `start failure body=${preview(start)}`);
+
+      const st1 = await invoke('GET', '/state');
+      expectStatus(st1, 200, 'GET /state after failed start');
+      const n1 = (st1.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(n1?.status === 'error', `node status expected error, got ${truncate(JSON.stringify(n1))}`);
+      expect(typeof n1?.error === 'string' && n1.error.length > 0 && n1.error.length <= 301, `node error=${truncate(JSON.stringify(n1?.error))}`);
+      expect(n1.error.includes('404') || n1.error.includes('/prompt'), `error summary=${n1.error}`);
+      const live1 = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
+      expectStatus(live1, 200, 'GET /live in error state');
+      expect(
+        live1.json?.status === 'error' && typeof live1.json?.error === 'string' && live1.json.error.length > 0,
+        `live in error state=${truncate(JSON.stringify(live1.json))}`,
+      );
+
+      // retry on the deleted session still errors; error stays recorded
+      const retry = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/retry`, { timeoutMs: 40000 });
+      expect(retry.status >= 500 && retry.status < 600, `retry on deleted session expected 5xx, got ${retry.status} body=${preview(retry)}`);
+      const st2 = await invoke('GET', '/state');
+      expectStatus(st2, 200, 'GET /state after failed retry');
+      const n2 = (st2.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(
+        n2?.status === 'error' && typeof n2?.error === 'string' && n2.error.length > 0,
+        `after retry node=${truncate(JSON.stringify(n2))}`,
+      );
+
+      // cleanup: soft delete -> purge trash (session is already gone)
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'DELETE failed node');
+      markDeleted(created, node.id);
+      const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      expectStatus(purge, 200, 'DELETE /trash failed node');
+      const st3 = await invoke('GET', '/state');
+      expectStatus(st3, 200, 'GET /state after failed node cleanup');
+      expect(!(st3.json?.nodes ?? []).some((n) => n.id === node.id), 'failed node still in /state after cleanup');
+      const trash3 = await invoke('GET', '/trash');
+      expectStatus(trash3, 200, 'GET /trash after failed node cleanup');
+      expect(!(trash3.json?.items ?? []).some((t) => t.id === node.id), 'failed node still in /trash after cleanup');
+
+      return `session deleted directly -> start HTTP ${start.status} (${start.json.error}); node error="${truncate(n1.error, 80)}" len=${n1.error.length}; live status=error; retry HTTP ${retry.status}, error kept; node+trash cleaned`;
+    });
+
+    await runCase(16, 'POST /nodes/A/say -> 200; a new assistant reply arrives', async () => {
+      const A = ctx.A;
+      expect(A, 'dependency missing: node A was not created (see case 14)');
+      const before = await invoke('GET', `/nodes/${encodeURIComponent(A.id)}/messages`);
+      expectStatus(before, 200, 'GET /nodes/A/messages before say');
+      const beforeMsgs = before.json?.messages ?? [];
+      const beforeAssistantIds = new Set(beforeMsgs.filter((m) => m.role === 'assistant').map((m) => m.id));
+      const beforeCount = beforeMsgs.length;
+      const t0 = Date.now();
+      const say = await invoke('POST', `/nodes/${encodeURIComponent(A.id)}/say`, { json: { text: '再回复一个字：g。' } });
+      expectStatus(say, 200, 'POST /nodes/A/say');
+      expect(say.json?.ok === true, `say body=${preview(say)}`);
+
+      const deadline = t0 + 60_000;
+      let newReply = '';
+      let msgsNow = beforeMsgs;
+      let found = false;
+      while (Date.now() < deadline) {
+        await sleep(2000);
+        const mres = await invoke('GET', `/nodes/${encodeURIComponent(A.id)}/messages`);
+        expectStatus(mres, 200, 'GET /nodes/A/messages while waiting for say reply');
+        msgsNow = mres.json?.messages ?? [];
+        const fresh = msgsNow.filter(
+          (m) => m.role === 'assistant' && !beforeAssistantIds.has(m.id) && typeof m.text === 'string' && m.text.trim() !== '',
+        );
+        if (fresh.length > 0 && msgsNow.length > beforeCount) {
+          found = true;
+          newReply = fresh[fresh.length - 1].text.trim();
+          break;
+        }
+      }
+      const elapsed = Date.now() - t0;
+      expect(found, `no new assistant reply within 60s (elapsed=${elapsed}ms before=${beforeCount} now=${msgsNow.length} roles=${msgsNow.map((m) => m.role).join(',')})`);
+      return `elapsed=${(elapsed / 1000).toFixed(1)}s messages ${beforeCount}->${msgsNow.length} newAssistant="${truncate(newReply, 80)}"`;
+    });
+
+    await runCase(17, 'POST /nodes/B/stop -> 200 {ok:true}', async () => {
+      const B = ctx.B;
+      expect(B, 'dependency missing: node B was not created (see case 14)');
+      const res = await invoke('POST', `/nodes/${encodeURIComponent(B.id)}/stop`);
+      expectStatus(res, 200, 'POST /nodes/B/stop');
+      expect(res.json?.ok === true, `stop body=${preview(res)}`);
+      return 'ok=true';
+    });
+
+    await runCase(18, 'POST /start-all then /stop-all -> 200 with well-formed results', async () => {
+      const A = ctx.A;
+      const B = ctx.B;
+      expect(A && B, 'dependency missing: node A/B were not created (see case 14)');
+      const ourIds = new Set(created.map((c) => c.id));
+      const before = await invoke('GET', '/state');
+      expectStatus(before, 200, 'GET /state before start-all');
+      const beforeNodes = before.json?.nodes ?? [];
+      const others = beforeNodes.filter((n) => !ourIds.has(n.id));
+      if (others.length > 0) {
+        throw new SkipError(`/state holds ${others.length} node(s) not created by this run (${others.map((n) => n.title).join(', ')}); start-all/stop-all would start/stop them too`);
+      }
+      expect(beforeNodes.length === 2, `expected exactly our 2 nodes in /state before start-all, got ${beforeNodes.length}`);
+
+      const startAll = await invoke('POST', '/start-all', { timeoutMs: 40000 });
+      expectStatus(startAll, 200, 'POST /start-all');
+      const sbody = startAll.json;
+      expect(sbody && typeof sbody.ok === 'boolean' && Array.isArray(sbody.results), `start-all body malformed: ${preview(startAll)}`);
+      expect(sbody.results.length === 2, `start-all results.length expected 2, got ${sbody.results.length}: ${truncate(JSON.stringify(sbody.results))}`);
+      for (const item of sbody.results) {
+        expect(typeof item.id === 'string' && typeof item.title === 'string' && typeof item.ok === 'boolean', `start-all result item malformed: ${truncate(JSON.stringify(item))}`);
+        expect(ourIds.has(item.id), `start-all returned unexpected id ${item.id}`);
+        expect(item.ok === true, `start-all item ${item.id} not ok: ${truncate(JSON.stringify(item))}`);
+      }
+
+      await sleep(500);
+      const stopAll = await invoke('POST', '/stop-all', { timeoutMs: 40000 });
+      expectStatus(stopAll, 200, 'POST /stop-all');
+      const tbody = stopAll.json;
+      expect(tbody && typeof tbody.ok === 'boolean' && Array.isArray(tbody.results), `stop-all body malformed: ${preview(stopAll)}`);
+      expect(tbody.results.length === 2, `stop-all results.length expected 2, got ${tbody.results.length}: ${truncate(JSON.stringify(tbody.results))}`);
+      for (const item of tbody.results) {
+        expect(typeof item.id === 'string' && typeof item.title === 'string' && typeof item.ok === 'boolean', `stop-all result item malformed: ${truncate(JSON.stringify(item))}`);
+        expect(ourIds.has(item.id), `stop-all returned unexpected id ${item.id}`);
+        expect(item.ok === true, `stop-all item ${item.id} not ok: ${truncate(JSON.stringify(item))}`);
+      }
+      return `start-all ok=${sbody.ok} results=${sbody.results.length}; stop-all ok=${tbody.ok} results=${tbody.results.length}`;
+    });
+
+    await runCase(19, 'DELETE test nodes + OpenCode sessions -> 200; /state drops both', async () => {
+      const A = ctx.A;
+      const B = ctx.B;
+      expect(A && B, 'dependency missing: node A/B were not created (see case 14)');
+      const delA = await invoke('DELETE', `/nodes/${encodeURIComponent(A.id)}`);
+      expectStatus(delA, 200, 'DELETE /nodes/A');
+      expect(delA.json?.ok === true, `delete A body=${preview(delA)}`);
+      markDeleted(created, A.id);
+      const delB = await invoke('DELETE', `/nodes/${encodeURIComponent(B.id)}`);
+      expectStatus(delB, 200, 'DELETE /nodes/B');
+      expect(delB.json?.ok === true, `delete B body=${preview(delB)}`);
+      markDeleted(created, B.id);
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after deletes');
+      const ids = new Set((state.json?.nodes ?? []).map((n) => n.id));
+      expect(!ids.has(A.id) && !ids.has(B.id), `deleted node still in /state (A=${ids.has(A.id)} B=${ids.has(B.id)})`);
+
+      const statuses = [];
+      for (const [label, node] of [['A', A], ['B', B]]) {
+        if (!node.sessionId) continue;
+        const res = await deleteHostSession(node.sessionId);
+        statuses.push(`${label}:${res.status}`);
+        expect(res.status >= 200 && res.status < 300, `DELETE session ${label} (${node.sessionId}): HTTP ${res.status} ${truncate(res.text, 200)}`);
+        const item = created.find((c) => c.id === node.id);
+        if (item) item.sessionDeleted = true;
+      }
+      return `deleted A,B from /state; sessions ${statuses.join(' ')}`;
+    });
+
+    await runCase(21, 'models: GET /models -> real list; create node with chosen model+variant -> session model matches; POST /nodes/:id/model switches -> state updates; cleanup', async () => {
+      const modelsRes = await invoke('GET', '/models');
+      expect(!modelsRes.hostLevel, `host proxy rejected GET /models: HTTP ${modelsRes.status} ${preview(modelsRes)}`);
+      expectStatus(modelsRes, 200, 'GET /models');
+      const list = modelsRes.json?.models;
+      expect(Array.isArray(list) && list.length > 0, `GET /models returned no models: ${preview(modelsRes)}`);
+      const variantIds = (m) =>
+        Array.isArray(m?.variants)
+          ? m.variants.map((v) => (v && typeof v === 'object' ? v.id : v)).filter((x) => typeof x === 'string' && x)
+          : [];
+      // The hundsun_ai gateway rejects `medium`: host /models must not expose it.
+      for (const m of list) {
+        if (m && m.providerID === 'hundsun_ai') {
+          expect(
+            !variantIds(m).includes('medium'),
+            `hundsun_ai model ${m.id} still lists medium in host /models: [${variantIds(m).join('|')}]`,
+          );
+        }
+      }
+      const preferred = list.find((m) => m.providerID === 'hundsun_ai' && m.id === 'hs-deepseek-flash-latest');
+      if (preferred) {
+        const pv = variantIds(preferred);
+        expect(
+          pv.includes('low') && pv.includes('high') && !pv.includes('medium'),
+          `host /models hundsun_ai/hs-deepseek-flash-latest variants should be low/high only, got [${pv.join('|')}]`,
+        );
+      }
+      const chosen =
+        preferred && variantIds(preferred).includes('low') && variantIds(preferred).includes('high')
+          ? preferred
+          : list.find((m) => variantIds(m).includes('low') && variantIds(m).includes('high')) ||
+            list.find((m) => variantIds(m).length >= 2);
+      if (!chosen) throw new SkipError(`no model with >=2 variants in /models (models=${list.length})`);
+      const vIds = variantIds(chosen);
+      // The hundsun_ai gateway rejects `medium` even though /api/model lists it; pick other variants.
+      const usable = vIds.filter((v) => v !== 'medium');
+      expect(usable.length >= 2, `chosen model ${chosen.providerID}/${chosen.id} has fewer than 2 usable variants: [${vIds.join('|')}]`);
+      const firstVariant = usable.includes('low') ? 'low' : usable[0];
+      const secondVariant = usable.find((v) => v !== firstVariant) ?? firstVariant;
+      expect(secondVariant !== firstVariant, `chosen model ${chosen.providerID}/${chosen.id} has only one usable variant: [${vIds.join('|')}]`);
+
+      const title = 'reg-模型-回归';
+      const prompt = '只回复一个词：pong。不要调用任何工具。';
+      const selectedModel = { providerID: chosen.providerID, id: chosen.id, variant: firstVariant };
+      const createdRes = await invoke('POST', '/nodes', { json: { title, prompt, model: selectedModel }, timeoutMs: 40000 });
+      expectStatus(createdRes, 201, 'POST /nodes with model');
+      const node = createdRes.json?.node;
+      expect(node && typeof node.id === 'string' && node.id, `POST /nodes returned no node.id: ${preview(createdRes)}`);
+      expect(typeof node.sessionId === 'string' && node.sessionId, `POST /nodes returned no node.sessionId: ${truncate(JSON.stringify(node))}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false, sessionDeleted: false, label: title });
+      expect(
+        node.model && node.model.providerID === chosen.providerID && node.model.id === chosen.id && node.model.variant === firstVariant,
+        `create response model mismatch: ${truncate(JSON.stringify(node.model))}`,
+      );
+      const state1 = await invoke('GET', '/state');
+      expectStatus(state1, 200, 'GET /state after model create');
+      const n1 = (state1.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(
+        n1?.model && n1.model.providerID === chosen.providerID && n1.model.id === chosen.id && n1.model.variant === firstVariant,
+        `state model after create: ${truncate(JSON.stringify(n1?.model))}`,
+      );
+
+      // OpenCode session check: model{id, providerID, variant?}
+      const ses1 = await fetchHostSession(node.sessionId);
+      const sesModel1 = ses1.json?.data?.model ?? ses1.json?.model ?? null;
+      let sessionNote = `session GET=${ses1.status} model=${sesModel1 ? `${sesModel1.providerID}/${sesModel1.id}${sesModel1.variant ? '#' + sesModel1.variant : ''}` : 'unreadable'}`;
+      if (sesModel1) {
+        expect(
+          sesModel1.id === chosen.id && sesModel1.providerID === chosen.providerID,
+          `OpenCode session model mismatch after create: ${truncate(JSON.stringify(sesModel1))}`,
+        );
+        if (sesModel1.variant !== undefined && sesModel1.variant !== null && sesModel1.variant !== '') {
+          expect(sesModel1.variant === firstVariant, `OpenCode session variant after create=${sesModel1.variant}, expected ${firstVariant}`);
+        }
+      }
+
+      // switch to another legal variant of the same model
+      const switchModel = { providerID: chosen.providerID, id: chosen.id, variant: secondVariant };
+      const sw = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, { json: { model: switchModel }, timeoutMs: 40000 });
+      expectStatus(sw, 200, 'POST /nodes/:id/model');
+      expect(
+        sw.json?.node?.model && sw.json.node.model.providerID === chosen.providerID && sw.json.node.model.id === chosen.id && sw.json.node.model.variant === secondVariant,
+        `model switch response mismatch: ${truncate(JSON.stringify(sw.json?.node?.model))}`,
+      );
+      const state2 = await invoke('GET', '/state');
+      expectStatus(state2, 200, 'GET /state after model switch');
+      const n2 = (state2.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(n2?.model?.variant === secondVariant && n2.model.id === chosen.id, `state model after switch: ${truncate(JSON.stringify(n2?.model))}`);
+      const ses2 = await fetchHostSession(node.sessionId);
+      const sesModel2 = ses2.json?.data?.model ?? ses2.json?.model ?? null;
+      if (sesModel2) {
+        expect(sesModel2.id === chosen.id && sesModel2.providerID === chosen.providerID, `OpenCode session model mismatch after switch: ${truncate(JSON.stringify(sesModel2))}`);
+        if (sesModel2.variant !== undefined && sesModel2.variant !== null && sesModel2.variant !== '') {
+          expect(sesModel2.variant === secondVariant, `OpenCode session variant after switch=${sesModel2.variant}, expected ${secondVariant}`);
+        }
+      }
+      sessionNote += ` -> switched#${secondVariant} session=${sesModel2 ? `${sesModel2.providerID}/${sesModel2.id}${sesModel2.variant ? '#' + sesModel2.variant : ''}` : 'unreadable'}`;
+
+      // back to default: local record cleared (OpenCode keeps its last model)
+      const cleared = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/model`, { json: { model: null }, timeoutMs: 40000 });
+      expectStatus(cleared, 200, 'POST /nodes/:id/model null');
+      expect(cleared.json?.node?.model === null, `node.model after clear=${truncate(JSON.stringify(cleared.json?.node?.model))}`);
+      const state3 = await invoke('GET', '/state');
+      expectStatus(state3, 200, 'GET /state after model cleared');
+      const n3 = (state3.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(n3 && n3.model === null, `state model after clear=${truncate(JSON.stringify(n3?.model))}`);
+
+      // cleanup this case's node + OpenCode session right away
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'DELETE model node');
+      markDeleted(created, node.id);
+      const sdel = await deleteHostSession(node.sessionId);
+      expect(sdel.status >= 200 && sdel.status < 300, `DELETE session ${node.sessionId}: HTTP ${sdel.status} ${truncate(sdel.text, 200)}`);
+      const item = created.find((c) => c.id === node.id);
+      if (item) item.sessionDeleted = true;
+
+      return `models=${list.length} chosen=${chosen.providerID}/${chosen.id} variants=[${vIds.join('|')}] first=${firstVariant} switch=${secondVariant} ${sessionNote}; cleared->default; node+session deleted`;
+    });
+
+    await runCase(22, 'recycle bin: PATCH title -> soft DELETE keeps session (GET 200) -> /trash -> restore -> deleteSession=true (GET 404) -> purge; second node default DELETE keeps session then cleaned up', async () => {
+      const prompt = '只回复一个词：pong。不要调用任何工具。';
+      const n1 = await createHostNode(invoke, created, 'reg-回收-甲', prompt, null);
+      const n2 = await createHostNode(invoke, created, 'reg-回收-乙', prompt, null);
+      const item1 = created.find((c) => c.id === n1.id);
+      const item2 = created.find((c) => c.id === n2.id);
+
+      const patchedTitle = 'reg-回收-甲-改名';
+      const patched = await invoke('PATCH', `/nodes/${encodeURIComponent(n1.id)}`, { json: { title: patchedTitle } });
+      expectStatus(patched, 200, 'PATCH node 1 title');
+      expect(patched.json?.node?.title === patchedTitle, `PATCH title response=${truncate(JSON.stringify(patched.json?.node))}`);
+
+      // Default DELETE = soft delete only; the OpenCode session must survive.
+      const soft = await invoke('DELETE', `/nodes/${encodeURIComponent(n1.id)}`);
+      expectStatus(soft, 200, 'DELETE node 1 (soft)');
+      expect(soft.json?.ok === true && soft.json?.trashed === true, `soft delete body=${preview(soft)}`);
+      expect(soft.json?.sessionDeleted === undefined, `soft delete should not delete the session: ${preview(soft)}`);
+      markDeleted(created, n1.id);
+      const sessionAlive = await fetchHostSession(n1.sessionId);
+      expect(sessionAlive.status === 200, `OpenCode session should survive soft delete, GET=${sessionAlive.status}`);
+
+      const stateAfterSoft = await invoke('GET', '/state');
+      expectStatus(stateAfterSoft, 200, 'GET /state after soft delete');
+      expect(!(stateAfterSoft.json?.nodes ?? []).some((n) => n.id === n1.id), 'soft-deleted node still in /state');
+      expect(typeof stateAfterSoft.json?.trashCount === 'number', `state.trashCount missing: ${preview(stateAfterSoft)}`);
+
+      const trash1 = await invoke('GET', '/trash');
+      expectStatus(trash1, 200, 'GET /trash after soft delete');
+      const trashed1 = (trash1.json?.items ?? []).find((t) => t.id === n1.id);
+      expect(trashed1, `node 1 missing from /trash: ${truncate(JSON.stringify(trash1.json?.items ?? []))}`);
+      expect(
+        trashed1.title === patchedTitle && trashed1.sessionId === n1.sessionId && typeof trashed1.deletedAt === 'number',
+        `trash item mismatch: ${truncate(JSON.stringify(trashed1))}`,
+      );
+
+      // restore -> back on the canvas
+      const restore = await invoke('POST', `/trash/${encodeURIComponent(n1.id)}/restore`);
+      expectStatus(restore, 200, 'POST /trash/:id/restore');
+      expect(restore.json?.node?.id === n1.id && restore.json?.node?.title === patchedTitle, `restore body=${truncate(JSON.stringify(restore.json))}`);
+      if (item1) item1.deleted = false;
+      const stateRestored = await invoke('GET', '/state');
+      expectStatus(stateRestored, 200, 'GET /state after restore');
+      expect((stateRestored.json?.nodes ?? []).some((n) => n.id === n1.id), 'restored node 1 not in /state');
+      const trashAfterRestore = await invoke('GET', '/trash');
+      expect(!(trashAfterRestore.json?.items ?? []).some((t) => t.id === n1.id), 'restored node 1 still in /trash');
+
+      // DELETE with deleteSession=true -> session gone (GET 404), node in trash, then purge from trash
+      const hard = await invoke('DELETE', `/nodes/${encodeURIComponent(n1.id)}?deleteSession=true`, { timeoutMs: 40000 });
+      expectStatus(hard, 200, 'DELETE node 1 deleteSession=true');
+      expect(hard.json?.ok === true && hard.json?.trashed === true && hard.json?.sessionDeleted === true, `deleteSession body=${preview(hard)}`);
+      markDeleted(created, n1.id);
+      if (item1) item1.sessionDeleted = true;
+      const sessionGone = await fetchHostSession(n1.sessionId);
+      expect(sessionGone.status === 404, `OpenCode session expected 404 after deleteSession=true, got ${sessionGone.status}`);
+      const trash2 = await invoke('GET', '/trash');
+      expectStatus(trash2, 200, 'GET /trash after deleteSession=true');
+      expect((trash2.json?.items ?? []).some((t) => t.id === n1.id), 'node 1 missing from /trash after deleteSession=true');
+      const purge = await invoke('DELETE', `/trash/${encodeURIComponent(n1.id)}`);
+      expectStatus(purge, 200, 'DELETE /trash/node1');
+      expect(purge.json?.ok === true, `purge body=${preview(purge)}`);
+      const trash3 = await invoke('GET', '/trash');
+      expect(!(trash3.json?.items ?? []).some((t) => t.id === n1.id), 'purged node 1 still in /trash');
+
+      // node 2: DELETE without deleteSession -> session survives; purge trash, then clean session via proxy
+      const soft2 = await invoke('DELETE', `/nodes/${encodeURIComponent(n2.id)}`);
+      expectStatus(soft2, 200, 'DELETE node 2 (soft)');
+      expect(soft2.json?.trashed === true, `node 2 soft delete body=${preview(soft2)}`);
+      markDeleted(created, n2.id);
+      const session2Alive = await fetchHostSession(n2.sessionId);
+      expect(session2Alive.status === 200, `node 2 session should survive default DELETE, GET=${session2Alive.status}`);
+      const purge2 = await invoke('DELETE', `/trash/${encodeURIComponent(n2.id)}`);
+      expectStatus(purge2, 200, 'DELETE /trash/node2');
+      if (item2) item2.sessionDeleted = false;
+      const sdel2 = await deleteHostSession(n2.sessionId);
+      expect(sdel2.status >= 200 && sdel2.status < 300, `DELETE session node 2: HTTP ${sdel2.status} ${truncate(sdel2.text, 200)}`);
+      if (item2) item2.sessionDeleted = true;
+
+      const finalState = await invoke('GET', '/state');
+      expectStatus(finalState, 200, 'GET /state after recycle case');
+      expect(!(finalState.json?.nodes ?? []).some((n) => n.id === n1.id || n.id === n2.id), 'recycle case nodes still in /state');
+      const finalTrash = await invoke('GET', '/trash');
+      expectStatus(finalTrash, 200, 'GET /trash after recycle case');
+      expect(!(finalTrash.json?.items ?? []).some((t) => t.id === n1.id || t.id === n2.id), 'recycle case nodes still in /trash');
+      return 'soft delete -> session GET 200 -> trash -> restore -> nodes; deleteSession=true -> session GET 404 -> trash purged; node2 session survived and cleaned up';
+    });
+
+    await runCase(23, 'agents: GET /agents excludes internal agents; create node with real agent -> OpenCode session + /state match; POST /nodes/:id/agent switches -> match; cleanup', async () => {
+      const agentsRes = await invoke('GET', '/agents');
+      expect(!agentsRes.hostLevel, `host proxy rejected GET /agents: HTTP ${agentsRes.status} ${preview(agentsRes)}`);
+      expectStatus(agentsRes, 200, 'GET /agents');
+      const list = agentsRes.json?.agents;
+      expect(Array.isArray(list) && list.length > 0, `GET /agents returned no agents: ${preview(agentsRes)}`);
+      const ids = list.map((a) => a?.id).filter((x) => typeof x === 'string' && x);
+      const internal = ['compaction', 'title', 'summary', 'openchamber-private-review'];
+      for (const name of internal) {
+        expect(!ids.includes(name), `internal agent ${name} leaked into host /agents: [${ids.join('|')}]`);
+      }
+      for (const a of list) {
+        expect(typeof a?.id === 'string' && a.id && typeof a?.name === 'string' && a.name, `agent entry shape: ${truncate(JSON.stringify(a))}`);
+      }
+      console.log(`  /agents -> [${ids.join(', ')}]`);
+      const pick = (preferred) => list.find((a) => a.id === preferred);
+      const firstAgent = pick('plan') ?? pick('explorer') ?? list[0];
+      const secondAgent =
+        list.find((a) => a.id !== firstAgent.id && (a.id === 'explorer' || a.id === 'plan')) ??
+        list.find((a) => a.id !== firstAgent.id);
+      if (!secondAgent) throw new SkipError(`need at least 2 public agents to test switching (agents=${list.length})`);
+
+      const title = 'reg-类型-回归';
+      const prompt = '只回复一个词：pong。不要调用任何工具。';
+      const createdRes = await invoke('POST', '/nodes', { json: { title, prompt, agent: firstAgent.id }, timeoutMs: 40000 });
+      expectStatus(createdRes, 201, 'POST /nodes with agent');
+      const node = createdRes.json?.node;
+      expect(node && typeof node.id === 'string' && node.id, `POST /nodes returned no node.id: ${preview(createdRes)}`);
+      expect(typeof node.sessionId === 'string' && node.sessionId, `POST /nodes returned no node.sessionId: ${truncate(JSON.stringify(node))}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false, sessionDeleted: false, label: title });
+      expect(node.agent === firstAgent.id, `create response agent mismatch: ${truncate(JSON.stringify(node.agent))} expected ${firstAgent.id}`);
+
+      const readSessionAgent = async (sid) => {
+        const ses = await fetchHostSession(sid);
+        const agent = ses.json?.data?.agent ?? ses.json?.agent ?? null;
+        return { status: ses.status, agent };
+      };
+      const state1 = await invoke('GET', '/state');
+      expectStatus(state1, 200, 'GET /state after agent create');
+      const n1 = (state1.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(n1?.agent === firstAgent.id, `state agent after create: ${truncate(JSON.stringify(n1?.agent))} expected ${firstAgent.id}`);
+      const s1 = await readSessionAgent(node.sessionId);
+      expect(s1.status === 200, `GET session after create: HTTP ${s1.status}`);
+      expect(s1.agent === firstAgent.id, `OpenCode session agent after create: ${truncate(JSON.stringify(s1.agent))} expected ${firstAgent.id}`);
+
+      // internal agent on the switch endpoint -> 400 before OpenCode is called
+      const rejected = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/agent`, { json: { agent: 'compaction' } });
+      expectStatus(rejected, 400, 'POST /nodes/:id/agent internal agent');
+      expect(rejected.json?.error === 'invalid-agent', `internal agent switch error=${rejected.json?.error}`);
+
+      const sw = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/agent`, { json: { agent: secondAgent.id }, timeoutMs: 40000 });
+      expectStatus(sw, 200, 'POST /nodes/:id/agent');
+      expect(sw.json?.node?.agent === secondAgent.id, `agent switch response mismatch: ${truncate(JSON.stringify(sw.json?.node?.agent))} expected ${secondAgent.id}`);
+      const state2 = await invoke('GET', '/state');
+      expectStatus(state2, 200, 'GET /state after agent switch');
+      const n2 = (state2.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(n2?.agent === secondAgent.id, `state agent after switch: ${truncate(JSON.stringify(n2?.agent))} expected ${secondAgent.id}`);
+      const s2 = await readSessionAgent(node.sessionId);
+      expect(s2.status === 200, `GET session after switch: HTTP ${s2.status}`);
+      expect(s2.agent === secondAgent.id, `OpenCode session agent after switch: ${truncate(JSON.stringify(s2.agent))} expected ${secondAgent.id}`);
+
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'DELETE agent node');
+      markDeleted(created, node.id);
+      const sdel = await deleteHostSession(node.sessionId);
+      expect(sdel.status >= 200 && sdel.status < 300, `DELETE session ${node.sessionId}: HTTP ${sdel.status} ${truncate(sdel.text, 200)}`);
+      const item = created.find((c) => c.id === node.id);
+      if (item) item.sessionDeleted = true;
+
+      return `agents=[${ids.join(',')}] internalFiltered=4; created with ${firstAgent.id}: session+state match; internal switch=400; switched to ${secondAgent.id}: session+state match; node+session deleted`;
+    });
+  } finally {
+    await cleanupHost();
+  }
+
+  await runCase(20, 'after cleanup /state and /trash have no reg- nodes left', async () => {
+    const res = await invoke('GET', '/state');
+    expect(!res.hostLevel, `host proxy rejected the request: HTTP ${res.status} ${preview(res)}`);
+    expectStatus(res, 200, 'GET /state final');
+    const nodes = res.json?.nodes ?? [];
+    const ourIds = new Set(created.map((c) => c.id));
+    const mineLeft = nodes.filter((n) => ourIds.has(n.id));
+    expect(mineLeft.length === 0, `nodes created by this run are still present: ${mineLeft.map((n) => `${n.id}(${n.title})`).join(', ')}`);
+    const regLeft = nodes.filter((n) => String(n.title ?? '').startsWith(REG_PREFIX));
+    expect(regLeft.length === 0, `reg- nodes still present (not created by this run, left untouched): ${regLeft.map((n) => `${n.id}(${n.title})`).join(', ')}`);
+
+    const trashRes = await invoke('GET', '/trash');
+    expect(!trashRes.hostLevel, `host proxy rejected GET /trash: HTTP ${trashRes.status} ${preview(trashRes)}`);
+    expectStatus(trashRes, 200, 'GET /trash final');
+    const trashItems = trashRes.json?.items ?? [];
+    expect(Array.isArray(trashItems), `trash items malformed: ${truncate(JSON.stringify(trashRes.json))}`);
+    const mineTrashLeft = trashItems.filter((t) => ourIds.has(t.id));
+    expect(mineTrashLeft.length === 0, `trashed nodes created by this run are still in /trash: ${mineTrashLeft.map((t) => `${t.id}(${t.title})`).join(', ')}`);
+    const regTrashLeft = trashItems.filter((t) => String(t.title ?? '').startsWith(REG_PREFIX));
+    expect(regTrashLeft.length === 0, `reg- nodes still in /trash (not created by this run, left untouched): ${regTrashLeft.map((t) => `${t.id}(${t.title})`).join(', ')}`);
+    return `nodes=${nodes.length} regLeft=0 trash=${trashItems.length} regTrashLeft=0`;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Entry
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const out = { mode: 'host', help: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--mode') out.mode = argv[(i += 1)];
+    else if (arg.startsWith('--mode=')) out.mode = arg.slice('--mode='.length);
+    else if (arg === '--help' || arg === '-h') out.help = true;
+    else throw new Error(`unknown argument: ${arg}`);
+  }
+  return out;
+}
+
+async function main() {
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    return 2;
+  }
+  if (args.help) {
+    console.log('Usage: node tests/regression.mjs [--mode host|standalone]');
+    return 0;
+  }
+  if (args.mode !== 'host' && args.mode !== 'standalone') {
+    console.error(`unknown mode: ${args.mode} (expected host or standalone)`);
+    return 2;
+  }
+
+  console.log(`=== blueprint regression (${args.mode} mode) ===`);
+  if (args.mode === 'standalone') await runStandalone();
+  else await runHost();
+
+  const passed = results.filter((r) => r.status === 'PASS').length;
+  const failed = results.filter((r) => r.status === 'FAIL').length;
+  const skipped = results.filter((r) => r.status === 'SKIP').length;
+  console.log(`=== summary (${args.mode}): ${passed} passed / ${failed} failed / ${skipped} skipped ===`);
+  if (failed > 0) {
+    console.log('Failed cases:');
+    for (const r of results.filter((x) => x.status === 'FAIL')) console.log(`  - [${pad2(r.id)}] ${r.name}: ${truncate(r.detail, 500)}`);
+  }
+  if (skipped > 0) {
+    console.log('Skipped cases:');
+    for (const r of results.filter((x) => x.status === 'SKIP')) console.log(`  - [${pad2(r.id)}] ${r.name}: ${truncate(r.detail, 300)}`);
+  }
+  return failed > 0 ? 1 : 0;
+}
+
+main()
+  .then((code) => {
+    process.exitCode = code;
+    // fetch keeps idle keep-alive sockets around briefly; do not let them hold the process open.
+    const timer = setTimeout(() => process.exit(code), 1500);
+    timer.unref();
+  })
+  .catch((error) => {
+    console.error('FATAL:', error);
+    process.exit(1);
+  });
