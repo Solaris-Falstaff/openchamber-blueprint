@@ -64,7 +64,51 @@ type StoredNode = {
 /** A soft-deleted node kept in the recycle bin (`deletedAt` = epoch ms). */
 type TrashedNode = StoredNode & { deletedAt: number };
 
-type StoreFile = { version: 1; nodes: StoredNode[]; trash: TrashedNode[] };
+/** User preferences persisted alongside the nodes in blueprint.json. */
+type BlueprintSettings = {
+  /** Node type (OpenCode agent) used when POST /nodes does not name one. */
+  defaultAgent: string;
+  /** Model used when POST /nodes does not pass one; null = OpenCode default. */
+  defaultModel: NodeModel | null;
+  /** Reusable prompt templates for the create modal. */
+  templates: Array<{ name: string; prompt: string }>;
+};
+
+const MAX_TEMPLATES = 20;
+const TEMPLATE_NAME_MAX = 80;
+
+function defaultSettings(): BlueprintSettings {
+  return { defaultAgent: DEFAULT_AGENT, defaultModel: null, templates: [] };
+}
+
+/**
+ * Tolerant read of the persisted `settings` field: every bad or missing piece
+ * falls back to its default, so a hand-edited / half-written store still loads.
+ */
+function sanitizeSettings(value: unknown): BlueprintSettings {
+  const out = defaultSettings();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+  const record = value as Record<string, unknown>;
+  if (typeof record.defaultAgent === 'string' && record.defaultAgent.trim()) {
+    out.defaultAgent = record.defaultAgent.trim();
+  }
+  const model = sanitizeStoredModel(record.defaultModel);
+  if (model) out.defaultModel = model;
+  if (Array.isArray(record.templates)) {
+    for (const item of record.templates) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+      const prompt = typeof entry.prompt === 'string' ? entry.prompt.trim() : '';
+      if (!name || !prompt) continue;
+      out.templates.push({ name, prompt });
+      if (out.templates.length >= MAX_TEMPLATES) break;
+    }
+  }
+  return out;
+}
+
+type StoreFile = { version: 1; nodes: StoredNode[]; trash: TrashedNode[]; settings: BlueprintSettings };
 
 type PublicNode = {
   id: string;
@@ -500,7 +544,7 @@ function sanitizeTrashNode(value: unknown): TrashedNode | null {
 function loadStore(): StoreFile {
   try {
     const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as { nodes?: unknown; trash?: unknown } | null;
+    const parsed = JSON.parse(raw) as { nodes?: unknown; trash?: unknown; settings?: unknown } | null;
     if (parsed && Array.isArray(parsed.nodes)) {
       const nodes = parsed.nodes.map(sanitizeNode).filter((node): node is StoredNode => node !== null);
       // Legacy stores have no `trash` field: treat it as empty. A node id can
@@ -515,12 +559,12 @@ function loadStore(): StoreFile {
           trash.push(trashed);
         }
       }
-      return { version: 1, nodes, trash };
+      return { version: 1, nodes, trash, settings: sanitizeSettings(parsed.settings) };
     }
   } catch {
     // Missing or corrupt file: start empty.
   }
-  return { version: 1, nodes: [], trash: [] };
+  return { version: 1, nodes: [], trash: [], settings: defaultSettings() };
 }
 
 function saveStore(store: StoreFile): void {
@@ -1559,16 +1603,51 @@ async function handleCreateNode(req: http.IncomingMessage, res: http.ServerRespo
 
   // Optional model selection; absent/null = OpenCode default. Validated before
   // any session is created so a bad variant does not leave an orphan session.
-  const model =
-    body.model === undefined || body.model === null ? null : await validateModel(body.model, directory);
+  // When no model is passed, the configured default model (settings) applies;
+  // if that default no longer validates (model gone / variant unavailable) the
+  // node is still created and simply falls back to the OpenCode default rather
+  // than being stuck behind a 400.
+  let model: NodeModel | null;
+  if (body.model === undefined) {
+    const fallbackModel = before.settings.defaultModel;
+    if (fallbackModel) {
+      try {
+        model = await validateModel(fallbackModel, directory);
+      } catch {
+        model = null;
+      }
+    } else {
+      model = null;
+    }
+  } else if (body.model === null) {
+    model = null;
+  } else {
+    model = await validateModel(body.model, directory);
+  }
 
-  // Optional node type (OpenCode agent); absent/null/empty = `build`. Validated
+  // Optional node type (OpenCode agent); absent/null/empty = the configured
+  // default agent (settings, falling back to `build` when the configured agent
+  // no longer validates). With the stock default (`build`) nothing is looked
+  // up, exactly as before settings existed; a configured default is validated
   // against GET /api/agent before any session is created.
+  let agent: string;
   const rawAgent = body.agent;
-  const agent =
-    rawAgent === undefined || rawAgent === null || (typeof rawAgent === 'string' && !rawAgent.trim())
-      ? DEFAULT_AGENT
-      : await validateAgent(rawAgent, directory);
+  const agentUnset =
+    rawAgent === undefined || rawAgent === null || (typeof rawAgent === 'string' && !rawAgent.trim());
+  if (agentUnset) {
+    const fallbackAgent = before.settings.defaultAgent;
+    if (fallbackAgent && fallbackAgent !== DEFAULT_AGENT) {
+      try {
+        agent = await validateAgent(fallbackAgent, directory);
+      } catch {
+        agent = DEFAULT_AGENT;
+      }
+    } else {
+      agent = DEFAULT_AGENT;
+    }
+  } else {
+    agent = await validateAgent(rawAgent, directory);
+  }
 
   // Create the OpenCode session. The session title mirrors the node name so the
   // user can recognise it in the session list. OpenCode takes the model as
@@ -1613,6 +1692,73 @@ async function handleAgents(res: http.ServerResponse, url: URL): Promise<void> {
   const directory = dirRaw || DEFAULT_DIRECTORY;
   const agents = await fetchAgents(directory);
   sendJson(res, 200, { agents });
+}
+
+// ---------------------------------------------------------------------------
+// Settings (GET/PATCH /settings)
+//
+// Persisted in blueprint.json next to the nodes. PATCH accepts any subset of
+// { defaultAgent, defaultModel, templates }; everything is validated BEFORE the
+// store is written, so a rejected patch leaves the saved settings untouched.
+// An optional `directory` body field (not persisted) selects which OpenCode
+// project the agent/model validation runs against; it defaults to the service
+// home directory, the same fallback POST /nodes uses.
+// ---------------------------------------------------------------------------
+
+function handleGetSettings(res: http.ServerResponse): void {
+  const store = loadStore();
+  sendJson(res, 200, { settings: store.settings });
+}
+
+async function handlePatchSettings(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const body = await readJsonBody(req);
+  const store = loadStore();
+  const next: BlueprintSettings = {
+    defaultAgent: store.settings.defaultAgent,
+    defaultModel: store.settings.defaultModel,
+    templates: store.settings.templates.map((item) => ({ ...item })),
+  };
+
+  const dirRaw = (textField(body, 'directory') ?? '').trim();
+  const directory = dirRaw || DEFAULT_DIRECTORY;
+
+  if ('defaultAgent' in body) {
+    next.defaultAgent = await validateAgent(body.defaultAgent, directory);
+  }
+  if ('defaultModel' in body) {
+    next.defaultModel = body.defaultModel === null ? null : await validateModel(body.defaultModel, directory);
+  }
+  if ('templates' in body) {
+    const raw = body.templates;
+    if (!Array.isArray(raw)) {
+      throw new HttpError(400, 'invalid-templates', 'templates 必须是数组');
+    }
+    if (raw.length > MAX_TEMPLATES) {
+      throw new HttpError(400, 'invalid-templates', `templates 最多 ${MAX_TEMPLATES} 条，收到 ${raw.length} 条`);
+    }
+    const templates: Array<{ name: string; prompt: string }> = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new HttpError(400, 'invalid-templates', '每条模板必须是 {name, prompt} 对象');
+      }
+      const entry = item as Record<string, unknown>;
+      const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+      const prompt = typeof entry.prompt === 'string' ? entry.prompt.trim() : '';
+      if (!name) throw new HttpError(400, 'invalid-templates', '模板名称不能为空');
+      if (name.length > TEMPLATE_NAME_MAX) {
+        throw new HttpError(400, 'invalid-templates', `模板名称不能超过 ${TEMPLATE_NAME_MAX} 字符`);
+      }
+      if (!prompt) throw new HttpError(400, 'invalid-templates', `模板「${name}」的内容不能为空`);
+      templates.push({ name, prompt });
+    }
+    next.templates = templates;
+  }
+
+  // Reload after the awaits so a concurrent node change is not overwritten.
+  const fresh = loadStore();
+  fresh.settings = next;
+  saveStore(fresh);
+  sendJson(res, 200, { settings: next });
 }
 
 /**
@@ -2033,47 +2179,70 @@ type ActionResults = Array<{
   detail?: string;
 }>;
 
+/**
+ * How many nodes start/stop at the same time in /start-all and /stop-all.
+ * OpenCode tolerates a few concurrent prompts but slows down visibly beyond
+ * that, so a small fixed pool (4) gives most of the speed-up without
+ * stampeding it. Results are written back by index, so the response keeps the
+ * node order even though the work runs concurrently.
+ */
+const BULK_CONCURRENCY = 4;
+
+/** Runs `task` over `targets` with at most BULK_CONCURRENCY in flight; results keep `targets` order. */
+async function runBulk(targets: StoredNode[], task: (node: StoredNode) => Promise<ActionResults[number]>): Promise<ActionResults> {
+  const results: ActionResults = new Array(targets.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(BULK_CONCURRENCY, targets.length) }, async () => {
+    for (;;) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= targets.length) return;
+      results[index] = await task(targets[index]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 async function handleStartAll(res: http.ServerResponse): Promise<void> {
   const store = loadStore();
   const targets = store.nodes.filter((node) => node.sessionId);
   // One active query up front; if it fails we do not send prompts blindly.
   const active = await fetchActiveSessions();
-  const results: ActionResults = [];
-  for (const node of targets) {
+  const results = await runBulk(targets, async (node) => {
     try {
       const result = await startNode(node, active);
-      results.push({ id: node.id, title: node.title, ok: true, ...(result.alreadyRunning ? { alreadyRunning: true } : {}) });
+      return { id: node.id, title: node.title, ok: true, ...(result.alreadyRunning ? { alreadyRunning: true } : {}) };
     } catch (error) {
-      results.push({
+      return {
         id: node.id,
         title: node.title,
         ok: false,
         error: error instanceof HttpError || error instanceof OcError ? error.code : 'failed',
         detail: messageOf(error),
-      });
+      };
     }
-  }
+  });
   sendJson(res, 200, { ok: results.every((item) => item.ok), results });
 }
 
 async function handleStopAll(res: http.ServerResponse): Promise<void> {
   const store = loadStore();
   const targets = store.nodes.filter((node) => node.sessionId);
-  const results: ActionResults = [];
-  for (const node of targets) {
+  const results = await runBulk(targets, async (node) => {
     try {
       await stopNode(node);
-      results.push({ id: node.id, title: node.title, ok: true });
+      return { id: node.id, title: node.title, ok: true };
     } catch (error) {
-      results.push({
+      return {
         id: node.id,
         title: node.title,
         ok: false,
         error: error instanceof HttpError || error instanceof OcError ? error.code : 'failed',
         detail: messageOf(error),
-      });
+      };
     }
-  }
+  });
   sendJson(res, 200, { ok: results.every((item) => item.ok), results });
 }
 
@@ -2112,6 +2281,18 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
     if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /agents`);
     await handleAgents(res, url);
     return;
+  }
+
+  if (pathname === '/settings') {
+    if (method === 'GET') {
+      handleGetSettings(res);
+      return;
+    }
+    if (method === 'PATCH') {
+      await handlePatchSettings(req, res);
+      return;
+    }
+    return sendError(res, 405, 'method-not-allowed', `${method} /settings`);
   }
 
   if (pathname === '/trash') {
