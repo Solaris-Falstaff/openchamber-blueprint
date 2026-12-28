@@ -46,6 +46,8 @@ type BpNode = {
   /** OpenCode agent id (node type); 'build' when unset/legacy. */
   agent?: string;
   error?: string | null;
+  /** Manually placed canvas position; null/absent = auto layered layout. */
+  position?: { x: number; y: number } | null;
 };
 
 type BpState = { nodes: BpNode[]; liveCount: number; trashCount?: number; inboxCount?: number };
@@ -159,6 +161,14 @@ const ROW_STEP = 160; // 110 card + 50 gap
 const PAD = 32;
 const PANEL_HEIGHT = 760;
 
+// Canvas view (pan/zoom) constraints and persisted view key.
+const ZOOM_MIN = 0.4;
+const ZOOM_MAX = 1.8;
+const ZOOM_STEP = 0.1;
+const VIEW_KEY = 'bp-view';
+/** Pointer movement (in canvas px) below which a press stays a click, not a drag. */
+const DRAG_THRESHOLD = 4;
+
 /** Node type (OpenCode agent) used when a node / the create modal does not choose one. */
 const DEFAULT_AGENT_ID = 'build';
 
@@ -211,6 +221,38 @@ let editError: string | null = null;
 let trashCount = 0;
 let trashItems: BpTrashItem[] = [];
 let trashBusy = false;
+
+// Canvas view: pan offset (px in the wrap's viewport) and zoom factor. The
+// content layer (grid + SVG edges + node cards) is one transform'ed div.
+let viewX = 0;
+let viewY = 0;
+let zoom = 1;
+/** Positions manually dragged this session; kept even when the PATCH fails. */
+const localPositions = new Map<string, { x: number; y: number }>();
+/** Render coordinates of the cards currently on the canvas (drag source of truth). */
+let renderedPositions = new Map<string, { x: number; y: number }>();
+/** Active node drag (header press); skips canvas re-renders while set. */
+let nodeDrag: {
+  id: string;
+  card: HTMLElement;
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  originX: number;
+  originY: number;
+  moved: boolean;
+} | null = null;
+/** Active canvas pan (press on empty canvas). */
+let panDrag: {
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  originViewX: number;
+  originViewY: number;
+  moved: boolean;
+} | null = null;
+/** A drag/pan just ended: swallow the click that browsers fire after pointerup. */
+let suppressNextCanvasClick = false;
 
 // Pending approvals / forms of the selected node (feature A).
 let pendingItems: PendingItem[] = [];
@@ -299,8 +341,14 @@ let inputEl!: HTMLTextAreaElement;
 let sendBtn!: HTMLButtonElement;
 let canvasWrap!: HTMLDivElement;
 let canvasEl!: HTMLDivElement;
+let canvasInner!: HTMLDivElement;
 let edgesEl!: SVGSVGElement;
 let nodesEl!: HTMLDivElement;
+let zoomEl!: HTMLDivElement;
+let zoomOutBtn!: HTMLButtonElement;
+let zoomLabel!: HTMLSpanElement;
+let zoomInBtn!: HTMLButtonElement;
+let zoomFitBtn!: HTMLButtonElement;
 let emptyEl!: HTMLDivElement;
 let modalEl!: HTMLDivElement;
 let modalTitleEl!: HTMLDivElement;
@@ -376,6 +424,7 @@ function boot(): void {
     if (mounted) return;
     mounted = true;
     buildShell();
+    void loadView();
     void loadModels();
     void loadAgents();
     if (!isPage) {
@@ -594,11 +643,28 @@ function buildShell(): void {
 
   canvasWrap = div('bp-canvas-wrap');
   canvasEl = div('bp-canvas');
+  // One content layer carries grid background, edge SVG and node cards, so a
+  // single CSS transform pans/zooms everything together.
+  canvasInner = div('bp-canvas-inner');
   edgesEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   edgesEl.setAttribute('class', 'bp-edges');
   edgesEl.style.display = 'none';
   nodesEl = div('bp-nodes');
-  canvasEl.append(edgesEl, nodesEl);
+  canvasInner.append(edgesEl, nodesEl);
+  canvasEl.append(canvasInner);
+
+  // Zoom controls, bottom-right corner.
+  zoomEl = div('bp-zoom');
+  zoomOutBtn = button('−', 'bp-zoom-btn');
+  zoomOutBtn.title = '缩小';
+  zoomOutBtn.setAttribute('aria-label', '缩小画布');
+  zoomLabel = span('bp-zoom-label', '100%');
+  zoomInBtn = button('+', 'bp-zoom-btn');
+  zoomInBtn.title = '放大';
+  zoomInBtn.setAttribute('aria-label', '放大画布');
+  zoomFitBtn = button('适应', 'bp-zoom-btn bp-zoom-fit');
+  zoomFitBtn.title = '缩放到能看全所有节点（已能看全时重置 100%）';
+  zoomEl.append(zoomOutBtn, zoomLabel, zoomInBtn, zoomFitBtn);
 
   emptyEl = div('bp-empty');
   emptyEl.hidden = true;
@@ -610,7 +676,7 @@ function buildShell(): void {
     emptyNew,
   );
   emptyEl.append(emptyCard);
-  canvasWrap.append(canvasEl, emptyEl);
+  canvasWrap.append(canvasEl, zoomEl, emptyEl);
 
   body.append(detailEl, canvasWrap);
 
@@ -784,6 +850,11 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
   });
 
   nodesEl.addEventListener('click', (event) => {
+    if (suppressNextCanvasClick) {
+      suppressNextCanvasClick = false;
+      event.stopPropagation();
+      return;
+    }
     const target = event.target as HTMLElement | null;
     if (!target) return;
     const card = target.closest<HTMLElement>('[data-node-id]');
@@ -811,8 +882,35 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
   });
 
   canvasEl.addEventListener('click', (event) => {
-    if (event.target === canvasEl || event.target === nodesEl) clearSelection();
+    if (suppressNextCanvasClick) {
+      suppressNextCanvasClick = false;
+      return;
+    }
+    if (event.target === canvasEl || event.target === canvasInner || event.target === nodesEl) clearSelection();
   });
+
+  // --- canvas interactions: node drag (header) / pan (empty canvas) / zoom
+  bindCanvasInteractions();
+  zoomOutBtn.addEventListener('click', () => {
+    const rect = canvasEl.getBoundingClientRect();
+    zoomAt(zoom - ZOOM_STEP, rect.width / 2, rect.height / 2);
+  });
+  zoomInBtn.addEventListener('click', () => {
+    const rect = canvasEl.getBoundingClientRect();
+    zoomAt(zoom + ZOOM_STEP, rect.width / 2, rect.height / 2);
+  });
+  zoomFitBtn.addEventListener('click', () => fitView());
+  // Wheel zooms around the pointer; plain and Ctrl+wheel behave the same
+  // (Ctrl+wheel would otherwise zoom the page).
+  canvasEl.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault();
+      const rect = canvasEl.getBoundingClientRect();
+      zoomAt(zoom * (event.deltaY > 0 ? 0.9 : 1.1), event.clientX - rect.left, event.clientY - rect.top);
+    },
+    { passive: false },
+  );
 
   // --- detail model selects
   dModelSelect.addEventListener('change', () => {
@@ -1004,39 +1102,83 @@ function computeLayout(nodes: BpNode[]): { placed: Map<string, Position>; width:
   return { placed, width: maxX ? maxX + PAD : 0, height: maxY ? maxY + PAD : 0 };
 }
 
+/**
+ * Final render coordinates of a node: this session's manual drag wins, then a
+ * position saved on the service, then the auto layered layout.
+ */
+function nodeRenderPosition(node: BpNode, placed: Map<string, Position>): { x: number; y: number } {
+  const local = localPositions.get(node.id);
+  if (local) return local;
+  const saved = node.position;
+  if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) return { x: saved.x, y: saved.y };
+  const auto = placed.get(node.id);
+  return auto ? { x: auto.x, y: auto.y } : { x: PAD, y: PAD };
+}
+
 function renderCanvas(state: BpState): void {
+  // While a node drag is active a poll re-render would rebuild the DOM under
+  // the pointer and break the drag; the drag end re-renders synchronously.
+  if (nodeDrag) return;
+
+  const { placed } = computeLayout(state.nodes);
+  renderedPositions = new Map(state.nodes.map((node) => [node.id, nodeRenderPosition(node, placed)]));
+
+  // The signature includes the final render coordinates so a moved node (drag,
+  // saved position, another client) rebuilds the canvas exactly once.
   const signature = JSON.stringify(
-    state.nodes.map((n) => [
-      n.id,
-      n.title,
-      n.prompt,
-      n.parentId,
-      n.status,
-      n.pendingCount ?? 0,
-      n.waitingReason ?? null,
-      n.agent ?? DEFAULT_AGENT_ID,
-      n.error ?? null,
-    ]),
+    state.nodes.map((n) => {
+      const pos = renderedPositions.get(n.id) ?? { x: PAD, y: PAD };
+      return [
+        n.id,
+        n.title,
+        n.prompt,
+        n.parentId,
+        n.status,
+        n.pendingCount ?? 0,
+        n.waitingReason ?? null,
+        n.agent ?? DEFAULT_AGENT_ID,
+        n.error ?? null,
+        Math.round(pos.x),
+        Math.round(pos.y),
+      ];
+    }),
   );
   if (signature === nodesSignature) return;
   nodesSignature = signature;
 
-  const { placed, width, height } = computeLayout(state.nodes);
-  const w = Math.max(width, 1);
-  const h = Math.max(height, 1);
-  canvasEl.style.width = `${w}px`;
-  canvasEl.style.height = `${h}px`;
+  let maxX = 0;
+  let maxY = 0;
+  for (const pos of renderedPositions.values()) {
+    maxX = Math.max(maxX, pos.x + CARD_W);
+    maxY = Math.max(maxY, pos.y + CARD_H);
+  }
+  const w = Math.max(maxX + PAD, 1);
+  const h = Math.max(maxY + PAD, 1);
+  canvasInner.style.width = `${w}px`;
+  canvasInner.style.height = `${h}px`;
   edgesEl.setAttribute('width', String(w));
   edgesEl.setAttribute('height', String(h));
   edgesEl.setAttribute('viewBox', `0 0 ${w} ${h}`);
-  edgesEl.replaceChildren();
 
+  renderEdges(state, renderedPositions);
+
+  nodesEl.replaceChildren();
+  for (const node of state.nodes) {
+    const pos = renderedPositions.get(node.id);
+    if (!pos) continue;
+    nodesEl.append(buildCard(node, pos.x, pos.y));
+  }
+}
+
+/** Rebuilds every edge from the given card coordinates (also used while dragging). */
+function renderEdges(state: BpState, coords: Map<string, { x: number; y: number }>): void {
   const svgNs = 'http://www.w3.org/2000/svg';
   const byId = new Map(state.nodes.map((node) => [node.id, node]));
+  const parts: SVGPathElement[] = [];
   for (const node of state.nodes) {
     if (!node.parentId) continue;
-    const parentPos = placed.get(node.parentId);
-    const childPos = placed.get(node.id);
+    const parentPos = coords.get(node.parentId);
+    const childPos = coords.get(node.id);
     if (!parentPos || !childPos) continue;
     const x1 = parentPos.x + CARD_W / 2;
     const y1 = parentPos.y + CARD_H;
@@ -1047,14 +1189,236 @@ function renderCanvas(state: BpState): void {
     path.setAttribute('d', `M ${x1} ${y1} V ${midY} H ${x2} V ${y2}`);
     const live = node.status === 'running' || byId.get(node.parentId)?.status === 'running';
     path.setAttribute('class', live ? 'bp-edge bp-edge-live' : 'bp-edge');
-    edgesEl.append(path);
+    parts.push(path);
   }
+  edgesEl.replaceChildren(...parts);
+}
 
-  nodesEl.replaceChildren();
-  for (const node of state.nodes) {
-    const pos = placed.get(node.id);
-    if (!pos) continue;
-    nodesEl.append(buildCard(node, pos.x, pos.y));
+// ---------------------------------------------------------------------------
+// Canvas view: transform, zoom, fit, pan, node drag, persisted view state
+// ---------------------------------------------------------------------------
+
+function applyViewTransform(): void {
+  canvasInner.style.transform = `translate(${viewX}px, ${viewY}px) scale(${zoom})`;
+  zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+}
+
+/** Zooms to `next` keeping the canvas point under viewport coords (px/py) fixed. */
+function zoomAt(next: number, px: number, py: number): void {
+  const target = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next));
+  if (Math.abs(target - zoom) < 0.0001) return;
+  const contentX = (px - viewX) / zoom;
+  const contentY = (py - viewY) / zoom;
+  zoom = target;
+  viewX = px - contentX * zoom;
+  viewY = py - contentY * zoom;
+  applyViewTransform();
+  void saveView();
+}
+
+/**
+ * 「适应」: zoom+pan so every node is visible. When everything already fits at
+ * 100%, reset to 100% with the content at its natural origin instead.
+ */
+function fitView(): void {
+  const nodes = currentState?.nodes ?? [];
+  if (nodes.length === 0) {
+    viewX = 0;
+    viewY = 0;
+    zoom = 1;
+    applyViewTransform();
+    void saveView();
+    return;
+  }
+  const { placed } = computeLayout(nodes);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const node of nodes) {
+    const pos = nodeRenderPosition(node, placed);
+    minX = Math.min(minX, pos.x);
+    minY = Math.min(minY, pos.y);
+    maxX = Math.max(maxX, pos.x + CARD_W);
+    maxY = Math.max(maxY, pos.y + CARD_H);
+  }
+  const bw = maxX - minX;
+  const bh = maxY - minY;
+  const rect = canvasEl.getBoundingClientRect();
+  const vw = Math.max(rect.width - PAD * 2, 50);
+  const vh = Math.max(rect.height - PAD * 2, 50);
+  if (bw <= vw && bh <= vh) {
+    zoom = 1;
+  } else {
+    zoom = Math.min(1, Math.max(ZOOM_MIN, Math.min(vw / bw, vh / bh)));
+  }
+  viewX = (rect.width - bw * zoom) / 2 - minX * zoom;
+  viewY = (rect.height - bh * zoom) / 2 - minY * zoom;
+  applyViewTransform();
+  void saveView();
+}
+
+/** Persists the view so a reload restores it; storage failures are ignored. */
+async function saveView(): Promise<void> {
+  try {
+    await host.storage.set(VIEW_KEY, { x: Math.round(viewX), y: Math.round(viewY), zoom: Math.round(zoom * 1000) / 1000 });
+  } catch {
+    /* host unavailable / not logged in: view state stays session-only */
+  }
+}
+
+async function loadView(): Promise<void> {
+  try {
+    const view = (await host.storage.get(VIEW_KEY)) as { x?: unknown; y?: unknown; zoom?: unknown } | undefined;
+    if (!view || typeof view !== 'object') return;
+    const x = typeof view.x === 'number' && Number.isFinite(view.x) ? view.x : 0;
+    const y = typeof view.y === 'number' && Number.isFinite(view.y) ? view.y : 0;
+    const z = typeof view.zoom === 'number' && Number.isFinite(view.zoom) ? view.zoom : 1;
+    viewX = x;
+    viewY = y;
+    zoom = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z));
+    applyViewTransform();
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Starts a pointer gesture. No setPointerCapture: capturing on the canvas would
+ * retarget the click that follows pointerup to the canvas, breaking the normal
+ * click-to-select on a card header. Move/up are listened on window instead, and
+ * `.bp-interacting` turns off text selection while the gesture runs.
+ */
+function beginCanvasInteraction(): void {
+  canvasWrap.classList.add('bp-interacting');
+}
+
+function endCanvasInteraction(): void {
+  canvasWrap.classList.remove('bp-interacting');
+  canvasEl.classList.remove('bp-panning');
+}
+
+function bindCanvasInteractions(): void {
+  canvasEl.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    // Any new press starts a fresh gesture: a stale swallow flag (e.g. from a
+    // drag that ended without a click) must not eat this gesture's click.
+    suppressNextCanvasClick = false;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    const card = target.closest<HTMLElement>('[data-node-id]');
+    if (card) {
+      // Only the card header (title row, never the buttons) starts a drag;
+      // presses elsewhere on the card fall through to the click-to-select path.
+      if (target.closest('.bp-node-head') && card.dataset.nodeId) {
+        startNodeDrag(card, card.dataset.nodeId, event);
+      }
+      return;
+    }
+    if (target === canvasEl || target === canvasInner || target === nodesEl) {
+      panDrag = {
+        pointerId: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        originViewX: viewX,
+        originViewY: viewY,
+        moved: false,
+      };
+      canvasEl.classList.add('bp-panning');
+      beginCanvasInteraction();
+    }
+  });
+
+  // Move/up live on window so a drag keeps working outside the canvas; they
+  // only act while a node drag or canvas pan is in progress.
+  window.addEventListener('pointermove', (event) => {
+    if (nodeDrag) {
+      const dx = (event.clientX - nodeDrag.startClientX) / zoom;
+      const dy = (event.clientY - nodeDrag.startClientY) / zoom;
+      if (!nodeDrag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+      nodeDrag.moved = true;
+      const nx = Math.round(nodeDrag.originX + dx);
+      const ny = Math.round(nodeDrag.originY + dy);
+      const pos = { x: nx, y: ny };
+      localPositions.set(nodeDrag.id, pos);
+      renderedPositions.set(nodeDrag.id, pos);
+      nodeDrag.card.style.left = `${nx}px`;
+      nodeDrag.card.style.top = `${ny}px`;
+      // Edges follow the dragged card live; nodes DOM is left untouched.
+      if (currentState) renderEdges(currentState, renderedPositions);
+      return;
+    }
+    if (panDrag) {
+      const dx = event.clientX - panDrag.startClientX;
+      const dy = event.clientY - panDrag.startClientY;
+      if (!panDrag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) return;
+      panDrag.moved = true;
+      viewX = panDrag.originViewX + dx;
+      viewY = panDrag.originViewY + dy;
+      applyViewTransform();
+    }
+  });
+
+  const finishPointer = (event: PointerEvent): void => {
+    if (nodeDrag && nodeDrag.pointerId === event.pointerId) {
+      const drag = nodeDrag;
+      nodeDrag = null;
+      drag.card.classList.remove('bp-dragging');
+      endCanvasInteraction();
+      if (drag.moved) {
+        // The click browsers fire after pointerup must not re-select/clear.
+        suppressNextCanvasClick = true;
+        const pos = localPositions.get(drag.id);
+        if (pos && currentState) {
+          renderEdges(currentState, renderedPositions);
+          void saveNodePosition(drag.id, pos);
+        }
+      }
+      return;
+    }
+    if (panDrag && panDrag.pointerId === event.pointerId) {
+      const pan = panDrag;
+      panDrag = null;
+      endCanvasInteraction();
+      if (pan.moved) {
+        suppressNextCanvasClick = true;
+        void saveView();
+      }
+    }
+  };
+  window.addEventListener('pointerup', finishPointer);
+  window.addEventListener('pointercancel', finishPointer);
+}
+
+function startNodeDrag(card: HTMLElement, id: string, event: PointerEvent): void {
+  const origin = renderedPositions.get(id);
+  if (!origin) return;
+  nodeDrag = {
+    id,
+    card,
+    pointerId: event.pointerId,
+    startClientX: event.clientX,
+    startClientY: event.clientY,
+    originX: origin.x,
+    originY: origin.y,
+    moved: false,
+  };
+  card.classList.add('bp-dragging');
+  beginCanvasInteraction();
+}
+
+/**
+ * Saves a dragged position. On failure the local (dragged) position is kept on
+ * screen and an error banner explains it; the next successful drag retries.
+ */
+async function saveNodePosition(id: string, pos: { x: number; y: number }): Promise<void> {
+  try {
+    const res = await call('PATCH', `/nodes/${encodeURIComponent(id)}`, { position: pos });
+    if (res.status < 200 || res.status >= 300) {
+      showNotice(`节点位置保存失败：${errText(res.json as ErrBody, res.status)}（画布上保留新位置）`);
+    }
+  } catch (error) {
+    showNotice(`节点位置保存失败：${describeError(error)}（画布上保留新位置）`);
   }
 }
 

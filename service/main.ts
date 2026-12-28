@@ -47,6 +47,9 @@ type AgentInfo = { id: string; name: string };
 /** Node type (OpenCode agent) used when the node does not name one. */
 const DEFAULT_AGENT = 'build';
 
+/** Manually pinned canvas position (card top-left, canvas px). Absent/null = auto layout. */
+type NodePosition = { x: number; y: number };
+
 type StoredNode = {
   id: string;
   title: string;
@@ -59,6 +62,8 @@ type StoredNode = {
   model?: NodeModel | null;
   /** OpenCode agent id (node type); legacy nodes without the field read as `build`. */
   agent?: string;
+  /** Manually placed canvas position; absent/null = auto layered layout (legacy nodes). */
+  position?: NodePosition | null;
 };
 
 /** A soft-deleted node kept in the recycle bin (`deletedAt` = epoch ms). */
@@ -81,6 +86,8 @@ type PublicNode = {
   agent: string;
   /** Short failure summary while the session has a recorded error; otherwise null. */
   error: string | null;
+  /** Manually placed canvas position; null = auto layered layout. */
+  position: NodePosition | null;
 };
 
 type CleanMessage = {
@@ -467,6 +474,18 @@ function sanitizeStoredModel(value: unknown): NodeModel | null {
   return variant ? { providerID, id, variant } : { providerID, id };
 }
 
+/**
+ * Accepts only `{x:number, y:number}` with finite numbers (JSON has no NaN, but
+ * `null` / strings / missing fields all reject). Returns null for anything else.
+ */
+function sanitizePosition(value: unknown): NodePosition | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const { x, y } = record;
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
 function sanitizeNode(value: unknown): StoredNode | null {
   if (!value || typeof value !== 'object') return null;
   const record = value as Record<string, unknown>;
@@ -474,6 +493,8 @@ function sanitizeNode(value: unknown): StoredNode | null {
   const model = sanitizeStoredModel(record.model);
   // Legacy nodes have no `agent` field: they were created as `build`.
   const agent = typeof record.agent === 'string' && record.agent.trim() ? record.agent.trim() : DEFAULT_AGENT;
+  // Legacy nodes have no `position` field (and an invalid one is ignored): they render on auto layout.
+  const position = sanitizePosition(record.position);
   return {
     id: record.id,
     title: typeof record.title === 'string' ? record.title : record.id,
@@ -483,6 +504,7 @@ function sanitizeNode(value: unknown): StoredNode | null {
     createdAt: typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
     ...(typeof record.directory === 'string' ? { directory: record.directory } : {}),
     ...(model ? { model } : {}),
+    ...(position ? { position } : {}),
     agent,
   };
 }
@@ -545,6 +567,7 @@ function publicNode(node: StoredNode, status: NodeStatus): PublicNode {
     model: node.model ?? null,
     agent: node.agent || DEFAULT_AGENT,
     error: errorFor(node.sessionId),
+    position: node.position ?? null,
   };
 }
 
@@ -1685,6 +1708,20 @@ async function handlePatchNode(req: http.IncomingMessage, res: http.ServerRespon
   const body = await readJsonBody(req);
   const store = loadStore();
   const node = findNode(store, id);
+  // position first, so an invalid value changes nothing (not even title/prompt).
+  // `null` clears the manual placement (back to auto layout); anything else that
+  // is not a {x:number,y:number} object is a 400.
+  if ('position' in body) {
+    if (body.position === null) {
+      node.position = null;
+    } else {
+      const position = sanitizePosition(body.position);
+      if (!position) {
+        throw new HttpError(400, 'invalid-position', 'position 必须是 {x:number, y:number} 对象或 null');
+      }
+      node.position = position;
+    }
+  }
   const title = textField(body, 'title');
   if (title !== undefined) {
     const trimmed = title.trim();
@@ -1777,6 +1814,7 @@ function handleTrashRestore(res: http.ServerResponse, id: string): void {
     createdAt: item.createdAt,
     ...(item.directory !== undefined ? { directory: item.directory } : {}),
     ...(item.model !== undefined ? { model: item.model } : {}),
+    ...(item.position ? { position: item.position } : {}),
     agent: item.agent || DEFAULT_AGENT,
   };
   store.nodes.push(restored);

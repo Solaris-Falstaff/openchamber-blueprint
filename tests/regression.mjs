@@ -2308,6 +2308,159 @@ async function runStandalone() {
       }
     });
 
+    // --- canvas positions (feature 8): PATCH /nodes/:id {position}
+    await runCase('12ac', 'PATCH /nodes/:id {position:{x,y}} -> 200; /state + blueprint.json carry it; title+position together', async () => {
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const node = await createTempNode('reg-位置-临时');
+      const before = await invoke('GET', '/state');
+      expectStatus(before, 200, 'GET /state before position');
+      const beforeNode = (before.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(beforeNode, 'new node missing from /state');
+      expect(beforeNode.position === null, `new node position expected null, got ${truncate(JSON.stringify(beforeNode.position))}`);
+
+      const res = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { json: { position: { x: 120, y: 80 } } });
+      expectStatus(res, 200, 'PATCH position');
+      expect(
+        res.json?.node?.position?.x === 120 && res.json?.node?.position?.y === 80,
+        `PATCH position response=${truncate(JSON.stringify(res.json?.node?.position))}`,
+      );
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after position');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(inState?.position?.x === 120 && inState?.position?.y === 80, `state position=${truncate(JSON.stringify(inState?.position))}`);
+
+      const onDisk = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      const stored = (onDisk.nodes ?? []).find((n) => n.id === node.id);
+      expect(stored?.position?.x === 120 && stored?.position?.y === 80, `blueprint.json position=${truncate(JSON.stringify(stored?.position))}`);
+
+      // title and position can be patched in one request
+      const both = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, {
+        json: { title: 'reg-位置-改名', position: { x: 300, y: 240 } },
+      });
+      expectStatus(both, 200, 'PATCH title+position');
+      expect(
+        both.json?.node?.title === 'reg-位置-改名' && both.json?.node?.position?.x === 300 && both.json?.node?.position?.y === 240,
+        `PATCH title+position node=${truncate(JSON.stringify(both.json?.node))}`,
+      );
+
+      await deleteTempNode(node);
+      await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      fakeOc.sessions.delete(node.sessionId);
+      return 'position (120,80) saved: response + /state + blueprint.json; title+position together works';
+    });
+
+    await runCase('12ad', 'PATCH position null clears; invalid position (missing y / string / NaN-null / array / number) -> 400 invalid-position; unknown -> 404', async () => {
+      const node = await createTempNode('reg-位置-清空');
+      const set = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { json: { position: { x: 50, y: 60 } } });
+      expectStatus(set, 200, 'PATCH set position');
+
+      const cleared = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { json: { position: null } });
+      expectStatus(cleared, 200, 'PATCH position null');
+      expect(cleared.json?.node?.position === null, `position after null=${truncate(JSON.stringify(cleared.json?.node?.position))}`);
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after position null');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(inState?.position === null, `state position after null=${truncate(JSON.stringify(inState?.position))}`);
+
+      const bads = [
+        ['missing y', { position: { x: 10 } }],
+        ['string x', { position: { x: '10', y: 20 } }],
+        ['NaN (JSON.stringify turns it into null)', { position: { x: Number.NaN, y: 0 } }],
+        ['null components', { position: { x: null, y: null } }],
+        ['array', { position: [1, 2] }],
+        ['number', { position: 5 }],
+      ];
+      for (const [label, body] of bads) {
+        const bad = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { json: { ...body, title: '不应生效' } });
+        expectStatus(bad, 400, `PATCH invalid position (${label})`);
+        expect(bad.json?.error === 'invalid-position', `invalid position (${label}) error=${bad.json?.error}`);
+      }
+      const after = await invoke('GET', '/state');
+      expectStatus(after, 200, 'GET /state after invalid positions');
+      const unchanged = (after.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(
+        unchanged?.position === null && unchanged?.title === 'reg-位置-清空',
+        `invalid position PATCH must not change node: ${truncate(JSON.stringify(unchanged))}`,
+      );
+
+      const unknown = await invoke('PATCH', '/nodes/node-does-not-exist', { json: { position: { x: 1, y: 2 } } });
+      expectStatus(unknown, 404, 'PATCH position unknown node');
+      expect(unknown.json?.error === 'node-not-found', `unknown position PATCH error=${unknown.json?.error}`);
+
+      await deleteTempNode(node);
+      await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      fakeOc.sessions.delete(node.sessionId);
+      return 'null clears to auto layout; bad shapes -> 400 invalid-position with nothing changed; unknown node 404';
+    });
+
+    await runCase('12ae', 'legacy blueprint.json node without position -> /state position null; invalid stored position reads as null', async () => {
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const legacyId = 'node-legacy-pos';
+      const badId = 'node-legacy-badpos';
+      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      store.nodes = (store.nodes ?? []).filter((n) => n.id !== legacyId && n.id !== badId);
+      store.nodes.push({ id: legacyId, title: 'reg-旧数据无位置', prompt: '', parentId: null, sessionId: null, createdAt: Date.now() - 60000 });
+      store.nodes.push({
+        id: badId,
+        title: 'reg-旧数据坏位置',
+        prompt: '',
+        parentId: null,
+        sessionId: null,
+        createdAt: Date.now() - 59000,
+        position: { x: 'oops', y: 5 },
+      });
+      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
+
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state with legacy position nodes');
+      const legacy = (state.json?.nodes ?? []).find((n) => n.id === legacyId);
+      expect(legacy, `legacy node missing from /state: ${truncate(JSON.stringify(state.json?.nodes))}`);
+      expect(legacy.position === null, `legacy node position expected null, got ${truncate(JSON.stringify(legacy.position))}`);
+      const bad = (state.json?.nodes ?? []).find((n) => n.id === badId);
+      expect(bad, 'legacy bad-position node missing from /state');
+      expect(bad.position === null, `invalid stored position should read as null, got ${truncate(JSON.stringify(bad.position))}`);
+
+      for (const id of [legacyId, badId]) {
+        const del = await invoke('DELETE', `/nodes/${encodeURIComponent(id)}`);
+        expectStatus(del, 200, `cleanup delete ${id}`);
+        const purge = await invoke('DELETE', `/trash/${encodeURIComponent(id)}`);
+        expectStatus(purge, 200, `cleanup purge ${id}`);
+      }
+      return 'legacy node without position -> null; invalid stored position ignored -> null';
+    });
+
+    await runCase('12af', 'soft delete -> restore keeps the saved position', async () => {
+      const node = await createTempNode('reg-位置-回收');
+      const set = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { json: { position: { x: 777, y: 333 } } });
+      expectStatus(set, 200, 'PATCH position before trash');
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, 'soft delete positioned node');
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      const trash = await invoke('GET', '/trash');
+      expectStatus(trash, 200, 'GET /trash');
+      const item = (trash.json?.items ?? []).find((t) => t.id === node.id);
+      expect(item, 'trashed node missing from /trash');
+      const restored = await invoke('POST', `/trash/${encodeURIComponent(node.id)}/restore`);
+      expectStatus(restored, 200, 'restore positioned node');
+      expect(
+        restored.json?.node?.position?.x === 777 && restored.json?.node?.position?.y === 333,
+        `restored position=${truncate(JSON.stringify(restored.json?.node?.position))}`,
+      );
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after restore');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
+      expect(
+        inState?.position?.x === 777 && inState?.position?.y === 333,
+        `state position after restore=${truncate(JSON.stringify(inState?.position))}`,
+      );
+      await deleteTempNode(node);
+      await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
+      fakeOc.sessions.delete(node.sessionId);
+      return 'position (777,333) survives soft delete -> restore';
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();

@@ -813,20 +813,84 @@ select.bp-input { cursor: pointer; }
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   background-color: var(--bp-bg);
 }
 
+/* While a node drag or canvas pan is active: no text selection, grabbing cursor. */
+.bp-canvas-wrap.bp-interacting {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Viewport: panning/zooming happens on .bp-canvas-inner's transform, not on
+   native scrolling. */
 .bp-canvas {
-  position: relative;
-  min-width: 100%;
-  min-height: 100%;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background-color: var(--bp-bg);
+}
+
+.bp-canvas.bp-panning { cursor: grabbing; }
+
+.bp-canvas-inner {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
   background-color: var(--bp-bg);
   background-image:
     linear-gradient(var(--bp-grid) 1px, transparent 1px),
     linear-gradient(90deg, var(--bp-grid) 1px, transparent 1px);
   background-size: 24px 24px;
   background-position: 0 0;
+}
+
+/* Bottom-right zoom controls (− / percentage / + / fit). */
+.bp-zoom {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  border: 1px solid var(--bp-border);
+  background: color-mix(in srgb, var(--bp-panel) 92%, transparent);
+  box-shadow: 0 8px 22px -16px rgba(0, 0, 0, 0.6);
+}
+
+.bp-zoom-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--bp-fg, inherit);
+  cursor: pointer;
+}
+
+.bp-zoom-btn:hover { background: color-mix(in srgb, var(--bp-border) 45%, transparent); }
+.bp-zoom-btn:disabled { opacity: 0.45; cursor: default; }
+.bp-zoom-fit { font-weight: 700; }
+
+.bp-zoom-label {
+  min-width: 44px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--bp-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .bp-edges {
@@ -903,6 +967,16 @@ select.bp-input { cursor: pointer; }
   align-items: center;
   gap: 6px;
   min-width: 0;
+  cursor: grab;
+}
+
+/* Active node drag: raised above siblings so it stays visible over edges. */
+.bp-node.bp-dragging {
+  cursor: grabbing;
+  z-index: 6;
+  border-color: color-mix(in srgb, var(--bp-primary) 60%, var(--bp-border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bp-primary) 30%, transparent), 0 14px 30px -16px rgba(0, 0, 0, 0.7);
+  transition: none;
 }
 
 .bp-node-title {
