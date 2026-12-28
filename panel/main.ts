@@ -317,8 +317,10 @@ const ICON_MARKED =
 // Toolbar / sidebar / detail icons (thin black line icons, original Blueprint look).
 const ICON_PROJECTS =
   '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2 4h4l1.3 1.5H14v7.5H2Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/><path d="M2 6.2h12" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>';
-const ICON_LAYOUT =
-  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2" y="2.5" width="4" height="11" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="2.5" width="5" height="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="9" y="9" width="5" height="4.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>';
+const ICON_DIRECTION_H =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M1.5 6.5h4v3h-4zM10.5 2.5h4v3h-4zM10.5 10.5h4v3h-4zM5.5 8H8V4h2.5M8 8v4h2.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
+const ICON_DIRECTION_V =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 1.5h4v3H6zM1.5 11.5h4v3h-4zM10.5 11.5h4v3h-4zM8 4.5V8H3.5v3.5M8 8h4.5v3.5" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>';
 const ICON_INBOX =
   '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2 9.5 4 3h8l2 6.5V13H2Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/><path d="M2 9.5h3.5l.8 1.7h3.4l.8-1.7H14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="miter"/></svg>';
 const ICON_PROPOSAL =
@@ -374,6 +376,26 @@ let sidebarExpanded = false;
 let sidebarSignature = '';
 const SIDEBAR_PROJECT_LIMIT = 5;
 const SIDEBAR_OPEN_KEY = 'bp-sidebar-open';
+
+// Canvas layout direction: original Blueprint stores it per machine in the same
+// localStorage key; only '横' means left-to-right, anything else is vertical.
+type LayoutDirection = '横' | '竖';
+const DIRECTION_KEY = 'blueprint.canvas.direction';
+function readLayoutDirection(): LayoutDirection {
+  try {
+    return localStorage.getItem(DIRECTION_KEY) === '横' ? '横' : '竖';
+  } catch {
+    return '竖';
+  }
+}
+function rememberLayoutDirection(dir: LayoutDirection): void {
+  try {
+    localStorage.setItem(DIRECTION_KEY, dir === '横' ? '横' : '竖');
+  } catch {
+    /* storage unavailable */
+  }
+}
+let layoutDirection: LayoutDirection = readLayoutDirection();
 
 // Pending confirmation rail (left floating card on the canvas).
 const RAIL_DISMISS_KEY = 'bp-rail-dismissed';
@@ -800,6 +822,36 @@ function setBtnLabel(btn: HTMLButtonElement, label: string): void {
   else btn.textContent = label;
 }
 
+/** Swaps the inline SVG icon of a button built by iconLabelButton(). */
+function setBtnIcon(btn: HTMLButtonElement, iconHtml: string): void {
+  const iconEl = btn.querySelector<HTMLElement>('.bp-ic');
+  if (iconEl) iconEl.innerHTML = iconHtml;
+}
+
+/** Reflects `layoutDirection` on the toolbar direction toggle (icon, text, title, aria). */
+function syncLayoutButton(): void {
+  if (!layoutBtn) return;
+  const horizontal = layoutDirection === '横';
+  setBtnLabel(layoutBtn, horizontal ? '横排' : '竖排');
+  setBtnIcon(layoutBtn, horizontal ? ICON_DIRECTION_H : ICON_DIRECTION_V);
+  layoutBtn.title = horizontal
+    ? '现在从左往右排，点一下改成从上往下'
+    : '现在从上往下排，点一下改成从左往右';
+  layoutBtn.setAttribute('aria-label', horizontal ? '改成从上往下排' : '改成从左往右排');
+  layoutBtn.setAttribute('aria-pressed', horizontal ? 'true' : 'false');
+}
+
+/** Direction toggle: swap horizontal/vertical auto layout, persist, re-render and fit. */
+function toggleLayoutDirection(): void {
+  layoutDirection = layoutDirection === '横' ? '竖' : '横';
+  rememberLayoutDirection(layoutDirection);
+  syncLayoutButton();
+  nodesSignature = '';
+  if (currentState) applyState(currentState);
+  else renderCanvas(visibleNodes());
+  fitView();
+}
+
 function labeledField(label: string, control: HTMLElement): HTMLLabelElement {
   const field = document.createElement('label');
   field.className = 'bp-field';
@@ -913,9 +965,9 @@ function buildShell(): void {
   startAllBtn.title = '启动当前可见的全部节点';
   stopAllBtn = iconLabelButton(ICON_STOP, '全部停止', 'bp-btn bp-tool');
   stopAllBtn.title = '停止当前可见的全部节点';
-  layoutBtn = iconLabelButton(ICON_LAYOUT, '横排', 'bp-btn bp-tool');
-  layoutBtn.title = '清除手动拖动的位置，恢复自动树形横排布局';
-  layoutBtn.setAttribute('aria-label', '自动横排布局');
+  layoutBtn = iconLabelButton(ICON_DIRECTION_H, '横排', 'bp-btn bp-tool');
+  syncLayoutButton();
+  layoutBtn.addEventListener('click', toggleLayoutDirection);
   trashBtn = iconLabelButton(ICON_DELETE, '回收站 (0)', 'bp-btn bp-tool');
   trashBtn.title = '打开回收站';
   proposalsBtn = iconLabelButton(ICON_PROPOSAL, '方案 (0)', 'bp-btn bp-tool');
@@ -1568,7 +1620,6 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
   });
   startAllBtn.addEventListener('click', () => void bulkAction('start-all'));
   stopAllBtn.addEventListener('click', () => void bulkAction('stop-all'));
-  layoutBtn.addEventListener('click', () => void resetLayout());
 
   // project edit modal
   projectEditCancelBtn.addEventListener('click', closeProjectEdit);
@@ -2555,9 +2606,78 @@ function directoryBasename(dir: string): string {
 
 type Position = { x: number; y: number; depth: number };
 
+/**
+ * Left-to-right layered flowchart layout (横排):
+ * - depth = column (x = PAD + depth * COL_STEP), flow grows to the right;
+ * - rows are assigned to leaves in DFS post-order (`rowCursor++`), non-leaf
+ *   nodes are vertically centered over their first/last child range
+ *   ((firstY + lastY) / 2), so parents sit in the middle of their children;
+ * - visited/visiting guards keep malformed shared/cyclic parent links finite;
+ *   nodes not reachable from a root are laid out as extra roots.
+ */
+function computeHorizontalLayout(
+  ordered: BpNode[],
+  byId: Map<string, BpNode>,
+): { placed: Map<string, Position>; width: number; height: number } {
+  const children = new Map<string, BpNode[]>();
+  const roots: BpNode[] = [];
+  for (const node of ordered) {
+    const parent = node.parentId && node.parentId !== node.id ? byId.get(node.parentId) : undefined;
+    if (parent) {
+      const list = children.get(parent.id);
+      if (list) list.push(node);
+      else children.set(parent.id, [node]);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  const placed = new Map<string, Position>();
+  const state = new Map<string, 'visiting' | 'done'>();
+  const yById = new Map<string, number>();
+  let rowCursor = 0;
+  let maxX = 0;
+  let maxY = 0;
+
+  const visit = (node: BpNode, depth: number): void => {
+    const status = state.get(node.id);
+    if (status === 'visiting' || status === 'done') return;
+    state.set(node.id, 'visiting');
+    const childYs: number[] = [];
+    for (const child of children.get(node.id) ?? []) {
+      if (child.id === node.id) continue;
+      const childState = state.get(child.id);
+      if (childState === 'visiting') continue;
+      if (childState === 'done') {
+        const y = yById.get(child.id);
+        if (y !== undefined) childYs.push(y);
+        continue;
+      }
+      visit(child, depth + 1);
+      const placedY = yById.get(child.id);
+      if (placedY !== undefined) childYs.push(placedY);
+    }
+    const y = childYs.length === 0
+      ? PAD + rowCursor++ * ROW_STEP
+      : (childYs[0] + childYs[childYs.length - 1]) / 2;
+    const x = PAD + depth * COL_STEP;
+    placed.set(node.id, { x, y, depth });
+    yById.set(node.id, y);
+    maxX = Math.max(maxX, x + CARD_W);
+    maxY = Math.max(maxY, y + CARD_H);
+    state.set(node.id, 'done');
+  };
+
+  for (const root of roots) visit(root, 0);
+  for (const node of ordered) visit(node, 0);
+  return { placed, width: maxX ? maxX + PAD : 0, height: maxY ? maxY + PAD : 0 };
+}
+
 function computeLayout(nodes: BpNode[]): { placed: Map<string, Position>; width: number; height: number } {
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const ordered = [...nodes].sort((a, b) => a.createdAt - b.createdAt);
+  if (layoutDirection === '横') return computeHorizontalLayout(ordered, byId);
+
   const depthCache = new Map<string, number>();
 
   const depthOf = (node: BpNode, seen: Set<string>): number => {
@@ -2670,7 +2790,9 @@ function pendingGhosts(nodes: BpNode[]): GhostCard[] {
       const baseKey = `${Math.round(base.x)},${Math.round(base.y)}`;
       const slot = slotByBase.get(baseKey) ?? 0;
       slotByBase.set(baseKey, slot + 1);
-      const result = { x: base.x + slot * (CARD_W + 24), y: base.y + ROW_STEP, parentLabel };
+      const result = layoutDirection === '横'
+        ? { x: base.x + COL_STEP, y: base.y + slot * ROW_STEP, parentLabel }
+        : { x: base.x + slot * (CARD_W + 24), y: base.y + ROW_STEP, parentLabel };
       placed.set(item.key, result);
       return result;
     };
@@ -2802,18 +2924,33 @@ function renderEdges(nodes: BpNode[], coords: Map<string, { x: number; y: number
   const svgNs = 'http://www.w3.org/2000/svg';
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const parts: SVGPathElement[] = [];
+  const horizontal = layoutDirection === '横';
   for (const node of nodes) {
     if (!node.parentId) continue;
     const parentPos = coords.get(node.parentId);
     const childPos = coords.get(node.id);
     if (!parentPos || !childPos) continue;
-    const x1 = parentPos.x + CARD_W / 2;
-    const y1 = parentPos.y + CARD_H;
-    const x2 = childPos.x + CARD_W / 2;
-    const y2 = childPos.y;
-    const midY = y1 + (y2 - y1) / 2;
+    let d: string;
+    if (horizontal) {
+      // Right edge midpoint of the parent -> left edge midpoint of the child.
+      const x1 = parentPos.x + CARD_W;
+      const y1 = parentPos.y + CARD_H / 2;
+      const x2 = childPos.x;
+      const y2 = childPos.y + CARD_H / 2;
+      const dx = Math.max(40, Math.abs(x2 - x1));
+      const c1x = x1 + dx * 0.5;
+      const c2x = x2 - dx * 0.5;
+      d = `M ${x1} ${y1} C ${c1x} ${y1} ${c2x} ${y2} ${x2} ${y2}`;
+    } else {
+      const x1 = parentPos.x + CARD_W / 2;
+      const y1 = parentPos.y + CARD_H;
+      const x2 = childPos.x + CARD_W / 2;
+      const y2 = childPos.y;
+      const midY = y1 + (y2 - y1) / 2;
+      d = `M ${x1} ${y1} V ${midY} H ${x2} V ${y2}`;
+    }
     const path = document.createElementNS(svgNs, 'path');
-    path.setAttribute('d', `M ${x1} ${y1} V ${midY} H ${x2} V ${y2}`);
+    path.setAttribute('d', d);
     const live = node.status === 'running' || byId.get(node.parentId)?.status === 'running';
     path.setAttribute('class', live ? 'bp-edge bp-edge-live' : 'bp-edge');
     parts.push(path);
@@ -3348,7 +3485,7 @@ function refreshButtons(): void {
   const bulkBusy = pending.has('start-all') || pending.has('stop-all');
   startAllBtn.disabled = bulkBusy;
   stopAllBtn.disabled = bulkBusy;
-  if (layoutBtn) layoutBtn.disabled = bulkBusy || pending.has('layout');
+  if (layoutBtn) layoutBtn.disabled = bulkBusy;
 }
 
 function renderSelectionHighlight(): void {
@@ -5576,50 +5713,6 @@ async function bulkAction(kind: 'start-all' | 'stop-all'): Promise<void> {
     pending.delete(kind);
     refreshButtons();
     void tick();
-  }
-}
-
-/**
- * 「横排」: clears manual drag positions of the visible nodes (PATCH position:null)
- * so the auto layered tree layout takes over again.
- */
-async function resetLayout(): Promise<void> {
-  if (pending.has('layout')) return;
-  const nodes = visibleNodes();
-  const targets = nodes.filter((node) => {
-    if (localPositions.has(node.id)) return true;
-    const pos = node.position;
-    return !!pos && Number.isFinite(pos.x) && Number.isFinite(pos.y);
-  });
-  if (targets.length === 0) {
-    localPositions.clear();
-    nodesSignature = '';
-    if (currentState) applyState(currentState);
-    fitView();
-    showNotice('所有节点已经在自动横排布局', 'ok', 2500);
-    return;
-  }
-  pending.add('layout');
-  refreshButtons();
-  let failed = 0;
-  try {
-    for (const node of targets) {
-      try {
-        const res = await call('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { position: null });
-        if (res.status >= 200 && res.status < 300) localPositions.delete(node.id);
-        else failed += 1;
-      } catch {
-        failed += 1;
-      }
-    }
-  } finally {
-    pending.delete('layout');
-    nodesSignature = '';
-    refreshButtons();
-    if (failed > 0) showNotice(`横排：${failed} 个节点的位置没能重置（保留原位置）`, 'error', 6000);
-    else showNotice('已清除手动位置，恢复自动横排布局', 'ok', 3000);
-    await tick();
-    window.setTimeout(() => fitView(), 30);
   }
 }
 
