@@ -4329,9 +4329,37 @@ function handleNodePending(res, id) {
   const loc = findNodeLoc(id);
   sendJson(res, 200, { pending: pendingFor(loc.节?.会话).map(publicPending) });
 }
-function handleInbox(res) {
+function pendingDirectoryFilter(url) {
+  const raw = (url.searchParams.get("directory") ?? "").trim();
+  if (!raw)
+    return null;
+  try {
+    return path.resolve(raw);
+  } catch {
+    return raw;
+  }
+}
+function sameDirectoryPath(a, b) {
+  try {
+    const x = path.resolve(a);
+    const y = path.resolve(b);
+    return process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+  } catch {
+    return a === b;
+  }
+}
+function locMatchesDirectoryFilter(loc, filterDir) {
+  if (!filterDir)
+    return true;
+  const nodeDir = publicDirectoryOf(loc.db, loc.编号);
+  return !!nodeDir && sameDirectoryPath(nodeDir, filterDir);
+}
+function handleInbox(res, url) {
   const items = [];
+  const filterDir = pendingDirectoryFilter(url);
   for (const loc of activeLocations()) {
+    if (!locMatchesDirectoryFilter(loc, filterDir))
+      continue;
     const sid = loc.节?.会话 ?? null;
     const nodeId = openchamberIdOf(loc.db, loc.编号);
     const nodeTitle = loc.节?.名字 ?? "";
@@ -4986,10 +5014,17 @@ ${节选("开场.md", "纸条要回")}` : ""].filter(Boolean).join(`
   const text = wantReply ? `纸条 ${号} 送到 ${rawTo} 了。它这一轮做完，最后说的话会送回给你。` : `纸条 ${号} 送到 ${rawTo} 了。不用等。`;
   sendJson(res, 200, { ok: true, text });
 }
-function handleReceiptsList(res) {
+function handleReceiptsList(res, url) {
   const items = [];
+  const filterDir = pendingDirectoryFilter(url);
   for (const { db } of rootsWithDb()) {
     for (const 件 of 待你的(db)) {
+      if (filterDir) {
+        const node = 节点Of(db, String(件?.节点 ?? ""));
+        const nodeDir = node ? publicDirectoryOf(db, node.编号) : null;
+        if (!nodeDir || !sameDirectoryPath(nodeDir, filterDir))
+          continue;
+      }
       const row = publicReceipt(db, 件);
       if (row)
         items.push(row);
@@ -5192,7 +5227,7 @@ async function route(req, res) {
   if (pathname === "/inbox") {
     if (method !== "GET")
       return sendError(res, 405, "method-not-allowed", `${method} /inbox`);
-    handleInbox(res);
+    handleInbox(res, url);
     return;
   }
   if (pathname === "/proposals") {
@@ -5228,7 +5263,7 @@ async function route(req, res) {
   if (pathname === "/receipts") {
     if (method !== "GET")
       return sendError(res, 405, "method-not-allowed", `${method} /receipts`);
-    handleReceiptsList(res);
+    handleReceiptsList(res, url);
     return;
   }
   if (pathname === "/notes") {

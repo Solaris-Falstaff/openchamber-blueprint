@@ -4584,9 +4584,35 @@ function handleNodePending(res: http.ServerResponse, id: string): void {
   sendJson(res, 200, { pending: pendingFor(loc.节?.会话).map(publicPending) });
 }
 
-function handleInbox(res: http.ServerResponse): void {
+function pendingDirectoryFilter(url: URL): string | null {
+  const raw = (url.searchParams.get('directory') ?? '').trim();
+  if (!raw) return null;
+  try { return path.resolve(raw); } catch { return raw; }
+}
+
+function sameDirectoryPath(a: string, b: string): boolean {
+  try {
+    const x = path.resolve(a);
+    const y = path.resolve(b);
+    return process.platform === 'win32' ? x.toLowerCase() === y.toLowerCase() : x === y;
+  } catch {
+    return a === b;
+  }
+}
+
+function locMatchesDirectoryFilter(loc: Loc, filterDir: string | null): boolean {
+  if (!filterDir) return true;
+  const nodeDir = publicDirectoryOf(loc.db, loc.编号);
+  return !!nodeDir && sameDirectoryPath(nodeDir, filterDir);
+}
+
+function handleInbox(res: http.ServerResponse, url: URL): void {
   const items: Array<Record<string, unknown>> = [];
+  const filterDir = pendingDirectoryFilter(url);
   for (const loc of activeLocations()) {
+    // ?directory= filters by the node's directory (state.nodes.directory);
+    // sessions not belonging to a known active node are never aggregated here.
+    if (!locMatchesDirectoryFilter(loc, filterDir)) continue;
     const sid = loc.节?.会话 ?? null;
     const nodeId = openchamberIdOf(loc.db, loc.编号);
     const nodeTitle = loc.节?.名字 ?? '';
@@ -5245,10 +5271,16 @@ async function handleToolPassNote(res: http.ServerResponse, req: http.IncomingMe
 // Receipts (kernel 收件)
 // ---------------------------------------------------------------------------
 
-function handleReceiptsList(res: http.ServerResponse): void {
+function handleReceiptsList(res: http.ServerResponse, url: URL): void {
   const items: Array<Record<string, unknown>> = [];
+  const filterDir = pendingDirectoryFilter(url);
   for (const { db } of rootsWithDb()) {
     for (const 件 of 待你的(db)) {
+      if (filterDir) {
+        const node = 节点Of(db, String(件?.节点 ?? ''));
+        const nodeDir = node ? publicDirectoryOf(db, node.编号) : null;
+        if (!nodeDir || !sameDirectoryPath(nodeDir, filterDir)) continue;
+      }
       const row = publicReceipt(db, 件);
       if (row) items.push(row);
     }
@@ -5466,7 +5498,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
 
   if (pathname === '/inbox') {
     if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /inbox`);
-    handleInbox(res);
+    handleInbox(res, url);
     return;
   }
 
@@ -5502,7 +5534,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
 
   if (pathname === '/receipts') {
     if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /receipts`);
-    handleReceiptsList(res);
+    handleReceiptsList(res, url);
     return;
   }
 

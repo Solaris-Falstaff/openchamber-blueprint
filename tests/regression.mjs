@@ -5453,6 +5453,141 @@ async function runStandalone() {
       return 'open invalid 400/404; open DSH added:true idempotent added:false no session created; /state fallback id node-<hash>-N0 stable, agent orchestrator, prompt from 节点文件, model null, hasRun true; endpoints 200; start clears session-<uuid> -> parent+node session (orchestrator, no invalid model) + 开场+开工, 类型 stays 普通, no openchamberId; receipt reply sends 用户回了; external delete auto-rebuilds on say';
     });
 
+    await runCase('16d', 'pending lists follow directory filter: GET /receipts?directory= and GET /inbox?directory= return only that project (no param/empty = global; unknown dir = empty); /state top-level inboxCount/receiptCount stay global', async () => {
+      await waitSseClient();
+      const dirA = path.join(tmpRoot, 'pendingFilterA');
+      const dirB = path.join(tmpRoot, 'pendingFilterB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      const nodeA = await createInDir('reg-待处理-A', dirA);
+      const nodeB = await createInDir('reg-待处理-B', dirB);
+      try {
+        const pushEvt = (type, data) => fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+        // Pending permissions/forms for A and B (inbox).
+        pushEvt('permission.asked', { id: 'per_16d_A', sessionID: nodeA.sessionId, action: 'bash', resources: ['echo A'] });
+        pushEvt('form.created', { form: { id: 'frm_16d_B', sessionID: nodeB.sessionId, title: 'B 表单', fields: [{ key: 'ok', type: 'boolean', title: '确认' }] } });
+        // Pending receipts for A (answer) and B (confirm) via turn-end assistant texts.
+        fakePush(nodeA.sessionId, 'A 要开始吗？');
+        fakePush(nodeB.sessionId, 'B 完成了。');
+        await waitFor('16d pending answer receipt for A', async () => {
+          const r = await invoke('GET', '/receipts');
+          expectStatus(r, 200, 'GET /receipts (16d wait A)');
+          return (r.json?.receipts ?? []).some((x) => x.nodeId === nodeA.id && x.kind === 'answer');
+        });
+        await waitFor('16d pending confirm receipt for B', async () => {
+          const r = await invoke('GET', '/receipts');
+          expectStatus(r, 200, 'GET /receipts (16d wait B)');
+          return (r.json?.receipts ?? []).some((x) => x.nodeId === nodeB.id && x.kind === 'confirm');
+        });
+        await waitFor('16d inbox permission for A', async () => {
+          const r = await invoke('GET', '/inbox');
+          expectStatus(r, 200, 'GET /inbox (16d wait A)');
+          return (r.json?.items ?? []).some((it) => it.nodeId === nodeA.id && it.kind === 'permission' && it.id === 'per_16d_A');
+        });
+        await waitFor('16d inbox form for B', async () => {
+          const r = await invoke('GET', '/inbox');
+          expectStatus(r, 200, 'GET /inbox (16d wait B)');
+          return (r.json?.items ?? []).some((it) => it.nodeId === nodeB.id && it.kind === 'form' && it.id === 'frm_16d_B');
+        });
+
+        // No parameter / empty directory param: existing global behavior.
+        const allReceiptsRes = await invoke('GET', '/receipts');
+        expectStatus(allReceiptsRes, 200, 'GET /receipts (global)');
+        const allReceipts = allReceiptsRes.json?.receipts ?? [];
+        expect(
+          allReceipts.some((x) => x.nodeId === nodeA.id) && allReceipts.some((x) => x.nodeId === nodeB.id),
+          `global /receipts should include both A and B: ${truncate(JSON.stringify(allReceipts))}`,
+        );
+        const emptyReceiptsRes = await invoke('GET', '/receipts?directory=');
+        expectStatus(emptyReceiptsRes, 200, 'GET /receipts?directory= (empty = global)');
+        expect(
+          (emptyReceiptsRes.json?.receipts ?? []).some((x) => x.nodeId === nodeA.id) &&
+            (emptyReceiptsRes.json?.receipts ?? []).some((x) => x.nodeId === nodeB.id),
+          `empty directory param should behave like global: ${truncate(JSON.stringify(emptyReceiptsRes.json?.receipts))}`,
+        );
+        const allInboxRes = await invoke('GET', '/inbox');
+        expectStatus(allInboxRes, 200, 'GET /inbox (global)');
+        const allInbox = allInboxRes.json?.items ?? [];
+        expect(
+          allInbox.some((it) => it.nodeId === nodeA.id && it.id === 'per_16d_A') &&
+            allInbox.some((it) => it.nodeId === nodeB.id && it.id === 'frm_16d_B'),
+          `global /inbox should include both A and B: ${truncate(JSON.stringify(allInbox))}`,
+        );
+
+        // Filtered A: only A's receipt + A's permission; no B items.
+        const recA = await invoke('GET', `/receipts?directory=${encodeURIComponent(dirA)}`);
+        expectStatus(recA, 200, 'GET /receipts?directory=A');
+        const recAList = recA.json?.receipts ?? [];
+        expect(
+          recAList.some((x) => x.nodeId === nodeA.id && x.kind === 'answer') &&
+            recAList.every((x) => x.nodeId === nodeA.id) &&
+            !recAList.some((x) => x.nodeId === nodeB.id),
+          `filtered /receipts A=${truncate(JSON.stringify(recAList))}`,
+        );
+        const inbA = await invoke('GET', `/inbox?directory=${encodeURIComponent(dirA)}`);
+        expectStatus(inbA, 200, 'GET /inbox?directory=A');
+        const inbAList = inbA.json?.items ?? [];
+        expect(
+          inbAList.some((it) => it.nodeId === nodeA.id && it.kind === 'permission' && it.id === 'per_16d_A') &&
+            inbAList.every((it) => it.nodeId === nodeA.id) &&
+            !inbAList.some((it) => it.nodeId === nodeB.id),
+          `filtered /inbox A=${truncate(JSON.stringify(inbAList))}`,
+        );
+
+        // Filtered B: only B's receipt + B's form; no A items.
+        const recB = await invoke('GET', `/receipts?directory=${encodeURIComponent(dirB)}`);
+        expectStatus(recB, 200, 'GET /receipts?directory=B');
+        const recBList = recB.json?.receipts ?? [];
+        expect(
+          recBList.some((x) => x.nodeId === nodeB.id && x.kind === 'confirm') &&
+            recBList.every((x) => x.nodeId === nodeB.id) &&
+            !recBList.some((x) => x.nodeId === nodeA.id),
+          `filtered /receipts B=${truncate(JSON.stringify(recBList))}`,
+        );
+        const inbB = await invoke('GET', `/inbox?directory=${encodeURIComponent(dirB)}`);
+        expectStatus(inbB, 200, 'GET /inbox?directory=B');
+        const inbBList = inbB.json?.items ?? [];
+        expect(
+          inbBList.some((it) => it.nodeId === nodeB.id && it.kind === 'form' && it.id === 'frm_16d_B') &&
+            inbBList.every((it) => it.nodeId === nodeB.id) &&
+            !inbBList.some((it) => it.nodeId === nodeA.id),
+          `filtered /inbox B=${truncate(JSON.stringify(inbBList))}`,
+        );
+
+        // Unknown directory: empty arrays (200), not an error.
+        const missingDir = path.join(tmpRoot, 'pendingFilterNoSuchDir');
+        const recNone = await invoke('GET', `/receipts?directory=${encodeURIComponent(missingDir)}`);
+        expectStatus(recNone, 200, 'GET /receipts?directory=<unknown>');
+        expect(Array.isArray(recNone.json?.receipts) && recNone.json.receipts.length === 0, `unknown dir receipts=${truncate(JSON.stringify(recNone.json))}`);
+        const inbNone = await invoke('GET', `/inbox?directory=${encodeURIComponent(missingDir)}`);
+        expectStatus(inbNone, 200, 'GET /inbox?directory=<unknown>');
+        expect(Array.isArray(inbNone.json?.items) && inbNone.json.items.length === 0, `unknown dir inbox=${truncate(JSON.stringify(inbNone.json))}`);
+
+        // /state top-level counts stay global; each filtered list matches the node's per-state counts.
+        const stateRes = await invoke('GET', '/state');
+        expectStatus(stateRes, 200, 'GET /state (16d)');
+        const stateNodes = stateRes.json?.nodes ?? [];
+        const sumInbox = stateNodes.reduce((sum, n) => sum + Number(n.pendingCount ?? 0), 0);
+        const sumReceipts = stateNodes.reduce((sum, n) => sum + Number(n.receiptCount ?? 0), 0);
+        expect(stateRes.json?.inboxCount === sumInbox, `/state inboxCount expected global ${sumInbox}, got ${stateRes.json?.inboxCount}`);
+        expect(stateRes.json?.receiptCount === sumReceipts, `/state receiptCount expected global ${sumReceipts}, got ${stateRes.json?.receiptCount}`);
+        const stA = stateNodes.find((n) => n.id === nodeA.id);
+        const stB = stateNodes.find((n) => n.id === nodeB.id);
+        expect(
+          recAList.length === Number(stA?.receiptCount ?? -1) && inbAList.length === Number(stA?.pendingCount ?? -1),
+          `filtered A counts vs state node: rec=${recAList.length} inb=${inbAList.length} state=${truncate(JSON.stringify(stA))}`,
+        );
+        expect(
+          recBList.length === Number(stB?.receiptCount ?? -1) && inbBList.length === Number(stB?.pendingCount ?? -1),
+          `filtered B counts vs state node: rec=${recBList.length} inb=${inbBList.length} state=${truncate(JSON.stringify(stB))}`,
+        );
+        return 'global /receipts & /inbox include A+B; empty directory param = global; ?directory=A returns only A receipt+permission; ?directory=B only B receipt+form; unknown dir -> 200 empty; /state top-level inboxCount/receiptCount remain global and match node sums';
+      } finally {
+        await removeNodePermanently(nodeA);
+        await removeNodePermanently(nodeB);
+      }
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();

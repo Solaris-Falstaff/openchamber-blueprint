@@ -1240,6 +1240,29 @@ select.bp-input { cursor: pointer; }
   white-space: nowrap;
 }
 
+/* Project badge on pending items when 「全部项目」 is selected (paper/ink tone). */
+.bp-project-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  max-width: 112px;
+  padding: 1px 5px;
+  border: 1px solid #d6d6d6;
+  border-radius: 2px;
+  background: #f7f7f7;
+  color: var(--ink-2, #626262);
+  font: 600 10px/1.35 var(--font-ui);
+  letter-spacing: 0.02em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bp-rail-main .bp-project-badge {
+  max-width: 82px;
+  font-size: 9.5px;
+  padding: 0 4px;
+}
+
 .bp-inbox-item .bp-pending-card {
   background: var(--bp-panel);
 }

@@ -465,7 +465,7 @@ const formDrafts = new Map<string, Record<string, unknown>>();
 let inboxCount = 0;
 let inboxItems: InboxEntry[] = [];
 let inboxSignature = '';
-let inboxLoading = false;
+let inboxRequestSeq = 0;
 
 // Node receipts (答/定) shown in the inbox modal's 「节点收件」 section + counted in the badge.
 let receiptCount = 0;
@@ -2063,8 +2063,10 @@ function selectProjectFilter(dir: string): void {
   projectFilter = dir;
   projectSelectSig = '';
   sidebarSignature = '';
+  clearPendingListsForFilterChange();
   if (currentState) applyState(currentState);
   else renderSidebar();
+  void loadInbox();
   if (dir) {
     void call('PATCH', '/projects', { directory: dir, touch: true })
       .then(() => loadProjects(true))
@@ -2355,6 +2357,8 @@ async function submitOpenProject(): Promise<void> {
       projectFilter = listed ? opened.directory : '';
       projectSelectSig = '';
       sidebarSignature = '';
+      clearPendingListsForFilterChange();
+      void loadInbox();
       openProjectBusy = false;
       openProjectModalEl.hidden = true;
       setOpenProjectError(null);
@@ -2387,7 +2391,11 @@ function askDeleteProject(project: BpProject): void {
       if (!(res.status >= 200 && res.status < 300)) {
         throw new Error(errText((res.json ?? {}) as ErrBody, res.status));
       }
-      if (projectFilter === dir) projectFilter = '';
+      if (projectFilter === dir) {
+        projectFilter = '';
+        clearPendingListsForFilterChange();
+        void loadInbox();
+      }
       await loadProjects(true);
       sidebarSignature = '';
       renderSidebar();
@@ -5979,10 +5987,65 @@ async function emptyTrash(): Promise<void> {
 // Inbox (GET /inbox, aggregated pendings across visible nodes)
 // ---------------------------------------------------------------------------
 
+function pendingQueryForDirectory(dir: string): string {
+  return dir ? `?directory=${encodeURIComponent(dir)}` : '';
+}
+
+function projectLabelForDirectory(dir: string | null | undefined): string {
+  const text = String(dir ?? '').trim();
+  if (!text) return '';
+  const project = (Array.isArray(projects) ? projects : []).find((item) => item.directory === text);
+  if (project) {
+    const label = (project.displayName || project.name || directoryBasename(project.directory)).trim();
+    if (label) return label;
+  }
+  return directoryBasename(text);
+}
+
+/** Project badge label for a node's pending item; only shown in 「全部项目」. */
+function projectBadgeForNodeId(nodeId: string | null | undefined): string {
+  if (projectFilter || !nodeId) return '';
+  const node = currentState?.nodes.find((item) => item.id === nodeId);
+  if (!node) return '';
+  const dir = node.directory ?? DEFAULT_DIR_FALLBACK;
+  return projectLabelForDirectory(dir);
+}
+
+function pendingTotalsForButton(): { inbox: number; receipts: number } {
+  if (!projectFilter) return { inbox: inboxCount, receipts: receiptCount };
+  let inbox = 0;
+  let receipts = 0;
+  for (const node of currentState?.nodes ?? []) {
+    if (node.directory !== projectFilter) continue;
+    inbox += Number(node.pendingCount ?? 0);
+    receipts += Number(node.receiptCount ?? 0);
+  }
+  return { inbox, receipts };
+}
+
 function updateInboxButton(): void {
   if (!inboxBtn) return;
-  setBtnLabel(inboxBtn, `收件箱 (${inboxCount + receiptCount})`);
-  inboxBtn.title = '打开收件箱（待处理的权限/表单与节点收件）';
+  const totals = pendingTotalsForButton();
+  setBtnLabel(inboxBtn, `收件箱 (${totals.inbox + totals.receipts})`);
+  inboxBtn.title = projectFilter ? '打开收件箱（当前项目的待处理权限/表单与节点收件）' : '打开收件箱（待处理的权限/表单与节点收件）';
+}
+
+/**
+ * Clears the pending lists when the project filter changes so entries from the
+ * previous selection are never shown while the freshly filtered request runs.
+ */
+function clearPendingListsForFilterChange(): void {
+  inboxItems = [];
+  receiptsList = [];
+  inboxSignature = '';
+  receiptsSignature = '';
+  railSignature = '';
+  detailReceiptsSignature = '';
+  renderInbox();
+  renderReceipts();
+  renderDetailReceiptsForSelected();
+  renderConfirmRail();
+  updateInboxButton();
 }
 
 function setInboxError(text: string | null): void {
@@ -6005,42 +6068,41 @@ function closeInbox(): void {
 }
 
 async function loadInbox(): Promise<void> {
-  if (inboxLoading) return;
-  inboxLoading = true;
-  try {
-    const [inboxResult, receiptsResult] = await Promise.allSettled([call('GET', '/inbox'), call('GET', '/receipts')]);
-    const modalOpen = !inboxModalEl.hidden;
-    // --- pending permissions / forms (also feeds the floating confirm rail)
-    let inboxOk = false;
-    if (inboxResult.status === 'rejected') {
-      if (modalOpen) setInboxError(`读取收件箱失败：${describeError(inboxResult.reason)}`);
-    } else {
-      const res = inboxResult.value;
-      if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.items)) {
-        inboxItems = res.json.items as InboxEntry[];
-        renderInbox();
-        inboxOk = true;
-      } else if (modalOpen) {
-        setInboxError(`读取收件箱失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
-      }
+  const seq = ++inboxRequestSeq;
+  const filterAtRequest = projectFilter;
+  const query = pendingQueryForDirectory(filterAtRequest);
+  const [inboxResult, receiptsResult] = await Promise.allSettled([call('GET', `/inbox${query}`), call('GET', `/receipts${query}`)]);
+  if (seq !== inboxRequestSeq || filterAtRequest !== projectFilter) return;
+  const modalOpen = !inboxModalEl.hidden;
+  // --- pending permissions / forms (also feeds the floating confirm rail)
+  let inboxOk = false;
+  if (inboxResult.status === 'rejected') {
+    if (modalOpen) setInboxError(`读取收件箱失败：${describeError(inboxResult.reason)}`);
+  } else {
+    const res = inboxResult.value;
+    if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.items)) {
+      inboxItems = res.json.items as InboxEntry[];
+      renderInbox();
+      inboxOk = true;
+    } else if (modalOpen) {
+      setInboxError(`读取收件箱失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
     }
-    // --- node receipts (答/定)
-    if (receiptsResult.status === 'rejected') {
-      if (modalOpen) setInboxError(`读取节点收件失败：${describeError(receiptsResult.reason)}`);
-    } else {
-      const res = receiptsResult.value;
-      if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.receipts)) {
-        receiptsList = res.json.receipts as BpReceipt[];
-        renderReceipts();
-        renderDetailReceiptsForSelected();
-      } else if (inboxOk && modalOpen) {
-        setInboxError(`读取节点收件失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
-      }
-    }
-    renderConfirmRail();
-  } finally {
-    inboxLoading = false;
   }
+  // --- node receipts (答/定)
+  if (receiptsResult.status === 'rejected') {
+    if (modalOpen) setInboxError(`读取节点收件失败：${describeError(receiptsResult.reason)}`);
+  } else {
+    const res = receiptsResult.value;
+    if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.receipts)) {
+      receiptsList = res.json.receipts as BpReceipt[];
+      renderReceipts();
+      renderDetailReceiptsForSelected();
+    } else if (inboxOk && modalOpen) {
+      setInboxError(`读取节点收件失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+    }
+  }
+  renderConfirmRail();
+  updateInboxButton();
 }
 
 // ---------------------------------------------------------------------------
@@ -6106,7 +6168,9 @@ function jumpToRailItem(item: RailItem): void {
     projectFilter = nodeDir;
     projectSelectSig = '';
     sidebarSignature = '';
+    clearPendingListsForFilterChange();
     if (currentState) applyState(currentState);
+    void loadInbox();
   }
   selectNode(nodeId);
   if ((node.pendingCount ?? 0) > 0) void refreshPending(nodeId);
@@ -6123,8 +6187,13 @@ function renderConfirmRail(): void {
   if (!railEl) return;
   positionConfirmRail();
   const all = currentRailItems();
+  const badgeOf = (item: RailItem): string => projectBadgeForNodeId(item.receipt?.nodeId ?? item.entry?.nodeId);
   const visible = all.filter((item) => !dismissedRail.has(item.key));
-  const sig = JSON.stringify([visible.map((item) => [item.key, item.label]), all.map((item) => item.key)]);
+  const sig = JSON.stringify([
+    projectFilter,
+    visible.map((item) => [item.key, item.label, badgeOf(item)]),
+    all.map((item) => item.key),
+  ]);
   if (sig === railSignature) return;
   railSignature = sig;
   if (visible.length === 0) {
@@ -6144,10 +6213,16 @@ function renderConfirmRail(): void {
     const box = span('bp-rail-box');
     box.setAttribute('aria-hidden', 'true');
     const main = button('', 'bp-rail-main');
+    const badgeText = badgeOf(item);
+    if (badgeText) {
+      const badge = span('bp-project-badge', badgeText);
+      badge.title = badgeText;
+      main.append(badge);
+    }
     const label = span('bp-rail-label', item.label);
     label.title = item.label;
     main.append(label, span('bp-rail-arrow', '→'));
-    main.title = `打开 ${item.label}`;
+    main.title = badgeText ? `${badgeText} · 打开 ${item.label}` : `打开 ${item.label}`;
     main.addEventListener('click', () => jumpToRailItem(item));
     const dismiss = button('×', 'bp-rail-x');
     dismiss.title = '忽略这条提醒（收件箱里仍在）';
@@ -6170,7 +6245,8 @@ function renderConfirmRail(): void {
  */
 function renderInbox(): void {
   if (!inboxListEl) return;
-  const signature = JSON.stringify(inboxItems);
+  const badges = inboxItems.map((entry) => projectBadgeForNodeId(entry.nodeId));
+  const signature = JSON.stringify([projectFilter, inboxItems, badges]);
   if (signature === inboxSignature) return;
   inboxSignature = signature;
   inboxListEl.replaceChildren();
@@ -6185,6 +6261,12 @@ function buildInboxEntry(entry: InboxEntry): HTMLElement {
   const row = div('bp-inbox-item');
   row.dataset.inboxNodeId = entry.nodeId;
   const head = div('bp-inbox-item-head');
+  const badgeText = projectBadgeForNodeId(entry.nodeId);
+  if (badgeText) {
+    const badge = span('bp-project-badge', badgeText);
+    badge.title = badgeText;
+    head.append(badge);
+  }
   const title = span('bp-inbox-item-title', entry.nodeTitle || entry.nodeId);
   title.title = entry.nodeTitle || entry.nodeId;
   head.append(title);
@@ -6214,7 +6296,8 @@ function receiptLabel(receipt: BpReceipt): string {
  */
 function renderReceipts(): void {
   if (!receiptsListEl) return;
-  const signature = JSON.stringify(receiptsList);
+  const badges = receiptsList.map((receipt) => projectBadgeForNodeId(receipt.nodeId));
+  const signature = JSON.stringify([projectFilter, receiptsList, badges]);
   if (signature === receiptsSignature) return;
   receiptsSignature = signature;
   if (receiptsTitleEl) receiptsTitleEl.textContent = `节点收件（${receiptsList.length}）`;
@@ -6223,12 +6306,14 @@ function renderReceipts(): void {
     receiptsListEl.append(div('bp-inbox-empty', '没有待收件的节点消息'));
     return;
   }
-  for (const receipt of receiptsList) receiptsListEl.append(buildReceiptItem(receipt));
+  const showBadge = projectFilter === '';
+  for (const receipt of receiptsList) receiptsListEl.append(buildReceiptItem(receipt, setInboxError, showBadge));
 }
 
 function buildReceiptItem(
   receipt: BpReceipt,
   onError: (text: string | null) => void = setInboxError,
+  showProjectBadge = false,
 ): HTMLElement {
   const row = div('bp-receipt-item');
   row.dataset.receiptId = receipt.id;
@@ -6237,6 +6322,12 @@ function buildReceiptItem(
   const label = receiptLabel(receipt);
   const tag = span('bp-receipt-tag', receipt.kind === 'answer' ? '答' : '定');
   tag.title = receipt.kind === 'answer' ? '它在问你，等你回复' : '它在等你知晓/确认';
+  const badgeText = showProjectBadge ? projectBadgeForNodeId(receipt.nodeId) : '';
+  if (badgeText) {
+    const badge = span('bp-project-badge', badgeText);
+    badge.title = badgeText;
+    head.append(badge);
+  }
   const title = span('bp-inbox-item-title', label);
   title.title = label;
   head.append(tag, title);
@@ -6422,13 +6513,16 @@ function renderDetailReceiptsForSelected(): void {
 async function refreshReceipts(): Promise<void> {
   if (receiptsLoading) return;
   receiptsLoading = true;
+  const filterAtRequest = projectFilter;
   try {
-    const res = await call('GET', '/receipts');
+    const res = await call('GET', `/receipts${pendingQueryForDirectory(filterAtRequest)}`);
+    if (filterAtRequest !== projectFilter) return;
     if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.receipts)) {
       receiptsList = res.json.receipts as BpReceipt[];
       renderReceipts();
       renderDetailReceiptsForSelected();
       renderConfirmRail();
+      updateInboxButton();
     }
   } catch {
     /* transient; next tick retries */
