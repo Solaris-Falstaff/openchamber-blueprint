@@ -266,6 +266,9 @@ async function fetchActiveSessions() {
 }
 const MODELS_TTL_MS = 30000;
 let modelsCache = null;
+const EMPTY_CATALOG_RETRIES = 5;
+const EMPTY_CATALOG_RETRY_MS = 300;
+const waitForEmptyCatalogRetry = () => new Promise((resolve) => setTimeout(resolve, EMPTY_CATALOG_RETRY_MS));
 const BLOCKED_VARIANTS = {
   hundsun_ai: ["medium"]
 };
@@ -291,13 +294,9 @@ function normalizeVariants(value) {
   }
   return out;
 }
-async function fetchModels(directory, force = false) {
-  const now = Date.now();
-  if (!force && modelsCache && modelsCache.directory === directory && now - modelsCache.at < MODELS_TTL_MS) {
-    return modelsCache.models;
-  }
-  const query = new URLSearchParams({ "location[directory]": directory });
-  const response = await ocRequest("GET", `/api/model?${query.toString()}`);
+async function fetchModelsOnce(directory) {
+  const endpoint = directory === null ? "/api/model" : `/api/model?${new URLSearchParams({ "location[directory]": directory }).toString()}`;
+  const response = await ocRequest("GET", endpoint);
   const data = response?.data ?? response;
   if (!Array.isArray(data)) {
     throw new OcError("opencode-bad-response", 502, `OpenCode 模型列表返回格式异常: ${JSON.stringify(response).slice(0, 300)}`);
@@ -316,8 +315,23 @@ async function fetchModels(directory, force = false) {
     const name = typeof record.name === "string" && record.name ? record.name : id;
     models.push({ providerID, id, name, variants: filterBlockedVariants(providerID, normalizeVariants(record.variants)) });
   }
+  return models;
+}
+async function fetchModels(directory, force = false) {
+  const now = Date.now();
+  if (!force && modelsCache && modelsCache.directory === directory && now - modelsCache.at < MODELS_TTL_MS) {
+    return modelsCache.models;
+  }
+  let models = await fetchModelsOnce(directory);
+  for (let attempt = 0;models.length === 0 && attempt < EMPTY_CATALOG_RETRIES; attempt += 1) {
+    await waitForEmptyCatalogRetry();
+    models = await fetchModelsOnce(directory);
+  }
+  if (models.length === 0) {
+    models = await fetchModelsOnce(null);
+  }
   if (models.length > 0) {
-    modelsCache = { at: now, directory, models };
+    modelsCache = { at: Date.now(), directory, models };
   } else if (modelsCache && modelsCache.directory === directory) {
     modelsCache = null;
   }
@@ -357,13 +371,9 @@ const INTERNAL_AGENTS = ["compaction", "title", "summary", "openchamber-private-
 function isInternalAgent(id) {
   return INTERNAL_AGENTS.includes(id);
 }
-async function fetchAgents(directory, force = false) {
-  const now = Date.now();
-  if (!force && agentsCache && agentsCache.directory === directory && now - agentsCache.at < AGENTS_TTL_MS) {
-    return agentsCache.agents;
-  }
-  const query = new URLSearchParams({ "location[directory]": directory });
-  const response = await ocRequest("GET", `/api/agent?${query.toString()}`);
+async function fetchAgentsOnce(directory) {
+  const endpoint = directory === null ? "/api/agent" : `/api/agent?${new URLSearchParams({ "location[directory]": directory }).toString()}`;
+  const response = await ocRequest("GET", endpoint);
   const data = response?.data ?? response;
   if (!Array.isArray(data)) {
     throw new OcError("opencode-bad-response", 502, `OpenCode agent 列表返回格式异常: ${JSON.stringify(response).slice(0, 300)}`);
@@ -379,8 +389,23 @@ async function fetchAgents(directory, force = false) {
     const name = typeof record.name === "string" && record.name ? record.name : id;
     agents.push({ id, name });
   }
+  return agents;
+}
+async function fetchAgents(directory, force = false) {
+  const now = Date.now();
+  if (!force && agentsCache && agentsCache.directory === directory && now - agentsCache.at < AGENTS_TTL_MS) {
+    return agentsCache.agents;
+  }
+  let agents = await fetchAgentsOnce(directory);
+  for (let attempt = 0;agents.length === 0 && attempt < EMPTY_CATALOG_RETRIES; attempt += 1) {
+    await waitForEmptyCatalogRetry();
+    agents = await fetchAgentsOnce(directory);
+  }
+  if (agents.length === 0) {
+    agents = await fetchAgentsOnce(null);
+  }
   if (agents.length > 0) {
-    agentsCache = { at: now, directory, agents };
+    agentsCache = { at: Date.now(), directory, agents };
   } else if (agentsCache && agentsCache.directory === directory) {
     agentsCache = null;
   }

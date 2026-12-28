@@ -258,6 +258,9 @@ const FAKE_AGENTS = [
   { id: 'build', name: 'Build', mode: 'primary', hidden: false },
   { id: 'plan', name: 'Plan', mode: 'primary', hidden: false },
   { id: 'explorer', name: 'explorer', mode: 'subagent', hidden: false },
+  { id: 'oracle', name: 'oracle', mode: 'subagent', hidden: false },
+  { id: 'designer', name: 'designer', mode: 'subagent', hidden: false },
+  { id: 'fixer', name: 'fixer', mode: 'subagent', hidden: false },
   // internal plumbing agents: must never appear in GET /agents nor be accepted
   { id: 'compaction', name: 'Compaction', mode: 'primary', hidden: true },
   { id: 'title', name: 'Title', mode: 'primary', hidden: true },
@@ -290,9 +293,22 @@ function startFakeOpencode() {
    *  - opDelayMs adds an artificial delay to every prompt/interrupt (concurrency checks);
    *  - sessionDeleteDelayMs delays DELETE /api/session/{sid}.
    *  - agentEmptyResponses > 0 makes the next N GET /api/agent calls return { data: [] } (cold directory).
+   *  - agentEmptyByDirectory[dir] > 0 makes that directory's next N GET /api/agent calls return { data: [] };
+   *  - modelEmptyResponses / modelEmptyByDirectory do the same for GET /api/model.
    *  - messageStatus != 0 makes GET /api/session/{sid}/message fail (empty turn-end / unreadable transcript).
    */
-  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0, opDelayMs: 0, agentEmptyResponses: 0, messageStatus: 0, failSessions: new Set() };
+  const faults = {
+    promptStatus: 0,
+    promptBody: null,
+    sessionDeleteDelayMs: 0,
+    opDelayMs: 0,
+    agentEmptyResponses: 0,
+    agentEmptyByDirectory: {},
+    modelEmptyResponses: 0,
+    modelEmptyByDirectory: {},
+    messageStatus: 0,
+    failSessions: new Set(),
+  };
   const exposed = { sessions, active, counters, sseClients, models: FAKE_MODELS, agents: FAKE_AGENTS, faults };
   /** Pushes one `data: {json}` SSE frame to every subscriber (blueprint service). */
   exposed.pushEvent = (event) => {
@@ -354,11 +370,25 @@ function startFakeOpencode() {
     if (method === 'GET' && pathname === '/api/model') {
       const directory = url.searchParams.get('location[directory]') ?? '';
       counters.modelListRequests.push({ directory });
+      const perDirRemaining = Number(faults.modelEmptyByDirectory[directory] ?? 0);
+      if (perDirRemaining > 0) {
+        faults.modelEmptyByDirectory[directory] = perDirRemaining - 1;
+        return send(200, { location: { directory }, data: [] });
+      }
+      if (faults.modelEmptyResponses > 0) {
+        faults.modelEmptyResponses -= 1;
+        return send(200, { location: { directory }, data: [] });
+      }
       return send(200, { location: { directory }, data: FAKE_MODELS });
     }
     if (method === 'GET' && pathname === '/api/agent') {
       const directory = url.searchParams.get('location[directory]') ?? '';
       counters.agentListRequests.push({ directory });
+      const perDirRemaining = Number(faults.agentEmptyByDirectory[directory] ?? 0);
+      if (perDirRemaining > 0) {
+        faults.agentEmptyByDirectory[directory] = perDirRemaining - 1;
+        return send(200, { location: { directory }, data: [] });
+      }
       if (faults.agentEmptyResponses > 0) {
         faults.agentEmptyResponses -= 1;
         return send(200, { location: { directory }, data: [] });
@@ -3730,22 +3760,58 @@ async function runStandalone() {
       }
     });
 
-    await runCase('14g', 'fetchAgents: empty /api/agent result is not cached (cold directory retry refetches)', async () => {
+    await runCase('14g', 'fetchAgents: empty /api/agent is retried in-request (cold directory); still-empty result is not cached (next request refetches)', async () => {
       const coldDir = path.join(tmpRoot, 'agentsColdDir');
       fs.mkdirSync(coldDir, { recursive: true });
       const reqBefore = fakeOc.counters.agentListRequests.length;
       fakeOc.faults.agentEmptyResponses = 1;
       try {
+        // Phase 1: one empty response then the retry inside the same request succeeds.
         const first = await invoke('GET', `/agents?directory=${encodeURIComponent(coldDir)}`);
-        expectStatus(first, 200, 'GET /agents (cold empty)');
-        expect(Array.isArray(first.json?.agents) && first.json.agents.length === 0, `first /agents expected [], got ${truncate(JSON.stringify(first.json))}`);
+        expectStatus(first, 200, 'GET /agents (cold empty then retry)');
+        const ids = (first.json?.agents ?? []).map((a) => a.id);
+        expect(ids.length === FAKE_AGENTS.length - 4 && ids.includes('orchestrator'), `first /agents expected retried full list, got ${truncate(JSON.stringify(ids))}`);
+        const upstream1 = fakeOc.counters.agentListRequests.length - reqBefore;
+        expect(upstream1 === 2, `expected 2 upstream /api/agent calls (empty then retry), got ${upstream1}`);
+        expect(
+          fakeOc.counters.agentListRequests.slice(reqBefore).every((r) => r.directory === coldDir),
+          `retry calls should carry directory: ${truncate(JSON.stringify(fakeOc.counters.agentListRequests.slice(reqBefore)))}`,
+        );
+        // A non-empty list is cached: another GET /agents does not hit upstream again.
         const second = await invoke('GET', `/agents?directory=${encodeURIComponent(coldDir)}`);
-        expectStatus(second, 200, 'GET /agents (retry)');
-        const ids = (second.json?.agents ?? []).map((a) => a.id);
-        expect(ids.length === FAKE_AGENTS.length - 4 && ids.includes('orchestrator'), `second /agents expected full list, got ${truncate(JSON.stringify(ids))}`);
-        const upstream = fakeOc.counters.agentListRequests.length - reqBefore;
-        expect(upstream === 2, `expected 2 upstream /api/agent calls (empty result not cached), got ${upstream}`);
-        return `first=[] then ${ids.length} agents with 2 upstream calls (empty result not cached)`;
+        expectStatus(second, 200, 'GET /agents (cached)');
+        expect((second.json?.agents ?? []).length === FAKE_AGENTS.length - 4, `second /agents expected full list, got ${truncate(JSON.stringify(second.json))}`);
+        expect(fakeOc.counters.agentListRequests.length - reqBefore === 2, `non-empty agent list should be cached, got +${fakeOc.counters.agentListRequests.length - reqBefore}`);
+      } finally {
+        fakeOc.faults.agentEmptyResponses = 0;
+      }
+
+      // Phase 2: the location query stays empty through all retries and the global fallback -> [] returned, not cached.
+      const coldDir2 = path.join(tmpRoot, 'agentsColdAlwaysEmpty');
+      fs.mkdirSync(coldDir2, { recursive: true });
+      const reqBefore2 = fakeOc.counters.agentListRequests.length;
+      // 1 initial + 5 retries (with location) + 1 global fallback (no location) = 7 empty calls.
+      fakeOc.faults.agentEmptyResponses = 7;
+      try {
+        const emptyRes = await invoke('GET', `/agents?directory=${encodeURIComponent(coldDir2)}`);
+        expectStatus(emptyRes, 200, 'GET /agents (still empty after retries + fallback)');
+        expect(Array.isArray(emptyRes.json?.agents) && emptyRes.json.agents.length === 0, `persistent empty /agents expected [], got ${truncate(JSON.stringify(emptyRes.json))}`);
+        const upstreamEmpty = fakeOc.counters.agentListRequests.length - reqBefore2;
+        expect(upstreamEmpty === 7, `expected 7 upstream /api/agent calls (6 with location + 1 global fallback), got ${upstreamEmpty}`);
+        const calls = fakeOc.counters.agentListRequests.slice(reqBefore2);
+        expect(
+          calls.slice(0, 6).every((r) => r.directory === coldDir2) && calls[6]?.directory === '',
+          `empty call sequence should be 6 location + 1 global fallback: ${truncate(JSON.stringify(calls))}`,
+        );
+        const retry = await invoke('GET', `/agents?directory=${encodeURIComponent(coldDir2)}`);
+        expectStatus(retry, 200, 'GET /agents after persistent empty');
+        const ids2 = (retry.json?.agents ?? []).map((a) => a.id);
+        expect(ids2.length === FAKE_AGENTS.length - 4 && ids2.includes('orchestrator'), `retry after persistent empty expected full list, got ${truncate(JSON.stringify(ids2))}`);
+        expect(
+          fakeOc.counters.agentListRequests.length - reqBefore2 === 8,
+          `empty result must not be cached (expected 7 + 1 upstream, got ${fakeOc.counters.agentListRequests.length - reqBefore2})`,
+        );
+        return `empty then retry success (2 calls, cached); persistent empty: 6 location + 1 global fallback -> [], not cached (next request refetches)`;
       } finally {
         fakeOc.faults.agentEmptyResponses = 0;
       }
@@ -4629,6 +4695,121 @@ async function runStandalone() {
         return 'attach B(N2) under A(N1): 上一层/连线/挪节点/分工表/结构变了 ok; detach to root ok; missing/cross-dir/self/descendant/bad-type 400; parentId+title+description combined ok; same parentId no-op';
       } finally {
         for (const node of [g, f, other, c, b, a]) await removeNodePermanently(node);
+      }
+    });
+
+    await runCase('15i', 'cold directory agents: 2 empty /api/agent?location[...] then list are retried in-request (7 agents); first POST /nodes there succeeds 201; persistent empty falls back to global /api/agent', async () => {
+      await waitSseClient();
+      const freshDir = path.join(tmpRoot, 'coldAgentsRetryDir');
+      fs.mkdirSync(freshDir, { recursive: true });
+      let created = null;
+      const expectFullAgents = (list, label) => {
+        const ids = (list ?? []).map((a) => a.id);
+        expect(ids.length === 7, `${label}: expected 7 agents, got ${truncate(JSON.stringify(ids))}`);
+        for (const keep of ['orchestrator', 'build', 'plan', 'explorer', 'oracle', 'designer', 'fixer']) {
+          expect(ids.includes(keep), `${label}: missing ${keep}: ${truncate(JSON.stringify(ids))}`);
+        }
+        for (const internal of ['compaction', 'title', 'summary', 'openchamber-private-review']) {
+          expect(!ids.includes(internal), `${label}: internal ${internal} leaked`);
+        }
+        return ids;
+      };
+      try {
+        // 1) Two empty location responses, then the third returns the list.
+        fakeOc.faults.agentEmptyByDirectory[freshDir] = 2;
+        const reqBefore = fakeOc.counters.agentListRequests.length;
+        try {
+          const res = await invoke('GET', `/agents?directory=${encodeURIComponent(freshDir)}`);
+          expectStatus(res, 200, 'GET /agents (cold dir: 2 empty then list)');
+          expectFullAgents(res.json?.agents, 'cold retry /agents');
+          const calls = fakeOc.counters.agentListRequests.slice(reqBefore);
+          expect(calls.length === 3, `expected 3 /api/agent calls (2 empty + success), got ${calls.length}`);
+          expect(calls.every((c) => c.directory === freshDir), `all retry calls should use directory: ${truncate(JSON.stringify(calls))}`);
+        } finally {
+          delete fakeOc.faults.agentEmptyByDirectory[freshDir];
+        }
+
+        // 2) First POST /nodes in another cold directory with orchestrator succeeds 201 on the first try
+        //    (the agent lookup itself retries the 2 empty location responses and gets the list).
+        const createDir = path.join(tmpRoot, 'coldAgentsCreateDir');
+        fs.mkdirSync(createDir, { recursive: true });
+        fakeOc.faults.agentEmptyByDirectory[createDir] = 2;
+        const agentsBeforeCreate = fakeOc.counters.agentListRequests.length;
+        let create;
+        try {
+          create = await invoke('POST', '/nodes', {
+            json: { title: 'reg-冷目录首建', prompt: '只回复一个词：pong。', directory: createDir, agent: 'orchestrator' },
+          });
+        } finally {
+          delete fakeOc.faults.agentEmptyByDirectory[createDir];
+        }
+        expectStatus(create, 201, 'POST /nodes first try in cold dir');
+        created = create.json?.node;
+        expect(created?.agent === 'orchestrator' && typeof created.id === 'string' && typeof created.sessionId === 'string', `created node=${truncate(JSON.stringify(created))}`);
+        const createCalls = fakeOc.counters.agentListRequests.slice(agentsBeforeCreate);
+        expect(createCalls.length === 3, `POST /nodes expected 3 /api/agent calls (2 empty + success), got ${createCalls.length}`);
+        expect(createCalls.every((c) => c.directory === createDir), `POST agent retry calls should use directory: ${truncate(JSON.stringify(createCalls))}`);
+        expect(fakeOc.sessions.has(created.sessionId), 'POST /nodes should create an OpenCode session');
+
+        // 3) Location stays empty through retries -> fall back to global /api/agent (no location).
+        const fallbackDir = path.join(tmpRoot, 'coldAgentsFallbackDir');
+        fs.mkdirSync(fallbackDir, { recursive: true });
+        fakeOc.faults.agentEmptyByDirectory[fallbackDir] = 1000;
+        const beforeFallback = fakeOc.counters.agentListRequests.length;
+        try {
+          const res = await invoke('GET', `/agents?directory=${encodeURIComponent(fallbackDir)}`);
+          expectStatus(res, 200, 'GET /agents (cold dir fallback to global)');
+          expectFullAgents(res.json?.agents, 'fallback /agents');
+          const calls = fakeOc.counters.agentListRequests.slice(beforeFallback);
+          expect(calls.length === 7, `expected 6 location retries + 1 global fallback, got ${calls.length}`);
+          expect(
+            calls.slice(0, 6).every((c) => c.directory === fallbackDir) && calls[6]?.directory === '',
+            `fallback call sequence=${truncate(JSON.stringify(calls))}`,
+          );
+        } finally {
+          delete fakeOc.faults.agentEmptyByDirectory[fallbackDir];
+        }
+        return `2 empty then 7 agents (3 upstream calls); first POST /nodes 201 (cached); persistent empty -> 6 location retries + 1 global /api/agent fallback`;
+      } finally {
+        if (created) await removeNodePermanently(created);
+      }
+    });
+
+    await runCase('15j', 'cold directory models: empty /api/model?location[...] is retried in-request; persistent empty falls back to global /api/model', async () => {
+      const retryDir = path.join(tmpRoot, 'coldModelsRetryDir');
+      fs.mkdirSync(retryDir, { recursive: true });
+      fakeOc.faults.modelEmptyByDirectory[retryDir] = 2;
+      const before = fakeOc.counters.modelListRequests.length;
+      try {
+        const res = await invoke('GET', `/models?directory=${encodeURIComponent(retryDir)}`);
+        expectStatus(res, 200, 'GET /models (2 empty then list)');
+        const list = res.json?.models;
+        expect(Array.isArray(list) && list.length > 0 && list.some((m) => m.providerID === 'fake-provider' && m.id === 'fake-alpha'), `models=${truncate(JSON.stringify(list))}`);
+        const calls = fakeOc.counters.modelListRequests.slice(before);
+        expect(calls.length === 3, `expected 3 /api/model calls (2 empty + success), got ${calls.length}`);
+        expect(calls.every((c) => c.directory === retryDir), `model retry calls should use directory: ${truncate(JSON.stringify(calls))}`);
+      } finally {
+        delete fakeOc.faults.modelEmptyByDirectory[retryDir];
+      }
+
+      const fallbackDir = path.join(tmpRoot, 'coldModelsFallbackDir');
+      fs.mkdirSync(fallbackDir, { recursive: true });
+      fakeOc.faults.modelEmptyByDirectory[fallbackDir] = 1000;
+      const before2 = fakeOc.counters.modelListRequests.length;
+      try {
+        const res = await invoke('GET', `/models?directory=${encodeURIComponent(fallbackDir)}`);
+        expectStatus(res, 200, 'GET /models (cold dir fallback to global)');
+        const list = res.json?.models;
+        expect(Array.isArray(list) && list.length > 0 && list.some((m) => m.providerID === 'fake-provider' && m.id === 'fake-alpha'), `fallback models=${truncate(JSON.stringify(list))}`);
+        const calls = fakeOc.counters.modelListRequests.slice(before2);
+        expect(calls.length === 7, `expected 6 location retries + 1 global fallback, got ${calls.length}`);
+        expect(
+          calls.slice(0, 6).every((c) => c.directory === fallbackDir) && calls[6]?.directory === '',
+          `model fallback call sequence=${truncate(JSON.stringify(calls))}`,
+        );
+        return `2 empty then models (3 calls); persistent empty -> 6 location retries + 1 global /api/model fallback`;
+      } finally {
+        delete fakeOc.faults.modelEmptyByDirectory[fallbackDir];
       }
     });
 

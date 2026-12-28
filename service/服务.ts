@@ -437,6 +437,14 @@ async function fetchActiveSessions(): Promise<Set<string>> {
 const MODELS_TTL_MS = 30_000;
 let modelsCache: { at: number; directory: string; models: ModelInfo[] } | null = null;
 
+// Catalogue endpoints can answer with an empty list while a never-opened project
+// directory is still warming up in OpenCode. Retry a few times before giving up,
+// then fall back to the global catalogue (request without location).
+const EMPTY_CATALOG_RETRIES = 5;
+const EMPTY_CATALOG_RETRY_MS = 300;
+const waitForEmptyCatalogRetry = (): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, EMPTY_CATALOG_RETRY_MS));
+
 /**
  * Variants a provider lists in `GET /api/model` but its gateway rejects at
  * inference time. Known case: hundsun_ai lists `medium`, yet its gateway
@@ -469,13 +477,11 @@ function normalizeVariants(value: unknown): Array<{ id: string }> {
   return out;
 }
 
-async function fetchModels(directory: string, force = false): Promise<ModelInfo[]> {
-  const now = Date.now();
-  if (!force && modelsCache && modelsCache.directory === directory && now - modelsCache.at < MODELS_TTL_MS) {
-    return modelsCache.models;
-  }
-  const query = new URLSearchParams({ 'location[directory]': directory });
-  const response = await ocRequest('GET', `/api/model?${query.toString()}`);
+async function fetchModelsOnce(directory: string | null): Promise<ModelInfo[]> {
+  const endpoint = directory === null
+    ? '/api/model'
+    : `/api/model?${new URLSearchParams({ 'location[directory]': directory }).toString()}`;
+  const response = await ocRequest('GET', endpoint);
   const data = (response as { data?: unknown } | null)?.data ?? response;
   if (!Array.isArray(data)) {
     throw new OcError('opencode-bad-response', 502, `OpenCode 模型列表返回格式异常: ${JSON.stringify(response).slice(0, 300)}`);
@@ -491,9 +497,26 @@ async function fetchModels(directory: string, force = false): Promise<ModelInfo[
     const name = typeof record.name === 'string' && record.name ? record.name : id;
     models.push({ providerID, id, name, variants: filterBlockedVariants(providerID, normalizeVariants(record.variants)) });
   }
-  // Like agents: a cold directory can answer with an empty list once; never cache that.
+  return models;
+}
+
+async function fetchModels(directory: string, force = false): Promise<ModelInfo[]> {
+  const now = Date.now();
+  if (!force && modelsCache && modelsCache.directory === directory && now - modelsCache.at < MODELS_TTL_MS) {
+    return modelsCache.models;
+  }
+  let models = await fetchModelsOnce(directory);
+  for (let attempt = 0; models.length === 0 && attempt < EMPTY_CATALOG_RETRIES; attempt += 1) {
+    await waitForEmptyCatalogRetry();
+    models = await fetchModelsOnce(directory);
+  }
+  if (models.length === 0) {
+    // Cold directory still not ready: fall back to the global catalogue (without location).
+    models = await fetchModelsOnce(null);
+  }
+  // Like agents: an empty result (still empty after retries+fallback) is never cached.
   if (models.length > 0) {
-    modelsCache = { at: now, directory, models };
+    modelsCache = { at: Date.now(), directory, models };
   } else if (modelsCache && modelsCache.directory === directory) {
     modelsCache = null;
   }
@@ -554,13 +577,11 @@ function isInternalAgent(id: string): boolean {
   return INTERNAL_AGENTS.includes(id);
 }
 
-async function fetchAgents(directory: string, force = false): Promise<AgentInfo[]> {
-  const now = Date.now();
-  if (!force && agentsCache && agentsCache.directory === directory && now - agentsCache.at < AGENTS_TTL_MS) {
-    return agentsCache.agents;
-  }
-  const query = new URLSearchParams({ 'location[directory]': directory });
-  const response = await ocRequest('GET', `/api/agent?${query.toString()}`);
+async function fetchAgentsOnce(directory: string | null): Promise<AgentInfo[]> {
+  const endpoint = directory === null
+    ? '/api/agent'
+    : `/api/agent?${new URLSearchParams({ 'location[directory]': directory }).toString()}`;
+  const response = await ocRequest('GET', endpoint);
   const data = (response as { data?: unknown } | null)?.data ?? response;
   if (!Array.isArray(data)) {
     throw new OcError('opencode-bad-response', 502, `OpenCode agent 列表返回格式异常: ${JSON.stringify(response).slice(0, 300)}`);
@@ -574,12 +595,30 @@ async function fetchAgents(directory: string, force = false): Promise<AgentInfo[
     const name = typeof record.name === 'string' && record.name ? record.name : id;
     agents.push({ id, name });
   }
-  // An empty result can come from a cold directory (`/api/agent` returns []
-  // the first time a never-opened project directory is queried): never cache
-  // it, so the next request fetches again instead of serving "no agents" for
-  // the whole TTL.
+  return agents;
+}
+
+async function fetchAgents(directory: string, force = false): Promise<AgentInfo[]> {
+  const now = Date.now();
+  if (!force && agentsCache && agentsCache.directory === directory && now - agentsCache.at < AGENTS_TTL_MS) {
+    return agentsCache.agents;
+  }
+  let agents = await fetchAgentsOnce(directory);
+  // A never-opened project directory can answer [] for the first few /api/agent
+  // requests while OpenCode warms it up. Retry briefly in-request instead of
+  // failing validation (POST /nodes used to return 400 invalid-agent).
+  for (let attempt = 0; agents.length === 0 && attempt < EMPTY_CATALOG_RETRIES; attempt += 1) {
+    await waitForEmptyCatalogRetry();
+    agents = await fetchAgentsOnce(directory);
+  }
+  if (agents.length === 0) {
+    // Still empty: fall back to the global catalogue (request without location).
+    agents = await fetchAgentsOnce(null);
+  }
+  // An empty result (still empty after retries + fallback) is never cached, so
+  // the next request fetches again instead of serving "no agents" for the TTL.
   if (agents.length > 0) {
-    agentsCache = { at: now, directory, agents };
+    agentsCache = { at: Date.now(), directory, agents };
   } else if (agentsCache && agentsCache.directory === directory) {
     agentsCache = null;
   }
