@@ -290,8 +290,9 @@ function startFakeOpencode() {
    *  - opDelayMs adds an artificial delay to every prompt/interrupt (concurrency checks);
    *  - sessionDeleteDelayMs delays DELETE /api/session/{sid}.
    *  - agentEmptyResponses > 0 makes the next N GET /api/agent calls return { data: [] } (cold directory).
+   *  - messageStatus != 0 makes GET /api/session/{sid}/message fail (empty turn-end / unreadable transcript).
    */
-  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0, opDelayMs: 0, agentEmptyResponses: 0, failSessions: new Set() };
+  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0, opDelayMs: 0, agentEmptyResponses: 0, messageStatus: 0, failSessions: new Set() };
   const exposed = { sessions, active, counters, sseClients, models: FAKE_MODELS, agents: FAKE_AGENTS, faults };
   /** Pushes one `data: {json}` SSE frame to every subscriber (blueprint service). */
   exposed.pushEvent = (event) => {
@@ -416,6 +417,9 @@ function startFakeOpencode() {
         return send(200, { ok: true });
       }
       if (method === 'GET' && rest === 'message') {
+        if (faults.messageStatus) {
+          return send(faults.messageStatus, { error: 'fake-message-failed', message: 'simulated message read failure' });
+        }
         return send(200, { data: session.messages });
       }
       // POST /api/session/{sid}/permission/{requestID}/reply  body { decision: 'once'|'always'|'reject', message? } -> 204
@@ -4345,6 +4349,186 @@ async function runStandalone() {
         await removeNodePermanently(child);
         await removeNodePermanently(parent);
       }
+    });
+
+    await runCase('15d', 'turn-end: empty assistant text keeps an existing pending receipt (no silent close); a new non-empty turn still replaces it', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'turnEndDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const node = await createInDir('reg-空轮保收件', dir);
+      const sid = node.sessionId;
+      const pushEvt = (type, data) =>
+        fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+      const pendingOfNode = async () => {
+        const r = await invoke('GET', '/receipts');
+        expectStatus(r, 200, 'GET /receipts (15d)');
+        return (r.json?.receipts ?? []).filter((x) => x.nodeId === node.id);
+      };
+      try {
+        // Normal turn -> first pending receipt.
+        fakePush(sid, '第一轮：做完了。');
+        const first = await waitFor('first confirm receipt', async () => {
+          const list = await pendingOfNode();
+          return list.length === 1 && list[0].kind === 'confirm' && list[0].text === '第一轮：做完了。' ? list[0] : null;
+        });
+        const closedBefore = Number(kernelGet(dir, `SELECT COUNT(*) AS n FROM "事件" WHERE "种类" = '回收件'`)?.n || 0);
+        expect(closedBefore === 0, `unexpected 回收件 before empty turn: ${closedBefore}`);
+
+        // A repeated turn-end while /message is unreadable -> fetchLastAssistantText returns ''.
+        // It must NOT close the pending receipt or record a fresh empty turn.
+        fakeOc.faults.messageStatus = 500;
+        pushEvt('session.execution.started', { sessionID: sid });
+        pushEvt('session.execution.succeeded', { sessionID: sid });
+        await sleep(400);
+        fakeOc.faults.messageStatus = 0;
+        const still = await pendingOfNode();
+        expect(
+          still.length === 1 && still[0].id === first.id && still[0].kind === 'confirm' && still[0].text === '第一轮：做完了。',
+          `pending receipt lost/changed after empty turn-end: ${truncate(JSON.stringify(still))}`,
+        );
+        const closedAfterEmpty = Number(kernelGet(dir, `SELECT COUNT(*) AS n FROM "事件" WHERE "种类" = '回收件'`)?.n || 0);
+        expect(closedAfterEmpty === 0, `empty turn-end closed receipts (${closedAfterEmpty} 回收件 events)`);
+        const stEmpty = await invoke('GET', '/state');
+        const nEmpty = (stEmpty.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(nEmpty?.receiptCount === 1 && nEmpty?.receiptKind === 'confirm', `state after empty turn-end: ${truncate(JSON.stringify(nEmpty))}`);
+
+        // A real new turn with non-empty text still replaces the old pending receipt as before.
+        fakePush(sid, '第二轮：还要继续吗？');
+        const second = await waitFor('answer receipt replaces old after new text turn', async () => {
+          const list = await pendingOfNode();
+          return list.length === 1 && list[0].id !== first.id && list[0].kind === 'answer' && list[0].text === '第二轮：还要继续吗？' ? list[0] : null;
+        });
+        expect(second.id !== first.id, 'new receipt should replace the old one');
+        const closedAfterNew = Number(kernelGet(dir, `SELECT COUNT(*) AS n FROM "事件" WHERE "种类" = '回收件'`)?.n || 0);
+        expect(closedAfterNew === 1, `expected 1 回收件(关闭提醒) after the new turn, got ${closedAfterNew}`);
+        return `empty turn-end left pending receipt ${first.id} + 0 回收件; new turn replaced it with ${second.id}`;
+      } finally {
+        fakeOc.faults.messageStatus = 0;
+        await removeNodePermanently(node);
+      }
+    });
+
+    await runCase('15e', 'new version after clearing the session pointer: /state.hasRun=false; first start of the new version sends 【开场】+【开工】 (not 【继续】); next start on the same session sends 【继续】', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'verRunDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const node = await createInDir('reg-新版开工', dir);
+      try {
+        // v1 runs once so the node has run history.
+        const before1 = fakeOc.counters.prompts.length;
+        const start1 = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+        expectStatus(start1, 200, 'first start (v1)');
+        const p1 = fakeOc.counters.prompts.slice(before1).find((p) => p.sessionId === node.sessionId)?.text ?? '';
+        expect(p1.includes('【开场】\n') && p1.includes('【开工】\n开始') && !p1.includes('【继续】'), `v1 first prompt=${truncate(p1, 300)}`);
+        const st1 = await invoke('GET', '/state');
+        const n1 = (st1.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(n1?.hasRun === true && n1?.currentVersion === 1 && n1?.versionCount === 1, `state after v1 start=${truncate(JSON.stringify(n1))}`);
+
+        // Clear the pointer for a new version: no current session -> hasRun false.
+        const slot = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/versions`);
+        expectStatus(slot, 200, 'clear pointer for new version');
+        const stSlot = await invoke('GET', '/state');
+        const nSlot = (stSlot.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(nSlot?.sessionId === null, `slot sessionId=${nSlot?.sessionId}`);
+        expect(nSlot?.hasRun === false, `slot hasRun expected false, got ${nSlot?.hasRun}`);
+        expect(nSlot?.currentVersion === 2 && nSlot?.versionCount === 1, `slot versions current=${nSlot?.currentVersion} count=${nSlot?.versionCount}`);
+
+        // Start creates a fresh OpenCode session and uses 【开场】+【开工】 even though the node ran before.
+        const sessionsBefore = fakeOc.counters.sessionCreates;
+        const promptsBefore = fakeOc.counters.prompts.length;
+        const start2 = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+        expectStatus(start2, 200, 'start new version');
+        expect(fakeOc.counters.sessionCreates === sessionsBefore + 1, `expected 1 new OpenCode session, got ${fakeOc.counters.sessionCreates - sessionsBefore}`);
+        const st2 = await invoke('GET', '/state');
+        const n2 = (st2.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(n2?.sessionId && n2.sessionId !== node.sessionId, `new sessionId=${n2?.sessionId}`);
+        expect(n2?.currentVersion === 2 && n2?.versionCount === 2 && n2?.hasRun === true, `state after new-version start=${truncate(JSON.stringify(n2))}`);
+        const newSid = n2.sessionId;
+        const p2 = fakeOc.counters.prompts.slice(promptsBefore).find((p) => p.sessionId === newSid)?.text ?? '';
+        expect(p2.startsWith('【开场】\n'), `new version first prompt should start with 【开场】: ${truncate(p2, 200)}`);
+        expect(p2.includes('【开工】\n开始'), `new version first prompt should include 【开工】: ${truncate(p2, 300)}`);
+        expect(!p2.includes('【继续】'), `new version first prompt must not include 【继续】: ${truncate(p2, 300)}`);
+
+        // Same session again -> 【继续】 with no opening.
+        const promptsBefore3 = fakeOc.counters.prompts.length;
+        const start3 = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+        expectStatus(start3, 200, 'second start on new session');
+        const p3 = fakeOc.counters.prompts.slice(promptsBefore3).find((p) => p.sessionId === newSid)?.text ?? '';
+        expect(p3.includes('【继续】\n继续') && !p3.includes('【开工】') && !p3.includes('【开场】'), `second start on new session=${truncate(p3, 300)}`);
+
+        // Switching back to v1: that session has run -> hasRun true and start sends 【继续】.
+        const sw = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/versions/switch`, { json: { number: 1 } });
+        expectStatus(sw, 200, 'switch back to v1');
+        const st3 = await invoke('GET', '/state');
+        const n3 = (st3.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(n3?.sessionId === node.sessionId && n3?.hasRun === true && n3?.currentVersion === 1, `state after switch back=${truncate(JSON.stringify(n3))}`);
+        const promptsBefore4 = fakeOc.counters.prompts.length;
+        const start4 = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+        expectStatus(start4, 200, 'start after switching back to v1');
+        const p4 = fakeOc.counters.prompts.slice(promptsBefore4).find((p) => p.sessionId === node.sessionId)?.text ?? '';
+        expect(p4.includes('【继续】') && !p4.includes('【开工】'), `v1 resume prompt=${truncate(p4, 200)}`);
+        return 'v1 start 开工; slot -> hasRun=false; v2 start 开场+开工 (no 继续); same session again 继续; switch back v1 hasRun=true -> 继续';
+      } finally {
+        await removeNodePermanently(node);
+      }
+    });
+
+    await runCase('15f', '/notes: same note label P1 in two project databases gets distinct globally unique ids (label stays P1)', async () => {
+      await waitSseClient();
+      const dirA = path.join(tmpRoot, 'noteIdDirA');
+      const dirB = path.join(tmpRoot, 'noteIdDirB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      const aParent = await createInDir('reg-纸条ID父A', dirA);
+      const aTarget = await createInDir('reg-纸条ID子A', dirA, 'x', { parentId: aParent.id });
+      const bParent = await createInDir('reg-纸条ID父B', dirB);
+      const bTarget = await createInDir('reg-纸条ID子B', dirB, 'x', { parentId: bParent.id });
+      try {
+        const noteA = await invoke('POST', '/tools/pass-note', { json: { sessionId: aParent.sessionId, to: aTarget.id, text: '纸条A-同号测试', reply: false } });
+        expectStatus(noteA, 200, 'pass-note A');
+        const noteB = await invoke('POST', '/tools/pass-note', { json: { sessionId: bParent.sessionId, to: bTarget.id, text: '纸条B-同号测试', reply: false } });
+        expectStatus(noteB, 200, 'pass-note B');
+        const res = await invoke('GET', '/notes');
+        expectStatus(res, 200, 'GET /notes');
+        const list = res.json?.notes ?? [];
+        const a = list.find((n) => n.text === '纸条A-同号测试');
+        const b = list.find((n) => n.text === '纸条B-同号测试');
+        expect(a && b, `notes missing: ${truncate(JSON.stringify(list.filter((n) => String(n.text).includes('同号测试'))))}`);
+        expect(a.label === 'P1' && b.label === 'P1' && a.number === 1 && b.number === 1, `labels expected both P1: ${a.label}/${b.label}`);
+        expect(
+          typeof a.id === 'string' && a.id && typeof b.id === 'string' && b.id && a.id !== b.id,
+          `note ids not unique across projects: ${a.id} vs ${b.id}`,
+        );
+        expect(a.fromNodeId === aParent.id && a.toNodeId === aTarget.id && b.fromNodeId === bParent.id && b.toNodeId === bTarget.id, 'note node refs mismatch');
+        const allIds = list.map((n) => n.id);
+        expect(new Set(allIds).size === allIds.length, `duplicate note ids in /notes: ${truncate(JSON.stringify(allIds))}`);
+        return `two P1 notes: ids ${a.id} / ${b.id}, labels P1 kept, all ${allIds.length} note ids unique`;
+      } finally {
+        await removeNodePermanently(aTarget);
+        await removeNodePermanently(aParent);
+        await removeNodePermanently(bTarget);
+        await removeNodePermanently(bParent);
+      }
+    });
+
+    await runCase('15g', '/models?directory= and /agents?directory= for a brand-new project directory return the catalogue stably (and forward that directory upstream)', async () => {
+      const freshDir = path.join(tmpRoot, 'freshCatalogDir');
+      fs.mkdirSync(freshDir, { recursive: true });
+      expect(!fs.existsSync(path.join(freshDir, '系统文档', '信息.db')), 'fresh dir should have no kernel db yet');
+      const modelsRes = await invoke('GET', `/models?directory=${encodeURIComponent(freshDir)}`);
+      expectStatus(modelsRes, 200, 'GET /models for fresh directory');
+      const modelList = modelsRes.json?.models;
+      expect(Array.isArray(modelList) && modelList.length > 0, `models empty/invalid for fresh dir: ${preview(modelsRes)}`);
+      expect(modelList.some((m) => m.providerID === 'fake-provider' && m.id === 'fake-alpha'), `fake model missing: ${truncate(JSON.stringify(modelList))}`);
+      const lastModelReq = fakeOc.counters.modelListRequests[fakeOc.counters.modelListRequests.length - 1];
+      expect(lastModelReq?.directory === freshDir, `models directory forwarded=${lastModelReq?.directory}`);
+      const agentsRes = await invoke('GET', `/agents?directory=${encodeURIComponent(freshDir)}`);
+      expectStatus(agentsRes, 200, 'GET /agents for fresh directory');
+      const agentList = agentsRes.json?.agents;
+      expect(Array.isArray(agentList) && agentList.length > 0, `agents empty/invalid for fresh dir: ${preview(agentsRes)}`);
+      const lastAgentReq = fakeOc.counters.agentListRequests[fakeOc.counters.agentListRequests.length - 1];
+      expect(lastAgentReq?.directory === freshDir, `agents directory forwarded=${lastAgentReq?.directory}`);
+      return `fresh dir catalogue: ${modelList.length} models, ${agentList.length} agents, directory forwarded`;
     });
 
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');

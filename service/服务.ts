@@ -490,7 +490,12 @@ async function fetchModels(directory: string, force = false): Promise<ModelInfo[
     const name = typeof record.name === 'string' && record.name ? record.name : id;
     models.push({ providerID, id, name, variants: filterBlockedVariants(providerID, normalizeVariants(record.variants)) });
   }
-  modelsCache = { at: now, directory, models };
+  // Like agents: a cold directory can answer with an empty list once; never cache that.
+  if (models.length > 0) {
+    modelsCache = { at: now, directory, models };
+  } else if (modelsCache && modelsCache.directory === directory) {
+    modelsCache = null;
+  }
   return models;
 }
 
@@ -1297,13 +1302,20 @@ function positionOfNode(db: Db, 编号: string): NodePosition | null {
   return null;
 }
 
-function hasRunOf(db: Db, 编号: string): boolean {
-  if (项目信息(db, `openchamber已跑过:${编号}`) === '1') return true;
-  try {
-    return !!db.prepare(`SELECT 1 FROM "事件" WHERE "种类" = '开始' AND "节点" = ? LIMIT 1`).get(编号);
-  } catch {
-    return false;
-  }
+/** Has this exact OpenCode session run for the node (i.e. already received a start/opening prompt)? */
+function sessionHasRun(db: Db, 编号: string, sessionId: string | null | undefined): boolean {
+  const sid = sessionId ? String(sessionId) : '';
+  if (!sid) return false;
+  const opened = openedSessionsOf(db, 编号);
+  if (opened.includes(sid)) return true;
+  // Legacy migrated nodes have only the node-level marker and no per-session opening record yet.
+  return opened.length === 0 && 项目信息(db, `openchamber已跑过:${编号}`) === '1';
+}
+
+/** `hasRun` for the node's CURRENT session (version): a cleared pointer or a never-started new session is false. */
+function hasRunOf(db: Db, 编号: string, 节?: any): boolean {
+  const node = 节 ?? 节点Of(db, 编号);
+  return sessionHasRun(db, 编号, node?.会话);
 }
 
 function promptOf(db: Db, 编号: string): string {
@@ -1433,7 +1445,7 @@ function publicNode(loc: Loc, status: NodeStatus): PublicNode {
     error: errorFor(节?.会话),
     position: positionOfNode(db, 编号),
     description: 节?.描述 ?? '',
-    hasRun: hasRunOf(db, 编号),
+    hasRun: hasRunOf(db, 编号, 节),
     lastNote: 节?.缩略 ?? '',
     receiptCount: receipts.length,
     receiptKind: receiptKindOf(receipts),
@@ -1674,8 +1686,11 @@ function publicNote(db: Db, 条: any): Record<string, unknown> {
   if (条?.状态 === '不送') status = 'void';
   else if (条?.回时) status = 'replied';
   const replyText = 条?.回时 ? 项目信息(db, `openchamber纸条回话:${号}`) : null;
+  // 纸条号（P1…）是项目内递增的，跨项目会重复；id 里掺项目根目录短 hash 保证唯一，label 仍是 P1。
+  const rootKey = String(根Of库(db) ?? '');
+  const rootShort = rootKey ? crypto.createHash('sha1').update(rootKey).digest('hex').slice(0, 8) : 'global';
   return {
-    id: `note-${号}`,
+    id: `note-${rootShort}-${号}`,
     number,
     label: 号,
     fromNodeId: openchamberIdOf(db, from编号),
@@ -1719,6 +1734,8 @@ function publicReceipt(db: Db, 件: any): Record<string, unknown> | null {
 
 const ocAgents = new Map<string, any>();
 const idleHandled = new Set<string>();
+/** Last non-empty assistant text already processed per session (dedupes repeated turn-end events). */
+const lastTurnText = new Map<string, string>();
 
 function ocAgentOf(sessionId: string): any | undefined {
   if (!sessionId) return undefined;
@@ -1920,7 +1937,10 @@ function recordStart(db: Db, 编号: string): void {
 // ---------------------------------------------------------------------------
 
 function markTurnActivity(sessionId: string | null | undefined): void {
-  if (sessionId) idleHandled.delete(sessionId);
+  if (sessionId) {
+    idleHandled.delete(sessionId);
+    lastTurnText.delete(sessionId);
+  }
 }
 
 function triggerTurnEnd(sessionId: string): void {
@@ -1969,6 +1989,10 @@ async function handleNodeTurnEnd(sessionId: string): Promise<void> {
   const initial = locateBySession(sessionId);
   if (!initial) return;
   const text = (await fetchLastAssistantText(sessionId)).trim();
+  // 空轮（拿不到 assistant 文本）不碰收件/纸条/流水：否则会把已有的待回复静默关掉、收件丢失。
+  if (!text) return;
+  // 同一会话同一段文本重复触发 turn-end 时幂等；新的 execution.started / 新一轮活动会清掉这个标记。
+  if (lastTurnText.get(sessionId) === text) return;
   const loc = locateBySession(sessionId) ?? initial;
   const { root, db, 编号 } = loc;
   const 节: any = 节点Of(db, 编号);
@@ -1978,19 +2002,18 @@ async function handleNodeTurnEnd(sessionId: string): Promise<void> {
   const lastParagraph = paragraphs.pop() ?? '';
   const kind: '答' | '定' = lastParagraph ? (/[?？]/.test(lastParagraph) ? '答' : '定') : '答';
   const receiptText = clip(lastParagraph || text, 500);
-  // 同一节点只挂一件：旧的待回复静默关掉，再放新的一件（内核 放收件 / 关闭收件提醒）。
-  try {
-    const old = 待你的(db).filter((件: any) => 件.节点 === 编号);
-    if (old.length) 关闭收件提醒(db, new Set(old.map((件: any) => 件.号)));
-  } catch (error) { console.warn(`[blueprint] ${编号} 旧收件没关掉: ${messageOf(error)}`); }
+  // 同一节点只挂一件：确定要放新收件后，旧的待回复才静默关掉，再放新的一件。
   try {
     bumpGlobalSeq(db, '收件到', '收件', 'Q');
-    if (text || receiptText) 放收件(db, 编号, kind, receiptText);
+    const old = 待你的(db).filter((件: any) => 件.节点 === 编号);
+    if (old.length) 关闭收件提醒(db, new Set(old.map((件: any) => 件.号)));
+    放收件(db, 编号, kind, receiptText);
   } catch (error) { console.warn(`[blueprint] ${编号} 的待回复没挂上: ${messageOf(error)}`); }
   // 要回话的纸条：这一轮做完，最后说的话送回递纸条的节点（听 回纸条 去送）。
   try { 回纸条们(db, 编号, tailChars(text, NOTE_MAX * 2)); } catch (error) { console.warn(`[blueprint] ${编号} 的纸条回话没记上: ${messageOf(error)}`); }
   // 流水 + 缩略（分工表、卡上近况）。
   try { 记一轮(root, 编号, { 它说: text, 节点名: 节.名字 || '' }); } catch (error) { console.warn(`[blueprint] ${编号} 这一轮没记进流水: ${messageOf(error)}`); }
+  lastTurnText.set(sessionId, text);
 }
 
 // ---------------------------------------------------------------------------
@@ -3539,7 +3562,7 @@ async function handleTrashEmpty(req: http.IncomingMessage, res: http.ServerRespo
 async function startOne(root: string, db: Db, 编号: string, active: Set<string> | null): Promise<{ ok: true; alreadyRunning?: true }> {
   const { 会话 } = await ensureNodeSession(root, db, 编号);
   if (active && active.has(会话)) return { ok: true, alreadyRunning: true };
-  const hasRun = hasRunOf(db, 编号);
+  const hasRun = sessionHasRun(db, 编号, 会话);
   const heading = hasRun ? `【继续】\n${继续话()}` : `【开工】\n${开工话()}`;
   const prompt = promptOf(db, 编号);
   const core = prompt.trim() ? `${heading}\n\n${prompt}` : heading;

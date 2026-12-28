@@ -315,7 +315,11 @@ async function fetchModels(directory, force = false) {
     const name = typeof record.name === "string" && record.name ? record.name : id;
     models.push({ providerID, id, name, variants: filterBlockedVariants(providerID, normalizeVariants(record.variants)) });
   }
-  modelsCache = { at: now, directory, models };
+  if (models.length > 0) {
+    modelsCache = { at: now, directory, models };
+  } else if (modelsCache && modelsCache.directory === directory) {
+    modelsCache = null;
+  }
   return models;
 }
 async function validateModel(raw, directory) {
@@ -1106,14 +1110,18 @@ function positionOfNode(db, 编号) {
   } catch {}
   return null;
 }
-function hasRunOf(db, 编号) {
-  if (项目信息(db, `openchamber已跑过:${编号}`) === "1")
-    return true;
-  try {
-    return !!db.prepare(`SELECT 1 FROM "事件" WHERE "种类" = '开始' AND "节点" = ? LIMIT 1`).get(编号);
-  } catch {
+function sessionHasRun(db, 编号, sessionId) {
+  const sid = sessionId ? String(sessionId) : "";
+  if (!sid)
     return false;
-  }
+  const opened = openedSessionsOf(db, 编号);
+  if (opened.includes(sid))
+    return true;
+  return opened.length === 0 && 项目信息(db, `openchamber已跑过:${编号}`) === "1";
+}
+function hasRunOf(db, 编号, 节) {
+  const node = 节 ?? 节点Of(db, 编号);
+  return sessionHasRun(db, 编号, node?.会话);
 }
 function promptOf(db, 编号) {
   return 项目信息(db, `openchamber提示词:${编号}`) ?? "";
@@ -1248,7 +1256,7 @@ function publicNode(loc, status) {
     error: errorFor(节?.会话),
     position: positionOfNode(db, 编号),
     description: 节?.描述 ?? "",
-    hasRun: hasRunOf(db, 编号),
+    hasRun: hasRunOf(db, 编号, 节),
     lastNote: 节?.缩略 ?? "",
     receiptCount: receipts.length,
     receiptKind: receiptKindOf(receipts),
@@ -1516,8 +1524,10 @@ function publicNote(db, 条) {
   else if (条?.回时)
     status = "replied";
   const replyText = 条?.回时 ? 项目信息(db, `openchamber纸条回话:${号}`) : null;
+  const rootKey = String(根Of库(db) ?? "");
+  const rootShort = rootKey ? crypto.createHash("sha1").update(rootKey).digest("hex").slice(0, 8) : "global";
   return {
-    id: `note-${号}`,
+    id: `note-${rootShort}-${号}`,
     number,
     label: 号,
     fromNodeId: openchamberIdOf(db, from编号),
@@ -1556,6 +1566,7 @@ function publicReceipt(db, 件) {
 }
 const ocAgents = new Map;
 const idleHandled = new Set;
+const lastTurnText = new Map;
 function ocAgentOf(sessionId) {
   if (!sessionId)
     return;
@@ -1791,8 +1802,10 @@ function recordStart(db, 编号) {
   }
 }
 function markTurnActivity(sessionId) {
-  if (sessionId)
+  if (sessionId) {
     idleHandled.delete(sessionId);
+    lastTurnText.delete(sessionId);
+  }
 }
 function triggerTurnEnd(sessionId) {
   if (idleHandled.has(sessionId))
@@ -1839,6 +1852,10 @@ async function handleNodeTurnEnd(sessionId) {
   if (!initial)
     return;
   const text = (await fetchLastAssistantText(sessionId)).trim();
+  if (!text)
+    return;
+  if (lastTurnText.get(sessionId) === text)
+    return;
   const loc = locateBySession(sessionId) ?? initial;
   const { root, db, 编号 } = loc;
   const 节 = 节点Of(db, 编号);
@@ -1850,16 +1867,11 @@ async function handleNodeTurnEnd(sessionId) {
   const kind = lastParagraph ? /[?？]/.test(lastParagraph) ? "答" : "定" : "答";
   const receiptText = clip(lastParagraph || text, 500);
   try {
+    bumpGlobalSeq(db, "收件到", "收件", "Q");
     const old = 待你的(db).filter((件) => 件.节点 === 编号);
     if (old.length)
       关闭收件提醒(db, new Set(old.map((件) => 件.号)));
-  } catch (error) {
-    console.warn(`[blueprint] ${编号} 旧收件没关掉: ${messageOf(error)}`);
-  }
-  try {
-    bumpGlobalSeq(db, "收件到", "收件", "Q");
-    if (text || receiptText)
-      放收件(db, 编号, kind, receiptText);
+    放收件(db, 编号, kind, receiptText);
   } catch (error) {
     console.warn(`[blueprint] ${编号} 的待回复没挂上: ${messageOf(error)}`);
   }
@@ -1873,6 +1885,7 @@ async function handleNodeTurnEnd(sessionId) {
   } catch (error) {
     console.warn(`[blueprint] ${编号} 这一轮没记进流水: ${messageOf(error)}`);
   }
+  lastTurnText.set(sessionId, text);
 }
 let kernelListenersReady = false;
 function registerKernelListeners() {
@@ -3356,7 +3369,7 @@ async function startOne(root, db, 编号, active) {
   const { 会话 } = await ensureNodeSession(root, db, 编号);
   if (active && active.has(会话))
     return { ok: true, alreadyRunning: true };
-  const hasRun = hasRunOf(db, 编号);
+  const hasRun = sessionHasRun(db, 编号, 会话);
   const heading = hasRun ? `【继续】
 ${继续话()}` : `【开工】
 ${开工话()}`;

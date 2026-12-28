@@ -459,6 +459,15 @@ let agentsLoading = false;
 let agentsError: string | null = null;
 let detailAgentSig = '';
 
+// Catalogue auto-retry: a boot-time failure (service still starting) or a cold-directory
+// empty result must recover without the user having to open the create modal first.
+const CATALOG_RETRY_MS = 1500;
+const CATALOG_RETRY_MAX_MS = 15000;
+let modelsRetryTimer: number | null = null;
+let modelsRetryDelay = CATALOG_RETRY_MS;
+let agentsRetryTimer: number | null = null;
+let agentsRetryDelay = CATALOG_RETRY_MS;
+
 // Project brief (`.blueprint/项目记忆.md`): top-bar 「项目 brief」 modal.
 let briefBusy = false;
 let briefDirectory = '';
@@ -2451,6 +2460,10 @@ function selectNode(id: string): void {
   renderSelectionHighlight();
   updateDetail();
   refreshButtons();
+  // Detail dropdowns share the boot-loaded catalogues; if that boot fetch failed or came back
+  // empty, reload now (and auto-retry keeps trying) instead of leaving the selects disabled.
+  if (!modelsLoaded || modelsError !== null) void loadModels(true);
+  if (!agentsLoaded || agentsError !== null) void loadAgents(true);
   void refreshMessages(id);
 }
 
@@ -2580,23 +2593,58 @@ function parseModelRef(value: string): BpModelRef | null {
   return null;
 }
 
+function clearModelsRetry(): void {
+  if (modelsRetryTimer !== null) {
+    window.clearTimeout(modelsRetryTimer);
+    modelsRetryTimer = null;
+  }
+  modelsRetryDelay = CATALOG_RETRY_MS;
+}
+
+function scheduleModelsRetry(): void {
+  if (modelsRetryTimer !== null) return;
+  const delay = modelsRetryDelay;
+  modelsRetryTimer = window.setTimeout(() => {
+    modelsRetryTimer = null;
+    if (modelsLoaded) return;
+    void loadModels(true);
+  }, delay);
+  modelsRetryDelay = Math.min(CATALOG_RETRY_MAX_MS, modelsRetryDelay * 2);
+}
+
 async function loadModels(force = false): Promise<void> {
   if (modelsLoading) return;
   if (modelsLoaded && !force) return;
+  if (modelsRetryTimer !== null) {
+    window.clearTimeout(modelsRetryTimer);
+    modelsRetryTimer = null;
+  }
   modelsLoading = true;
   try {
     const res = await call('GET', '/models');
     if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.models)) {
-      models = res.json.models as BpModelOption[];
-      modelsLoaded = true;
+      const list = res.json.models as BpModelOption[];
+      models = list;
       modelsError = null;
+      if (list.length > 0) {
+        modelsLoaded = true;
+        clearModelsRetry();
+      } else {
+        // Cold directory / empty result: keep retrying instead of treating it as a hard failure.
+        modelsLoaded = false;
+        scheduleModelsRetry();
+      }
     } else {
       models = null;
+      modelsLoaded = false;
       modelsError = errText((res.json ?? {}) as ErrBody, res.status);
+      scheduleModelsRetry();
     }
   } catch (error) {
     models = null;
+    modelsLoaded = false;
     modelsError = describeError(error);
+    scheduleModelsRetry();
   } finally {
     modelsLoading = false;
     if (!modalEl.hidden) populateModalModels();
@@ -2902,23 +2950,58 @@ function agentOptionText(agent: BpAgentOption): string {
   return agent.name && agent.name !== agent.id ? `${agent.name} (${agent.id})` : agent.id;
 }
 
+function clearAgentsRetry(): void {
+  if (agentsRetryTimer !== null) {
+    window.clearTimeout(agentsRetryTimer);
+    agentsRetryTimer = null;
+  }
+  agentsRetryDelay = CATALOG_RETRY_MS;
+}
+
+function scheduleAgentsRetry(): void {
+  if (agentsRetryTimer !== null) return;
+  const delay = agentsRetryDelay;
+  agentsRetryTimer = window.setTimeout(() => {
+    agentsRetryTimer = null;
+    if (agentsLoaded) return;
+    void loadAgents(true);
+  }, delay);
+  agentsRetryDelay = Math.min(CATALOG_RETRY_MAX_MS, agentsRetryDelay * 2);
+}
+
 async function loadAgents(force = false): Promise<void> {
   if (agentsLoading) return;
   if (agentsLoaded && !force) return;
+  if (agentsRetryTimer !== null) {
+    window.clearTimeout(agentsRetryTimer);
+    agentsRetryTimer = null;
+  }
   agentsLoading = true;
   try {
     const res = await call('GET', '/agents');
     if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.agents)) {
-      agents = res.json.agents as BpAgentOption[];
-      agentsLoaded = true;
+      const list = res.json.agents as BpAgentOption[];
+      agents = list;
       agentsError = null;
+      if (list.length > 0) {
+        agentsLoaded = true;
+        clearAgentsRetry();
+      } else {
+        // Cold directory / empty result: retry shortly rather than showing a permanent failure.
+        agentsLoaded = false;
+        scheduleAgentsRetry();
+      }
     } else {
       agents = null;
+      agentsLoaded = false;
       agentsError = errText((res.json ?? {}) as ErrBody, res.status);
+      scheduleAgentsRetry();
     }
   } catch (error) {
     agents = null;
+    agentsLoaded = false;
     agentsError = describeError(error);
+    scheduleAgentsRetry();
   } finally {
     agentsLoading = false;
     if (!modalEl.hidden) populateModalAgents();
@@ -4350,6 +4433,9 @@ async function refreshMessages(id: string): Promise<void> {
   if (selectedId !== id) return;
   if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.messages)) {
     renderMessages(id, res.json.messages as BpMessage[]);
+  } else if (res.status === 400 && (res.json as ErrBody | null)?.error === 'no-session') {
+    // No current session (e.g. a fresh version slot not started yet) is a normal waiting state.
+    renderMessages(id, []);
   } else if (res.status !== 404) {
     showNotice(`读取消息失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
   }
