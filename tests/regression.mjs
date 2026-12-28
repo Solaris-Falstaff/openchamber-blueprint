@@ -4820,7 +4820,7 @@ async function runStandalone() {
       }
     });
 
-    await runCase('16a', 'project meta: GET /projects carries displayName/description/starred; PATCH validates + persists to blueprint.json; DELETE /projects soft-deletes nodes into trash without deleting sessions/meta; restore brings project back', async () => {
+    await runCase('16a', 'project meta: GET /projects carries displayName/description/starred; PATCH validates + persists to blueprint.json; DELETE /projects soft-deletes nodes into trash + deletes project sessions (current/history/trashed/parent); restore clears dead session pointer; next start rebuilds parent+session; restore with live session keeps it', async () => {
       const dirA = path.join(tmpRoot, 'projectMetaDirA');
       const dirB = path.join(tmpRoot, 'projectMetaDirB');
       const dirC = path.join(tmpRoot, 'projectMetaDirC');
@@ -4902,39 +4902,111 @@ async function runStandalone() {
       expect(pA2 && pA2.displayName === '项目 A 改名' && pA2.description === '这是 A 的描述' && pA2.starred === true, `after restart A=${truncate(JSON.stringify(pA2))}`);
       expect(pB2 && pB2.starred === true && pB2.nodeCount === 0, `after restart B=${truncate(JSON.stringify(pB2))}`);
 
-      // DELETE /projects on D (2 nodes parent+child): soft deletes all into trash, keeps sessions, keeps projectMeta.
+      // DELETE /projects on D: 2 active nodes (parentD + childD, childD with a cleared-pointer
+      // v2 session and history v1), one previously trashed node E, and the project parent session.
       const parentD = await createInDir('reg-meta-D-parent', dirD);
       const childD = await createInDir('reg-meta-D-child', dirD, 'x', { parentId: parentD.id });
+      const childDNo = childD.numberLabel;
+      const childV1 = childD.sessionId;
+      expectStatus(await invoke('POST', `/nodes/${encodeURIComponent(childD.id)}/versions`), 200, 'clear childD session pointer');
+      expectStatus(await invoke('POST', `/nodes/${encodeURIComponent(childD.id)}/start`), 200, 'start childD new version');
+      const stateDpre = await invoke('GET', '/state');
+      const childDv2 = (stateDpre.json?.nodes ?? []).find((n) => n.id === childD.id);
+      const childV2 = childDv2?.sessionId;
+      expect(childV2 && childV2 !== childV1 && childDv2?.versionCount === 2, `childD v2 session mismatch: ${truncate(JSON.stringify(childDv2))}`);
+      expect(typeof kernelInfo(dirD, `openchamber开场:${childDNo}`) === 'string' && kernelInfo(dirD, `openchamber开场:${childDNo}`).length > 0, `childD start should record openchamber开场 marker: ${kernelInfo(dirD, `openchamber开场:${childDNo}`)}`);
+      const trashedE = await createInDir('reg-meta-D-trashed', dirD);
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(trashedE.id)}`), 200, 'soft delete E before project delete');
+      const eEntry = created.find((c) => c.id === trashedE.id);
+      if (eEntry) eEntry.deleted = true;
+      expect(fakeOc.sessions.has(trashedE.sessionId), 'trashed E session should still exist before project delete');
+      const oldParentD = kernelInfo(dirD, 'openchamber父会话');
+      expect(oldParentD && fakeOc.sessions.has(oldParentD), `project parent session before delete=${oldParentD}`);
       await invoke('PATCH', '/projects', { json: { directory: dirD, description: '删除后仍保留', displayName: 'D 项目' } });
       const sessionDeletesBefore = fakeOc.counters.sessionDeletes.length;
       const delP = await invoke('DELETE', '/projects', { json: { directory: dirD } });
       expectStatus(delP, 200, 'DELETE /projects D');
       expect(delP.json?.ok === true && delP.json?.removed === 2, `DELETE /projects body=${preview(delP)}`);
-      expect(fakeOc.counters.sessionDeletes.length === sessionDeletesBefore, 'DELETE /projects must not delete OpenCode sessions');
-      expect(fakeOc.sessions.has(parentD.sessionId) && fakeOc.sessions.has(childD.sessionId), 'node sessions should survive DELETE /projects');
+      const expectedDeleted = [parentD.sessionId, childV1, childV2, trashedE.sessionId, oldParentD];
+      const deletedNow = fakeOc.counters.sessionDeletes.slice(sessionDeletesBefore);
+      for (const sid of expectedDeleted) {
+        expect(deletedNow.includes(sid), `DELETE /projects must DELETE OpenCode session ${sid}; got ${truncate(JSON.stringify(deletedNow))}`);
+        expect(!fakeOc.sessions.has(sid), `fake OpenCode session ${sid} should be gone after DELETE /projects`);
+      }
+      expect(delP.json?.sessionsDeleted === new Set(expectedDeleted).size, `sessionsDeleted expected ${new Set(expectedDeleted).size}, got ${delP.json?.sessionsDeleted}`);
+      expect(!delP.json?.sessionErrors, `DELETE /projects should not report sessionErrors: ${truncate(JSON.stringify(delP.json?.sessionErrors))}`);
+      expect(kernelInfo(dirD, 'openchamber父会话') === null, 'DELETE /projects must clear 项目信息 openchamber父会话');
       projects = await fetchProjects();
       expect(!projects.some((p) => p.directory === path.resolve(dirD)), 'deleted project should not be listed');
       const stateD = await invoke('GET', '/state');
       expect(!(stateD.json?.nodes ?? []).some((n) => n.directory === path.resolve(dirD)), 'deleted project nodes still in /state');
       const trashD = await invoke('GET', '/trash');
-      const trashedD = (trashD.json?.items ?? []).filter((it) => it.id === parentD.id || it.id === childD.id);
-      expect(trashedD.length === 2, `trash should hold both project nodes: ${truncate(JSON.stringify((trashD.json?.items ?? []).map((it) => it.id)))}`);
+      const trashedD = (trashD.json?.items ?? []).filter((it) => [parentD.id, childD.id, trashedE.id].includes(it.id));
+      expect(trashedD.length === 3, `trash should hold all project nodes: ${truncate(JSON.stringify((trashD.json?.items ?? []).map((it) => it.id)))}`);
       const storeAfter = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
-      expect(storeAfter.projectMeta?.[path.resolve(dirD)]?.description === '删除后仍保留', 'DELETE /projects must keep projectMeta');
-      // Restore one node -> project comes back in /projects.
-      const restoreD = await invoke('POST', `/trash/${encodeURIComponent(parentD.id)}/restore`);
-      expectStatus(restoreD, 200, 'restore restored project node');
+      const metaDAfter = storeAfter.projectMeta?.[path.resolve(dirD)];
+      expect(metaDAfter?.description === '删除后仍保留' && metaDAfter?.displayName === 'D 项目', `DELETE /projects must keep other projectMeta fields: ${truncate(JSON.stringify(metaDAfter))}`);
+      expect(metaDAfter && !('parentSessionId' in metaDAfter), `DELETE /projects must clear projectMeta parentSessionId: ${truncate(JSON.stringify(metaDAfter))}`);
+
+      // Restore childD (ran v2 before delete) after its sessions were deleted:
+      // pointer cleared (sessionId null), per-session markers cleared, versions kept.
+      const restoreD = await invoke('POST', `/trash/${encodeURIComponent(childD.id)}/restore`);
+      expectStatus(restoreD, 200, 'restore childD after project delete');
+      expect(restoreD.json?.node?.sessionId === null, `restored node with dead session should have sessionId null: ${truncate(JSON.stringify(restoreD.json?.node))}`);
+      expect(restoreD.json?.node?.hasRun === false, `restored node with cleared pointer should have hasRun=false: ${truncate(JSON.stringify(restoreD.json?.node))}`);
+      expect(Array.isArray(restoreD.json?.node?.versions) && restoreD.json.node.versions.length === 2, `restored node should keep its version history: ${truncate(JSON.stringify(restoreD.json?.node?.versions))}`);
+      expect(restoreD.json?.node?.currentVersion === 3, `restored node currentVersion should be next slot 3: ${truncate(JSON.stringify(restoreD.json?.node))}`);
+      expect(kernelInfo(dirD, `openchamber开场:${childDNo}`) === null, `restore should clear openchamber开场 marker: ${kernelInfo(dirD, `openchamber开场:${childDNo}`)}`);
+      expect(kernelInfo(dirD, `openchamber已跑过:${childDNo}`) === null, `restore should clear openchamber已跑过 marker: ${kernelInfo(dirD, `openchamber已跑过:${childDNo}`)}`);
       projects = await fetchProjects();
       const pD = projects.find((p) => p.directory === path.resolve(dirD));
       expect(pD && pD.nodeCount === 1 && pD.displayName === 'D 项目' && pD.description === '删除后仍保留', `restored project=${truncate(JSON.stringify(pD))}`);
+
+      // Start the restored node: recreates project parent + new node session under it, sends 开场+开工, appends v3.
+      const bodiesBeforeStart = fakeOc.counters.sessionCreateBodies.length;
+      const promptsBeforeStart = fakeOc.counters.prompts.length;
+      const startD = await invoke('POST', `/nodes/${encodeURIComponent(childD.id)}/start`);
+      expectStatus(startD, 200, 'start restored node after project delete');
+      const stateD2 = await invoke('GET', '/state');
+      const revived = (stateD2.json?.nodes ?? []).find((n) => n.id === childD.id);
+      const revivedSid = revived?.sessionId;
+      expect(revivedSid && revivedSid !== childV2 && revivedSid !== childV1 && revived?.versionCount === 3 && revived?.currentVersion === 3, `revived node=${truncate(JSON.stringify(revived))}`);
+      const newParentD = kernelInfo(dirD, 'openchamber父会话');
+      expect(newParentD && newParentD !== oldParentD && fakeOc.sessions.has(newParentD), `new project parent expected after restart: new=${newParentD} old=${oldParentD}`);
+      const startBodies = fakeOc.counters.sessionCreateBodies.slice(bodiesBeforeStart);
+      expect(startBodies.length === 2, `start after project delete should create parent + node sessions, got ${truncate(JSON.stringify(startBodies))}`);
+      expect(
+        startBodies[0]?.title === `Blueprint · ${path.basename(dirD)}` && startBodies[0]?.agent === 'build' && startBodies[0]?.location?.directory === path.resolve(dirD) && !('parentID' in startBodies[0]),
+        `recreated parent body=${truncate(JSON.stringify(startBodies[0]))}`,
+      );
+      expect(startBodies[1]?.title === 'reg-meta-D-child' && startBodies[1]?.parentID === newParentD && fakeOc.sessions.get(revivedSid)?.parentID === newParentD, `new node session body=${truncate(JSON.stringify(startBodies[1]))}`);
+      const revivedPrompts = fakeOc.counters.prompts.slice(promptsBeforeStart).filter((p) => p.sessionId === revivedSid).map((p) => p.text).join('\n');
+      expect(revivedPrompts.includes('【开场】') && revivedPrompts.includes('【开工】'), `new session first prompt should include 开场+开工: ${truncate(revivedPrompts, 300)}`);
+      const storeAfterStart = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(storeAfterStart.projectMeta?.[path.resolve(dirD)]?.parentSessionId === newParentD, 'projectMeta parentSessionId should be updated to the recreated parent');
+      expect(storeAfterStart.projectMeta?.[path.resolve(dirD)]?.description === '删除后仍保留', 'projectMeta description should survive delete+start');
+
+      // Restore with a live OpenCode session keeps the original sessionId (existing restore semantics).
+      const liveNode = await createInDir('reg-meta-live-restore', dirD);
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(liveNode.id)}`), 200, 'soft delete live-restore node');
+      const liveEntry = created.find((c) => c.id === liveNode.id);
+      if (liveEntry) liveEntry.deleted = true;
+      const restoreLive = await invoke('POST', `/trash/${encodeURIComponent(liveNode.id)}/restore`);
+      expectStatus(restoreLive, 200, 'restore node with live session');
+      expect(restoreLive.json?.node?.sessionId === liveNode.sessionId, `live session restore should keep sessionId: ${truncate(JSON.stringify(restoreLive.json?.node))}`);
 
       // Invalid DELETE /projects -> 400
       const delBad = await invoke('DELETE', '/projects', { json: { directory: path.join(tmpRoot, 'no-such-delete') } });
       expectStatus(delBad, 400, 'DELETE unknown project');
 
-      // Cleanup: purge D nodes, restore+delete B node; reset A/C meta stars.
+      // Cleanup: delete revived + live nodes, purge D trash, reset A/C meta stars.
+      for (const n of [childD, liveNode]) {
+        await invoke('DELETE', `/nodes/${encodeURIComponent(n.id)}`).catch(() => {});
+        const e = created.find((c) => c.id === n.id);
+        if (e) e.deleted = true;
+      }
       for (const item of (await invoke('GET', '/trash')).json?.items ?? []) {
-        if ([parentD.id, childD.id, nodeB.id].includes(item.id)) await invoke('DELETE', `/trash/${encodeURIComponent(item.id)}`).catch(() => {});
+        if ([parentD.id, childD.id, trashedE.id, liveNode.id, nodeB.id].includes(item.id)) await invoke('DELETE', `/trash/${encodeURIComponent(item.id)}`).catch(() => {});
       }
       for (const n of [nodeA, nodeC]) {
         await invoke('DELETE', `/nodes/${encodeURIComponent(n.id)}`).catch(() => {});
@@ -4946,7 +5018,7 @@ async function runStandalone() {
       expectStatus(resetA, 200, 'PATCH /projects reset A');
       const resetB = await invoke('PATCH', '/projects', { json: { directory: dirB, starred: false } });
       expectStatus(resetB, 200, 'PATCH /projects reset B');
-      return 'GET fields + PATCH rename/desc/star/touch persisted across restart; 400 invalid/dir/long/type; starred empty project listed + sorted first; DELETE /projects removed 2 -> trash, sessions+meta kept, restore brings project back';
+      return 'GET fields + PATCH rename/desc/star/touch persisted across restart; 400 invalid/dir/long/type; starred empty project listed + sorted first; DELETE /projects removed 2, deleted current/history/trashed/parent sessions (5), cleared parent key+mirror, kept other meta; restore cleared dead pointer; next start recreated parent+session v2 with 开场+开工; live-session restore kept sessionId';
     });
 
     await runCase('16b', 'project parent session: lazy per-directory parent (Blueprint · <dir>, location, agent build), node sessions carry parentID, reuse per directory, new version session also folds under it, external 404 recreates parent', async () => {

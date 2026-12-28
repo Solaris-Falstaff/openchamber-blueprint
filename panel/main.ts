@@ -2211,8 +2211,8 @@ function askDeleteProject(project: BpProject): void {
   const dir = project.directory;
   openConfirm({
     title: '删除项目',
-    text: `会把项目「${display}」下 ${project.nodeCount} 个节点移入回收站，不删除磁盘文件，也不删除 OpenCode 会话。可在回收站恢复节点。`,
-    confirmLabel: '移入回收站',
+    text: `删除项目「${display}」会把项目下 ${project.nodeCount} 个节点移入回收站，并同时删除该项目的 OpenCode 会话（节点会话与项目父会话）；不删除磁盘文件。回收站里的节点可恢复，但恢复后需要重新开始会话（会新建项目父会话与节点会话）。`,
+    confirmLabel: '删除项目与会话',
     danger: true,
     action: async () => {
       const res = await call('DELETE', '/projects', { directory: dir });

@@ -1877,20 +1877,30 @@ function setProjectMetaParentSession(root: string, sessionId: string): void {
   }
 }
 
-/** True when the parent session still exists; 404 means it was deleted externally. */
-async function parentSessionAlive(sessionId: string): Promise<boolean> {
+type OcSessionProbe = 'alive' | 'missing' | 'unknown';
+
+/**
+ * Probes `GET /api/session/{id}`: 404 → 'missing' (session gone), any other
+ * error (unreachable / 5xx / non-404) → 'unknown' (leave stored pointers alone).
+ */
+async function probeOcSession(sessionId: string): Promise<OcSessionProbe> {
   try {
     await ocRequest('GET', `/api/session/${encodeURIComponent(sessionId)}`);
-    return true;
+    return 'alive';
   } catch (error) {
     if (error instanceof OcError) {
       // ocRequest wraps upstream non-2xx as 502 with the upstream status in the message.
       const match = /返回 (\d{3}):/.exec(error.message);
-      if (match && Number(match[1]) === 404) return false;
+      if (match && Number(match[1]) === 404) return 'missing';
     }
-    // Unreachable / transient errors should not spawn duplicate parent sessions.
-    return true;
+    return 'unknown';
   }
+}
+
+/** True when the parent session still exists; 404 means it was deleted externally. */
+async function parentSessionAlive(sessionId: string): Promise<boolean> {
+  // Only a definite 404 means gone; unreachable / transient errors must not spawn duplicates.
+  return (await probeOcSession(sessionId)) !== 'missing';
 }
 
 /**
@@ -3434,6 +3444,102 @@ async function handlePatchProject(req: http.IncomingMessage, res: http.ServerRes
   sendJson(res, 200, { ok: true, project: projectOut(resolved, projectCounts().get(resolved) ?? 0) });
 }
 
+/**
+ * Clears per-session markers of a node so a fresh session starts like the
+ * first run of a new version (【开场】+【开工】).
+ */
+function clearNodeSessionMarkers(db: Db, 编号: string): void {
+  try {
+    db.prepare('DELETE FROM "项目信息" WHERE "键" IN (?, ?)').run(
+      `openchamber开场:${编号}`,
+      `openchamber已跑过:${编号}`,
+    );
+  } catch (error) {
+    console.warn(`[blueprint] 清 ${编号} 的会话标记失败: ${messageOf(error)}`);
+  }
+}
+
+/** Clears the stored parent-session id (db 项目信息 key + blueprint.json projectMeta mirror). */
+function clearProjectParentSession(root: string, db: Db | null): void {
+  const resolved = path.resolve(root);
+  if (db) {
+    try { db.prepare('DELETE FROM "项目信息" WHERE "键" = ?').run(PROJECT_PARENT_SESSION_KEY); }
+    catch (error) { console.warn(`[blueprint] 清 ${resolved} 的父会话记录失败: ${messageOf(error)}`); }
+  }
+  const current = projectMetaMap.get(resolved);
+  if (current && 'parentSessionId' in current) {
+    const next: ProjectMeta = { ...current };
+    delete next.parentSessionId;
+    const sanitized = sanitizeProjectMetaEntry(next);
+    if (sanitized) projectMetaMap.set(resolved, sanitized);
+    else projectMetaMap.delete(resolved);
+    try { writeBlueprintFile(loadSettings()); }
+    catch (error) { console.warn(`[blueprint] 清 projectMeta 父会话镜像失败: ${messageOf(error)}`); }
+  }
+}
+
+/** Current parent-session id of a project (db 项目信息 key, projectMeta mirror as fallback). */
+function projectParentSessionId(root: string, db: Db | null): string {
+  let sid = '';
+  if (db) {
+    try { sid = String(项目信息(db, PROJECT_PARENT_SESSION_KEY) ?? '').trim(); } catch { sid = ''; }
+  }
+  if (!sid) {
+    const meta = projectMetaMap.get(path.resolve(root));
+    if (meta && typeof meta.parentSessionId === 'string') sid = meta.parentSessionId.trim();
+  }
+  return sid;
+}
+
+/**
+ * Collects every OpenCode session id that belongs to a project:
+ *  - active nodes' current session pointers and all rows of their 版本 table
+ *  - sessions stored inside `节点回收` JSON copies (node + versions) of previously trashed nodes,
+ *    plus any leftover 版本 rows of those node numbers
+ *  - the project parent session id (kept separately so it is deleted last)
+ */
+function collectProjectSessions(root: string, db: Db | null): { parentSessionId: string; nodeSessionIds: string[] } {
+  const ids = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value === 'string' && value.trim()) ids.add(value.trim());
+  };
+  const parentSessionId = projectParentSessionId(root, db);
+  if (db) {
+    try {
+      const nodes = db.prepare('SELECT "编号", "会话" FROM "节点"').all();
+      for (const row of nodes) add(row?.会话);
+    } catch { /* ignore */ }
+    try {
+      const versions = db.prepare('SELECT "节点", "会话" FROM "版本"').all();
+      for (const row of versions) add(row?.会话);
+    } catch { /* ignore */ }
+    const recycledNumbers = new Set<string>();
+    try {
+      const rows = db.prepare('SELECT "编号", "内容" FROM "节点回收"').all();
+      for (const row of rows) {
+        if (row?.编号) recycledNumbers.add(String(row.编号));
+        try {
+          const content = JSON.parse(String(row?.内容 ?? ''));
+          add(content?.节点?.会话);
+          if (Array.isArray(content?.版本)) {
+            for (const version of content.版本) add(version?.会话);
+          }
+        } catch { /* unparseable recycle copy: skip */ }
+      }
+    } catch { /* ignore */ }
+    // Recently-deleted nodes normally have their 版本 rows packed into 节点回收;
+    // query the 版本 table too in case a row stayed behind.
+    for (const 编号 of recycledNumbers) {
+      try {
+        const rows = db.prepare('SELECT "会话" FROM "版本" WHERE "节点" = ?').all(编号);
+        for (const row of rows) add(row?.会话);
+      } catch { /* ignore */ }
+    }
+  }
+  if (parentSessionId) ids.delete(parentSessionId);
+  return { parentSessionId, nodeSessionIds: [...ids] };
+}
+
 /** Soft-deletes one kernel node into the recycle bin (shared by DELETE /nodes and DELETE /projects). */
 function softDeleteNode(root: string, db: Db, 编号: string): string | null {
   const 节: any = 节点Of(db, 编号);
@@ -3464,13 +3570,35 @@ async function handleDeleteProject(req: http.IncomingMessage, res: http.ServerRe
   const targets = activeLocations()
     .filter((loc) => path.resolve(publicDirectoryOf(loc.db, loc.编号) ?? DEFAULT_DIRECTORY) === resolved)
     .map((loc) => ({ root: loc.root, db: loc.db, 编号: loc.编号 }));
+  const projectDb = targets[0]?.db ?? rootsWithDb().find((item) => path.resolve(item.root) === resolved)?.db ?? null;
+  // Collect sessions BEFORE soft-deleting: active node pointers, every 版本 row,
+  // sessions packed in 节点回收 copies of previously trashed nodes, and the parent session.
+  const { parentSessionId, nodeSessionIds } = collectProjectSessions(resolved, projectDb);
   let removed = 0;
   for (const target of targets) {
     if (!节点Of(target.db, target.编号)) continue;
     softDeleteNode(target.root, target.db, target.编号);
     removed += 1;
   }
-  sendJson(res, 200, { ok: true, removed });
+  let sessionsDeleted = 0;
+  const sessionErrors: Array<{ sessionId: string; error: string }> = [];
+  const deleteSessionQuietly = async (sid: string): Promise<void> => {
+    const result = await deleteOcSession(sid); // 404 counts as success
+    if (result.ok) {
+      sessionsDeleted += 1;
+    } else {
+      const error = result.error ?? '删除 OpenCode 会话失败';
+      sessionErrors.push({ sessionId: sid, error });
+      console.warn(`[blueprint] 删除项目会话 ${sid} 失败: ${error}`);
+    }
+    if (!locateBySession(sid)) dropSessionState(sid);
+  };
+  for (const sid of nodeSessionIds) await deleteSessionQuietly(sid);
+  if (parentSessionId) await deleteSessionQuietly(parentSessionId);
+  clearProjectParentSession(resolved, projectDb);
+  const payload: Record<string, unknown> = { ok: true, removed, sessionsDeleted };
+  if (sessionErrors.length > 0) payload.sessionErrors = sessionErrors;
+  sendJson(res, 200, payload);
 }
 
 async function handleState(res: http.ServerResponse): Promise<void> {
@@ -3778,11 +3906,30 @@ async function handleTrashRestore(res: http.ServerResponse, id: string): Promise
   const found = findTrashRaw(id);
   if (!found) throw new HttpError(404, 'trash-not-found', `回收站里没有节点: ${id}`);
   const { root, db, 编号 } = found;
-  try { 恢复节点(db, 编号); }
-  catch (error) {
+  let restoredNumbers: string[] = [编号];
+  try {
+    const returned = 恢复节点(db, 编号) as unknown;
+    if (Array.isArray(returned) && returned.length > 0) restoredNumbers = returned.map((item) => String(item));
+  } catch (error) {
     const msg = messageOf(error);
     if (msg.includes('回收站里没有节点')) throw new HttpError(404, 'trash-not-found', `回收站里没有节点: ${id}`);
     throw new HttpError(400, 'restore-failed', msg);
+  }
+  // Restore may bring back a same-batch group; probe every restored node.
+  // If its OpenCode session is gone (404 after DELETE /projects or an external
+  // delete), clear the dangling pointer + per-session markers so the node can
+  // start again cleanly (a new session becomes the next version). Any other
+  // probe result (alive / unreachable / 5xx) keeps the restored node as-is.
+  for (const no of restoredNumbers) {
+    const row: any = 节点Of(db, no);
+    const sid = row?.会话 ? String(row.会话) : null;
+    if (!sid) continue;
+    const probe = await probeOcSession(sid);
+    if (probe !== 'missing') continue;
+    try { 记会话(db, no, null); }
+    catch (error) { console.warn(`[blueprint] 恢复 ${no} 时清失效会话指针失败: ${messageOf(error)}`); }
+    clearNodeSessionMarkers(db, no);
+    if (!locateBySession(sid)) dropSessionState(sid);
   }
   const 节: any = 节点Of(db, 编号);
   if (!节) throw new HttpError(404, 'trash-not-found', `回收站里没有节点: ${id}`);
