@@ -39,6 +39,8 @@ type BpNode = {
   parentId: string | null;
   sessionId: string | null;
   createdAt: number;
+  /** Project directory; null = legacy node created before the field was recorded. */
+  directory?: string | null;
   status: NodeStatus;
   pendingCount?: number;
   waitingReason?: string | null;
@@ -51,6 +53,9 @@ type BpNode = {
 };
 
 type BpState = { nodes: BpNode[]; liveCount: number; trashCount?: number; inboxCount?: number };
+
+/** Trimmed entry from the service's `GET /projects`. */
+type BpProject = { directory: string; name: string; nodeCount: number };
 
 type BpTrashItem = {
   id: string;
@@ -172,6 +177,9 @@ const DRAG_THRESHOLD = 4;
 /** Node type (OpenCode agent) used when a node / the create modal does not choose one. */
 const DEFAULT_AGENT_ID = 'build';
 
+/** Fallback project directory when the host does not report one (matches the service's DEFAULT_DIRECTORY). */
+const DEFAULT_DIR_FALLBACK = 'C:\\Users\\hspcadmin';
+
 const STATUS_TEXT: Record<NodeStatus, string> = {
   running: '运行中',
   waiting: '待批准',
@@ -193,6 +201,14 @@ let mounted = false;
 let directory: string | null = null;
 let currentState: BpState | null = null;
 let selectedId: string | null = null;
+
+// Multi-project support: '' = show all projects; otherwise the selected
+// project directory. Module-level so the 1.5s poll never wipes the filter.
+let projectFilter = '';
+let projects: BpProject[] | null = null;
+let projectsError: string | null = null;
+let projectsLoading = false;
+let projectSelectSig = '';
 
 let ticking = false;
 let nodesSignature = '';
@@ -300,6 +316,7 @@ let liveDot!: HTMLSpanElement;
 let liveCountEl!: HTMLSpanElement;
 let bannerEl!: HTMLDivElement;
 let newBtn!: HTMLButtonElement;
+let projectSelect!: HTMLSelectElement;
 let startAllBtn!: HTMLButtonElement;
 let stopAllBtn!: HTMLButtonElement;
 let trashBtn!: HTMLButtonElement;
@@ -307,6 +324,7 @@ let detailEl!: HTMLElement;
 let dDot!: HTMLSpanElement;
 let dTitle!: HTMLHeadingElement;
 let dStatus!: HTMLDivElement;
+let dProjectText!: HTMLDivElement;
 let dErrorBar!: HTMLDivElement;
 let dErrorText!: HTMLDivElement;
 let dRetry!: HTMLButtonElement;
@@ -350,10 +368,13 @@ let zoomLabel!: HTMLSpanElement;
 let zoomInBtn!: HTMLButtonElement;
 let zoomFitBtn!: HTMLButtonElement;
 let emptyEl!: HTMLDivElement;
+let emptyTitleEl!: HTMLDivElement;
+let emptySubEl!: HTMLDivElement;
 let modalEl!: HTMLDivElement;
 let modalTitleEl!: HTMLDivElement;
 let titleInput!: HTMLInputElement;
 let promptInput!: HTMLTextAreaElement;
+let dirSelect!: HTMLSelectElement;
 let parentSelect!: HTMLSelectElement;
 let agentSelect!: HTMLSelectElement;
 let modelSelect!: HTMLSelectElement;
@@ -427,6 +448,7 @@ function boot(): void {
     void loadView();
     void loadModels();
     void loadAgents();
+    void loadProjects();
     if (!isPage) {
       // Sidebar panel: ask the host for a usable height once; the CSS anchors
       // the page to 100vh so whatever height the host grants is filled.
@@ -495,6 +517,10 @@ function buildShell(): void {
   const brand = div('bp-brand');
   brand.append(span('bp-brand-mark'), span('bp-brand-title', 'Blueprint'));
   const actions = div('bp-actions');
+  projectSelect = document.createElement('select');
+  projectSelect.className = 'bp-input bp-project-select';
+  projectSelect.setAttribute('aria-label', '按项目筛选画布');
+  projectSelect.title = '按项目筛选画布节点';
   newBtn = button('+ 新建独立节点', 'bp-btn bp-btn-primary');
   startAllBtn = button('全部启动', 'bp-btn');
   stopAllBtn = button('全部停止', 'bp-btn');
@@ -508,7 +534,7 @@ function buildShell(): void {
   liveDot.dataset.status = 'idle';
   liveCountEl = span('bp-live-count', '0');
   liveEl.append(liveDot, span('bp-live-label', 'LIVE'), liveCountEl);
-  actions.append(newBtn, startAllBtn, stopAllBtn, trashBtn, inboxBtn, liveEl);
+  actions.append(projectSelect, newBtn, startAllBtn, stopAllBtn, trashBtn, inboxBtn, liveEl);
   top.append(brand, actions);
 
   bannerEl = div('bp-banner');
@@ -532,6 +558,8 @@ function buildShell(): void {
   dClose.setAttribute('aria-label', '关闭详情');
   dTitleRow.append(dDot, dTitle, dClose);
   dStatus = div('bp-detail-status');
+  // Project line: shows the node's directory in small muted text.
+  dProjectText = div('bp-detail-project');
   // Failure banner: shown above the prompt while the selected node is failed.
   dErrorBar = div('bp-detail-error');
   dErrorBar.hidden = true;
@@ -605,7 +633,7 @@ function buildShell(): void {
     div('bp-delete-confirm-hint', '节点会进入回收站，可在回收站恢复。'),
   );
 
-  dHead.append(dTitleRow, dStatus, dErrorBar, dPrompt, editBoxEl, dModelBox, dAgentBox, dActions, deleteConfirmEl);
+  dHead.append(dTitleRow, dStatus, dProjectText, dErrorBar, dPrompt, editBoxEl, dModelBox, dAgentBox, dActions, deleteConfirmEl);
 
   pendingEl = div('bp-pending');
   pendingEl.hidden = true;
@@ -670,11 +698,9 @@ function buildShell(): void {
   emptyEl.hidden = true;
   const emptyCard = div('bp-empty-card');
   const emptyNew = button('新建独立节点', 'bp-btn bp-btn-primary');
-  emptyCard.append(
-    div('bp-empty-title', '画布还是空的'),
-    div('bp-empty-sub', '新建一个节点，把一句话交给一个 agent，让它开始工作。'),
-    emptyNew,
-  );
+  emptyTitleEl = div('bp-empty-title', '画布还是空的');
+  emptySubEl = div('bp-empty-sub', '新建一个节点，把一句话交给一个 agent，让它开始工作。');
+  emptyCard.append(emptyTitleEl, emptySubEl, emptyNew);
   emptyEl.append(emptyCard);
   canvasWrap.append(canvasEl, zoomEl, emptyEl);
 
@@ -700,6 +726,11 @@ function buildShell(): void {
   promptInput.className = 'bp-textarea';
   promptInput.rows = 4;
   promptInput.placeholder = '节点启动时会把这个任务描述发给 agent…';
+
+  dirSelect = document.createElement('select');
+  dirSelect.className = 'bp-input';
+  dirSelect.setAttribute('aria-label', '项目目录');
+  dirSelect.title = '节点所属的项目目录（OpenCode 会话将在此目录打开）';
 
   parentSelect = document.createElement('select');
   parentSelect.className = 'bp-input';
@@ -728,6 +759,7 @@ function buildShell(): void {
     modalTitleEl,
     labeledField('名称', titleInput),
     labeledField('任务描述', promptInput),
+    labeledField('项目目录', dirSelect),
     labeledField('父节点', parentSelect),
     labeledField('节点类型', agentSelect),
     labeledField('模型', modelSelect),
@@ -793,6 +825,11 @@ function buildShell(): void {
 function bindEvents(emptyNew: HTMLButtonElement): void {
   newBtn.addEventListener('click', openModal);
   emptyNew.addEventListener('click', openModal);
+  projectSelect.addEventListener('change', () => {
+    projectFilter = projectSelect.value;
+    projectSelectSig = '';
+    if (currentState) applyState(currentState);
+  });
   startAllBtn.addEventListener('click', () => void bulkAction('start-all'));
   stopAllBtn.addEventListener('click', () => void bulkAction('stop-all'));
 
@@ -1028,6 +1065,9 @@ async function tick(): Promise<void> {
     }
     // Inbox refresh only while the modal is open; the badge count comes from /state above.
     if (!inboxModalEl.hidden) void loadInbox();
+    // Project list for the top-bar filter and the create modal (cheap local
+    // endpoint; re-render is signature-guarded inside loadProjects).
+    void loadProjects(true);
   } finally {
     ticking = false;
   }
@@ -1052,18 +1092,91 @@ function applyState(state: BpState): void {
     updateInboxButton();
   }
 
+  // Rebuild the top-bar project select first: it may reset a filter whose
+  // project no longer exists, and the canvas below must render with that.
+  renderProjectSelect();
+  const filtered = visibleNodes();
+
   if (selectedId && !state.nodes.some((node) => node.id === selectedId)) {
+    clearSelection();
+  } else if (selectedId && !filtered.some((node) => node.id === selectedId)) {
+    // Selected node exists but is hidden by the project filter: drop the
+    // selection so the detail panel never shows a node outside the view.
     clearSelection();
   }
 
-  const hasNodes = state.nodes.length > 0;
+  const hasNodes = filtered.length > 0;
   emptyEl.hidden = hasNodes;
   nodesEl.hidden = !hasNodes;
   edgesEl.style.display = hasNodes ? '' : 'none';
+  if (projectFilter) {
+    emptyTitleEl.textContent = '该项目暂无节点';
+    emptySubEl.textContent = '当前项目过滤后没有节点；切换到「全部项目」查看全部，或把新节点建到该项目。';
+  } else {
+    emptyTitleEl.textContent = '画布还是空的';
+    emptySubEl.textContent = '新建一个节点，把一句话交给一个 agent，让它开始工作。';
+  }
 
-  renderCanvas(state);
+  renderCanvas(filtered);
   updateDetail();
   refreshButtons();
+}
+
+/** Nodes visible on the canvas after the top-bar project filter. */
+function visibleNodes(): BpNode[] {
+  const nodes = currentState?.nodes ?? [];
+  if (!projectFilter) return nodes;
+  // Legacy nodes without a stored directory were created in the default one.
+  return nodes.filter((node) => (node.directory ?? DEFAULT_DIR_FALLBACK) === projectFilter);
+}
+
+/**
+ * Rebuilds the top-bar project select from `GET /projects` (+ the host's
+ * current directory). Guarded by a signature so the 1.5s poll does not rebuild
+ * (and close) an unchanged dropdown; the selected value is module state and is
+ * re-applied after every rebuild. A filter whose project disappeared resets
+ * to 「全部项目」.
+ */
+function renderProjectSelect(): void {
+  if (!projectSelect) return;
+  const list = Array.isArray(projects) ? projects : [];
+  const sig = JSON.stringify([list, directory, projectFilter]);
+  const options: Array<{ value: string; label: string; title?: string }> = [{ value: '', label: '全部项目' }];
+  for (const project of list) {
+    const isCurrent = directory !== null && project.directory === directory;
+    options.push({
+      value: project.directory,
+      label: isCurrent ? `${project.name}（当前）` : `${project.name} (${project.nodeCount})`,
+      title: project.directory,
+    });
+  }
+  if (directory && !list.some((project) => project.directory === directory)) {
+    options.push({ value: directory, label: `当前项目（${directoryBasename(directory)}）`, title: directory });
+  }
+  if (sig !== projectSelectSig) {
+    projectSelectSig = sig;
+    projectSelect.replaceChildren();
+    for (const option of options) {
+      const opt = document.createElement('option');
+      opt.value = option.value;
+      opt.textContent = option.label;
+      if (option.title) opt.title = option.title;
+      projectSelect.append(opt);
+    }
+  }
+  if (projectFilter && !options.some((option) => option.value === projectFilter)) {
+    projectFilter = '';
+  }
+  if (projectSelect.value !== projectFilter) projectSelect.value = projectFilter;
+}
+
+/** Last path segment of a directory, used for card badges and short labels. */
+function directoryBasename(dir: string): string {
+  const norm = dir.replace(/[\\/]+$/, '');
+  if (!norm) return dir;
+  const idx = Math.max(norm.lastIndexOf('\\'), norm.lastIndexOf('/'));
+  const name = idx >= 0 ? norm.slice(idx + 1) : norm;
+  return name || norm;
 }
 
 type Position = { x: number; y: number; depth: number };
@@ -1115,18 +1228,22 @@ function nodeRenderPosition(node: BpNode, placed: Map<string, Position>): { x: n
   return auto ? { x: auto.x, y: auto.y } : { x: PAD, y: PAD };
 }
 
-function renderCanvas(state: BpState): void {
+function renderCanvas(nodes: BpNode[]): void {
   // While a node drag is active a poll re-render would rebuild the DOM under
   // the pointer and break the drag; the drag end re-renders synchronously.
   if (nodeDrag) return;
 
-  const { placed } = computeLayout(state.nodes);
-  renderedPositions = new Map(state.nodes.map((node) => [node.id, nodeRenderPosition(node, placed)]));
+  // Project badges on cards only make sense with more than one project.
+  const showProjectBadges = (Array.isArray(projects) ? projects.length : 0) > 1;
+
+  const { placed } = computeLayout(nodes);
+  renderedPositions = new Map(nodes.map((node) => [node.id, nodeRenderPosition(node, placed)]));
 
   // The signature includes the final render coordinates so a moved node (drag,
   // saved position, another client) rebuilds the canvas exactly once.
-  const signature = JSON.stringify(
-    state.nodes.map((n) => {
+  const signature = JSON.stringify([
+    showProjectBadges,
+    nodes.map((n) => {
       const pos = renderedPositions.get(n.id) ?? { x: PAD, y: PAD };
       return [
         n.id,
@@ -1138,11 +1255,12 @@ function renderCanvas(state: BpState): void {
         n.waitingReason ?? null,
         n.agent ?? DEFAULT_AGENT_ID,
         n.error ?? null,
+        n.directory ?? null,
         Math.round(pos.x),
         Math.round(pos.y),
       ];
     }),
-  );
+  ]);
   if (signature === nodesSignature) return;
   nodesSignature = signature;
 
@@ -1160,22 +1278,22 @@ function renderCanvas(state: BpState): void {
   edgesEl.setAttribute('height', String(h));
   edgesEl.setAttribute('viewBox', `0 0 ${w} ${h}`);
 
-  renderEdges(state, renderedPositions);
+  renderEdges(nodes, renderedPositions);
 
   nodesEl.replaceChildren();
-  for (const node of state.nodes) {
+  for (const node of nodes) {
     const pos = renderedPositions.get(node.id);
     if (!pos) continue;
-    nodesEl.append(buildCard(node, pos.x, pos.y));
+    nodesEl.append(buildCard(node, pos.x, pos.y, showProjectBadges));
   }
 }
 
 /** Rebuilds every edge from the given card coordinates (also used while dragging). */
-function renderEdges(state: BpState, coords: Map<string, { x: number; y: number }>): void {
+function renderEdges(nodes: BpNode[], coords: Map<string, { x: number; y: number }>): void {
   const svgNs = 'http://www.w3.org/2000/svg';
-  const byId = new Map(state.nodes.map((node) => [node.id, node]));
+  const byId = new Map(nodes.map((node) => [node.id, node]));
   const parts: SVGPathElement[] = [];
-  for (const node of state.nodes) {
+  for (const node of nodes) {
     if (!node.parentId) continue;
     const parentPos = coords.get(node.parentId);
     const childPos = coords.get(node.id);
@@ -1221,7 +1339,8 @@ function zoomAt(next: number, px: number, py: number): void {
  * 100%, reset to 100% with the content at its natural origin instead.
  */
 function fitView(): void {
-  const nodes = currentState?.nodes ?? [];
+  // Fit what is actually on the canvas: the project filter may hide some nodes.
+  const nodes = visibleNodes();
   if (nodes.length === 0) {
     viewX = 0;
     viewY = 0;
@@ -1345,7 +1464,7 @@ function bindCanvasInteractions(): void {
       nodeDrag.card.style.left = `${nx}px`;
       nodeDrag.card.style.top = `${ny}px`;
       // Edges follow the dragged card live; nodes DOM is left untouched.
-      if (currentState) renderEdges(currentState, renderedPositions);
+      if (currentState) renderEdges(currentState.nodes, renderedPositions);
       return;
     }
     if (panDrag) {
@@ -1370,7 +1489,7 @@ function bindCanvasInteractions(): void {
         suppressNextCanvasClick = true;
         const pos = localPositions.get(drag.id);
         if (pos && currentState) {
-          renderEdges(currentState, renderedPositions);
+          renderEdges(currentState.nodes, renderedPositions);
           void saveNodePosition(drag.id, pos);
         }
       }
@@ -1422,7 +1541,7 @@ async function saveNodePosition(id: string, pos: { x: number; y: number }): Prom
   }
 }
 
-function buildCard(node: BpNode, x: number, y: number): HTMLElement {
+function buildCard(node: BpNode, x: number, y: number, showProjectBadge: boolean): HTMLElement {
   const card = div('bp-node');
   card.dataset.nodeId = node.id;
   card.dataset.status = node.status;
@@ -1449,6 +1568,13 @@ function buildCard(node: BpNode, x: number, y: number): HTMLElement {
   const statusText = statusLabel(node);
   const status = div('bp-node-status', statusText);
   if (node.status === 'error' && node.error) status.title = node.error;
+  if (showProjectBadge) {
+    // Tiny project badge on the status row (full path in the detail panel).
+    const dir = node.directory ?? DEFAULT_DIR_FALLBACK;
+    const badge = span('bp-proj-badge', directoryBasename(dir));
+    badge.title = `项目：${dir}`;
+    status.append(badge);
+  }
 
   const promptText = node.prompt.replace(/\s+/g, ' ').trim();
   const prompt = div('bp-node-prompt', promptText || '（无任务描述）');
@@ -1573,6 +1699,9 @@ function updateDetail(): void {
   dTitle.textContent = node.title;
   dTitle.title = node.title;
   dStatus.textContent = statusLabel(node);
+  const nodeDir = node.directory ?? null;
+  dProjectText.textContent = nodeDir ? `项目：${nodeDir}` : '项目：默认目录（未记录）';
+  dProjectText.title = nodeDir ?? '该节点创建时未记录目录（旧数据），按默认目录处理';
   const failed = node.status === 'error';
   dErrorBar.hidden = !failed;
   if (failed) dErrorText.textContent = node.error || '节点执行失败';
@@ -1679,6 +1808,71 @@ async function loadModels(force = false): Promise<void> {
     if (!modalEl.hidden) populateModalModels();
     if (!detailEl.hidden) updateDetail();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Projects (GET /projects): top-bar filter + create-modal directory options
+// ---------------------------------------------------------------------------
+
+async function loadProjects(force = false): Promise<void> {
+  if (projectsLoading) return;
+  if (!force && projects !== null) return;
+  projectsLoading = true;
+  try {
+    const res = await call('GET', '/projects');
+    if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.projects)) {
+      projects = res.json.projects as BpProject[];
+      projectsError = null;
+    } else {
+      projectsError = errText((res.json ?? {}) as ErrBody, res.status);
+    }
+  } catch (error) {
+    projectsError = describeError(error);
+  } finally {
+    projectsLoading = false;
+    // The top-bar select re-renders signature-guarded; the modal (when open)
+    // keeps whatever directory the user already picked.
+    renderProjectSelect();
+    if (!modalEl.hidden) populateModalDirs(true);
+  }
+}
+
+/** Known project directories for the create modal: /projects + the host's current directory. */
+function modalDirOptions(): string[] {
+  const dirs: string[] = [];
+  if (Array.isArray(projects)) {
+    for (const project of projects) {
+      if (!dirs.includes(project.directory)) dirs.push(project.directory);
+    }
+  }
+  const current = directory || DEFAULT_DIR_FALLBACK;
+  if (!dirs.includes(current)) dirs.push(current);
+  return dirs;
+}
+
+/** Default directory for a new node: the top-bar filter's project, else the host's current directory. */
+function defaultModalDir(dirs: string[]): string {
+  if (projectFilter && dirs.includes(projectFilter)) return projectFilter;
+  const current = directory || DEFAULT_DIR_FALLBACK;
+  if (dirs.includes(current)) return current;
+  return dirs[0] ?? current;
+}
+
+function populateModalDirs(keepSelection = false): void {
+  if (!dirSelect) return;
+  const previous = dirSelect.value;
+  const dirs = modalDirOptions();
+  dirSelect.replaceChildren();
+  for (const dir of dirs) {
+    const option = document.createElement('option');
+    option.value = dir;
+    option.textContent = `${directoryBasename(dir)} — ${dir}`;
+    option.title = dir;
+    dirSelect.append(option);
+  }
+  const wanted = keepSelection && previous && dirs.includes(previous) ? previous : defaultModalDir(dirs);
+  dirSelect.value = wanted;
+  if (dirSelect.value !== wanted) dirSelect.value = dirs[0] ?? '';
 }
 
 // --- create modal ------------------------------------------------------------
@@ -3130,6 +3324,7 @@ function openModal(): void {
   titleInput.value = '';
   promptInput.value = '';
   modalTitleEl.textContent = '新建节点';
+  populateModalDirs();
   populateParentSelect();
   // 「+ 新建独立节点」 always defaults to 「无（独立节点）」, even when a node is
   // selected on the canvas; the user can still pick another parent by hand.
@@ -3191,8 +3386,8 @@ async function submitModal(): Promise<void> {
       title,
       prompt: promptInput.value.trim(),
       parentId: parentSelect.value || null,
+      directory: dirSelect.value || directory || DEFAULT_DIR_FALLBACK,
     };
-    if (directory) payload.directory = directory;
     payload.agent = readModalAgent();
     const chosenModel = readModalModel();
     if (chosenModel) payload.model = chosenModel;

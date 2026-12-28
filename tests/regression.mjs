@@ -2461,6 +2461,125 @@ async function runStandalone() {
       return 'position (777,333) survives soft delete -> restore';
     });
 
+    await runCase('12pj', 'multi-project: /state directory; GET /projects aggregate/sort; soft delete + restore + ?current; legacy node -> null', async () => {
+      // start from a clean canvas + trash so project counts are exact
+      expectStatus(await invoke('POST', '/trash/empty', { json: {} }), 200, 'POST /trash/empty (start of 12pj)');
+      const state0 = await invoke('GET', '/state');
+      expectStatus(state0, 200, 'GET /state (start of 12pj)');
+      expect(
+        (state0.json?.nodes ?? []).length === 0,
+        `expected empty state before project case, got ${(state0.json?.nodes ?? []).length}`,
+      );
+
+      const dirA = tmpRoot;
+      const dirB = 'C:\\Temp\\proj2-reg';
+      const mk = async (title, directory) => {
+        const res = await invoke('POST', '/nodes', { json: { title, prompt: '只回复一个词：pong。', directory } });
+        expectStatus(res, 201, `POST /nodes (${title} @ ${directory})`);
+        const node = res.json?.node;
+        expect(node?.id && node?.sessionId, `node malformed: ${preview(res)}`);
+        expect(node.directory === directory, `create response directory expected ${directory}, got ${node.directory}`);
+        created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+        return node;
+      };
+      const nodeA = await mk('reg-项目-甲', dirA);
+      const nodeB = await mk('reg-项目-乙', dirB);
+
+      // /state carries directory per node
+      const st1 = await invoke('GET', '/state');
+      expectStatus(st1, 200, 'GET /state after project creates');
+      const a = (st1.json?.nodes ?? []).find((n) => n.id === nodeA.id);
+      const b = (st1.json?.nodes ?? []).find((n) => n.id === nodeB.id);
+      expect(a?.directory === dirA && b?.directory === dirB, `state directories: a=${a?.directory} b=${b?.directory}`);
+
+      // /projects: both projects, nodeCount 1 each, name = basename, sorted by nodeCount desc
+      const baseName = (d) => {
+        const norm = String(d).replace(/[\\/]+$/, '');
+        const parts = norm.split(/[\\/]/).filter(Boolean);
+        return parts[parts.length - 1] || norm;
+      };
+      const fetchProjects = async (query = '') => {
+        const res = await invoke('GET', `/projects${query}`);
+        expectStatus(res, 200, `GET /projects${query}`);
+        expect(Array.isArray(res.json?.projects), `projects is not an array: ${preview(res)}`);
+        return res.json.projects;
+      };
+      let projects = await fetchProjects();
+      expect(projects.length === 2, `expected 2 projects, got ${truncate(JSON.stringify(projects))}`);
+      const pA = projects.find((p) => p.directory === dirA);
+      const pB = projects.find((p) => p.directory === dirB);
+      expect(pA && pA.nodeCount === 1 && pA.name === baseName(dirA), `project A mismatch: ${truncate(JSON.stringify(pA))}`);
+      expect(pB && pB.nodeCount === 1 && pB.name === 'proj2-reg', `project B mismatch: ${truncate(JSON.stringify(pB))}`);
+      expect(projects[0].nodeCount >= projects[1].nodeCount, `projects not sorted by nodeCount desc: ${truncate(JSON.stringify(projects))}`);
+
+      // soft delete B -> project disappears (no nodes and no ?current)
+      expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(nodeB.id)}`), 200, 'soft delete project node B');
+      projects = await fetchProjects();
+      expect(
+        projects.length === 1 && projects[0].directory === dirA && projects[0].nodeCount === 1,
+        `after soft delete projects=${truncate(JSON.stringify(projects))}`,
+      );
+
+      // ?current=<empty dir> brings the zero-node project back with nodeCount 0
+      projects = await fetchProjects(`?current=${encodeURIComponent(dirB)}`);
+      expect(projects.length === 2, `?current should list both projects, got ${truncate(JSON.stringify(projects))}`);
+      const cur = projects.find((p) => p.directory === dirB);
+      expect(cur && cur.nodeCount === 0, `?current empty project mismatch: ${truncate(JSON.stringify(cur))}`);
+
+      // restore -> directory preserved, project back with nodeCount 1
+      const restored = await invoke('POST', `/trash/${encodeURIComponent(nodeB.id)}/restore`);
+      expectStatus(restored, 200, 'POST /trash/:id/restore (project node B)');
+      expect(restored.json?.node?.directory === dirB, `restored node directory=${restored.json?.node?.directory}`);
+      projects = await fetchProjects();
+      expect(
+        projects.length === 2 && projects.find((p) => p.directory === dirB)?.nodeCount === 1,
+        `after restore projects=${truncate(JSON.stringify(projects))}`,
+      );
+
+      // legacy node without directory: /state directory null; /projects counts it under the default directory
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const legacyId = 'node-legacy-dir-reg';
+      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      store.nodes = store.nodes.filter((n) => n.id !== legacyId);
+      store.nodes.push({ id: legacyId, title: 'reg-旧目录节点', prompt: '', parentId: null, sessionId: null, createdAt: Date.now() - 60000 });
+      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
+      try {
+        const stLegacy = await invoke('GET', '/state');
+        expectStatus(stLegacy, 200, 'GET /state with legacy directory node');
+        const legacy = (stLegacy.json?.nodes ?? []).find((n) => n.id === legacyId);
+        expect(legacy, `legacy directory node missing from /state: ${truncate(JSON.stringify(stLegacy.json?.nodes))}`);
+        expect(legacy.directory === null, `legacy node directory expected null, got ${truncate(JSON.stringify(legacy.directory))}`);
+        projects = await fetchProjects();
+        const legacyProj = projects.find((p) => p.directory === fakeHome);
+        expect(
+          legacyProj && legacyProj.nodeCount === 1,
+          `legacy node should count under default directory ${fakeHome}: ${truncate(JSON.stringify(projects))}`,
+        );
+      } finally {
+        await invoke('DELETE', `/nodes/${legacyId}`).catch(() => {});
+        await invoke('DELETE', `/trash/${legacyId}`).catch(() => {});
+      }
+
+      // cleanup both project nodes
+      for (const n of [nodeA, nodeB]) {
+        expectStatus(await invoke('DELETE', `/nodes/${encodeURIComponent(n.id)}`), 200, 'cleanup delete project node');
+        await invoke('DELETE', `/trash/${encodeURIComponent(n.id)}`);
+        fakeOc.sessions.delete(n.sessionId);
+        const e = created.find((c) => c.id === n.id);
+        if (e) e.deleted = true;
+      }
+      const finalState = await invoke('GET', '/state');
+      expectStatus(finalState, 200, 'GET /state after project case cleanup');
+      expect(
+        (finalState.json?.nodes ?? []).length === 0,
+        `state should be empty after project case, got ${(finalState.json?.nodes ?? []).length}`,
+      );
+      const finalTrash = await invoke('GET', '/trash');
+      expectStatus(finalTrash, 200, 'GET /trash after project case cleanup');
+      expect((finalTrash.json?.items ?? []).length === 0, `trash should be empty after project case, got ${truncate(JSON.stringify(finalTrash.json?.items))}`);
+      return `state directory ok (A=${baseName(dirA)}, B=${baseName(dirB)}); /projects 2x nodeCount=1 name=basename sorted; soft delete -> project gone; ?current -> nodeCount=0; restore -> back; legacy -> directory null, counted under ${fakeHome}`;
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();
