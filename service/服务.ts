@@ -58,7 +58,7 @@ import {
   你开口,
   关闭收件提醒,
 } from './内核/收件.js';
-import { 记已知外部类型 } from './外部agent/目录.js';
+import { 记已知外部类型, 是外部agent类型 } from './外部agent/目录.js';
 import { 开场段, 准备节点关系, 开工话, 继续话, 填, 位置Of } from './看得到.js';
 import { 节选 } from './页.js';
 import { 会话器Of } from './会话器.js';
@@ -382,7 +382,10 @@ async function deleteOcSession(sessionId: string): Promise<{ ok: boolean; error?
     } catch {
       // keep whatever error text we got
     }
-    if (response.ok || response.status === 404) return { ok: true };
+    if (response.ok || response.status === 404) {
+      aliveOcSessions.delete(sessionId);
+      return { ok: true };
+    }
     return { ok: false, error: `OpenCode DELETE ${pathname} 返回 ${response.status}: ${text.slice(0, 400) || '(空响应)'}` };
   } catch (error) {
     return { ok: false, error: messageOf(error) };
@@ -470,6 +473,33 @@ async function fetchActiveSessions(): Promise<Set<string>> {
 const MODELS_TTL_MS = 30_000;
 let modelsCache: { at: number; directory: string; models: ModelInfo[] } | null = null;
 
+/**
+ * Last successfully fetched OpenCode model catalogue per resolved project
+ * directory (and the most recent one globally). `publicNode` is synchronous, so
+ * it uses these snapshots to hide node models that OpenCode would reject (e.g.
+ * a DSH project's `deepseek-official` provider) instead of showing an invalid
+ * model on the card.
+ */
+const MODELS_BY_DIR_LIMIT = 20;
+const modelsByDir = new Map<string, ModelInfo[]>();
+let lastKnownModels: ModelInfo[] | null = null;
+
+function rememberKnownModels(directory: string, models: ModelInfo[]): void {
+  if (!models.length) return;
+  lastKnownModels = models;
+  try {
+    const key = path.resolve(directory);
+    modelsByDir.set(key, models);
+    while (modelsByDir.size > MODELS_BY_DIR_LIMIT) {
+      const oldest = modelsByDir.keys().next().value;
+      if (oldest === undefined) break;
+      modelsByDir.delete(oldest);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 // Catalogue endpoints can answer with an empty list while a never-opened project
 // directory is still warming up in OpenCode. Retry a few times before giving up,
 // then fall back to the global catalogue (request without location).
@@ -550,10 +580,61 @@ async function fetchModels(directory: string, force = false): Promise<ModelInfo[
   // Like agents: an empty result (still empty after retries+fallback) is never cached.
   if (models.length > 0) {
     modelsCache = { at: Date.now(), directory, models };
+    rememberKnownModels(directory, models);
   } else if (modelsCache && modelsCache.directory === directory) {
     modelsCache = null;
   }
   return models;
+}
+
+/**
+ * Returns the node's model only when OpenCode's catalogue (once fetched)
+ * accepts it; an unknown provider/model becomes null (follow OpenCode default).
+ * Before any catalogue was loaded, providers that clearly come from DSH
+ * (e.g. `deepseek-official`) are also hidden.
+ */
+function publicModelOf(db: Db, 编号: string): NodeModel | null {
+  const ocModel = kernelModelToApi(节点模型(db, 编号));
+  if (!ocModel) return null;
+  const dirRaw = publicDirectoryOf(db, 编号) ?? 根Of库(db) ?? '';
+  let models: ModelInfo[] | null = null;
+  if (dirRaw) {
+    try { models = modelsByDir.get(path.resolve(String(dirRaw))) ?? null; } catch { models = null; }
+  }
+  if (!models) models = lastKnownModels;
+  if (!models) {
+    return /^deepseek/i.test(ocModel.providerID) || /^dsh/i.test(ocModel.providerID) ? null : ocModel;
+  }
+  const info = models.find((item) => item.providerID === ocModel.providerID && item.id === ocModel.id);
+  if (!info) return null;
+  if (ocModel.variant && !info.variants.some((variant) => variant.id === ocModel.variant)) {
+    return { providerID: ocModel.providerID, id: ocModel.id };
+  }
+  return ocModel;
+}
+
+/**
+ * Picks the model to send when creating an OpenCode session for a node: if
+ * the node's stored model is not in OpenCode's catalogue (e.g. a DSH
+ * `deepseek-official` setting), omit it so the session starts on the default
+ * model instead of failing. Never throws.
+ */
+async function resolveUsableSessionModel(root: string, kernelModel: any): Promise<NodeModel | null> {
+  const ocModel = kernelModelToApi(kernelModel);
+  if (!ocModel) return null;
+  let models: ModelInfo[];
+  try {
+    models = await fetchModels(root);
+  } catch (error) {
+    console.warn(`[blueprint] 校验会话模型失败，改用默认模型 (${root}): ${messageOf(error)}`);
+    return null;
+  }
+  const info = models.find((item) => item.providerID === ocModel.providerID && item.id === ocModel.id);
+  if (!info) return null;
+  if (ocModel.variant && !info.variants.some((variant) => variant.id === ocModel.variant)) {
+    return { providerID: ocModel.providerID, id: ocModel.id };
+  }
+  return ocModel;
 }
 
 /** Validates `{providerID, id, variant?}` against `GET /api/model`. */
@@ -1445,8 +1526,34 @@ function numOf(编号: string): number {
   return Number.isInteger(n) && n >= 0 ? n : 0;
 }
 
-function openchamberIdOf(db: Db, 编号: string): string {
+/** Short deterministic hash of a project directory (used in fallback node ids). */
+function shortRootHash(root: string): string {
+  const key = path.resolve(String(root || ''));
+  return key ? crypto.createHash('sha1').update(key).digest('hex').slice(0, 8) : '00000000';
+}
+
+/** The id Blueprint stored in 项目信息 (empty for DSH-native nodes). */
+function storedOpenchamberIdOf(db: Db, 编号: string): string {
   return 项目信息(db, `openchamberId:${编号}`) ?? '';
+}
+
+/**
+ * Stable public node id. OpenChamber-created nodes carry `openchamberId:<编号>`;
+ * nodes coming from a DSH database have no such key, so use a deterministic
+ * fallback derived from the project directory + kernel number (never written
+ * back to the database just to read it).
+ */
+function openchamberIdOf(db: Db, 编号: string): string {
+  const stored = storedOpenchamberIdOf(db, 编号);
+  if (stored) return stored;
+  const root = String(根Of库(db) ?? '');
+  return `node-${shortRootHash(root)}-${String(编号)}`;
+}
+
+function parseFallbackNodeId(id: string): { hash: string; 编号: string } | null {
+  const match = /^node-([0-9a-f]{8})-(N\d+)$/i.exec(String(id ?? '').trim());
+  if (!match) return null;
+  return { hash: match[1].toLowerCase(), 编号: match[2] };
 }
 
 function readJsonInfo(db: Db, key: string): any {
@@ -1468,8 +1575,13 @@ function publicDirectoryOf(db: Db, 编号: string): string | null {
 
 function agentOf(节: any): string {
   const type = 节?.类型;
-  if (!type || type === '普通' || type === '专家') return DEFAULT_AGENT;
-  return String(type);
+  if (!type) return DEFAULT_AGENT;
+  const text = String(type);
+  // Kernel/DSH node types (普通/专家/dsh, external CLI types, ...) are not
+  // OpenCode agent ids: expose + run them as the default agent without
+  // rewriting the kernel's 类型 column.
+  if (!是外部agent类型(text)) return DEFAULT_AGENT;
+  return text;
 }
 
 function flagOf(节: any): 0 | 1 | 2 {
@@ -1485,12 +1597,24 @@ function positionOfNode(db: Db, 编号: string): NodePosition | null {
   return null;
 }
 
+/** OpenCode session ids look like `ses_...` (real) or `ses-reg-...` (fake); DSH uses `session-<uuid>`. */
+function isOpenCodeSessionId(sessionId: string): boolean {
+  return /^ses[_-]/i.test(String(sessionId ?? ''));
+}
+
+function isForeignSessionId(sessionId: string | null | undefined): boolean {
+  const sid = sessionId ? String(sessionId) : '';
+  return !!sid && !isOpenCodeSessionId(sid);
+}
+
 /** Has this exact OpenCode session run for the node (i.e. already received a start/opening prompt)? */
 function sessionHasRun(db: Db, 编号: string, sessionId: string | null | undefined): boolean {
   const sid = sessionId ? String(sessionId) : '';
   if (!sid) return false;
   const opened = openedSessionsOf(db, 编号);
   if (opened.includes(sid)) return true;
+  // A DSH-era session (`session-<uuid>`) ran in DSH, not OpenCode: treat it as already run.
+  if (isForeignSessionId(sid)) return true;
   // Legacy migrated nodes have only the node-level marker and no per-session opening record yet.
   return opened.length === 0 && 项目信息(db, `openchamber已跑过:${编号}`) === '1';
 }
@@ -1502,7 +1626,13 @@ function hasRunOf(db: Db, 编号: string, 节?: any): boolean {
 }
 
 function promptOf(db: Db, 编号: string): string {
-  return 项目信息(db, `openchamber提示词:${编号}`) ?? '';
+  const stored = 项目信息(db, `openchamber提示词:${编号}`);
+  if (stored !== null && stored !== undefined) return stored;
+  // DSH-era projects keep the task description in `.blueprint/节点/<编号>.md`
+  // (no openchamber提示词 key); read that as the prompt when the key is absent.
+  const root = String(根Of库(db) ?? '');
+  if (!root) return '';
+  try { return 节点文件(root, 编号); } catch { return ''; }
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,6 +1651,14 @@ function locateById(id: string): Loc | null {
     const 编号 = String(row.键).slice('openchamberId:'.length);
     const 节 = 节点Of(db, 编号);
     if (节) return { root, db, 编号, 节 };
+  }
+  const fallback = parseFallbackNodeId(text);
+  if (fallback) {
+    for (const { root, db } of rootsWithDb()) {
+      if (shortRootHash(root) !== fallback.hash) continue;
+      const 节 = 节点Of(db, fallback.编号);
+      if (节) return { root, db, 编号: fallback.编号, 节 };
+    }
   }
   return null;
 }
@@ -1554,6 +1692,16 @@ function resolveNodeRefInDb(db: Db, raw: unknown): KernelNode | null {
       if (节) return 节;
     }
   } catch { /* ignore */ }
+  const fallback = parseFallbackNodeId(text);
+  if (fallback) {
+    try {
+      const root = String(根Of库(db) ?? '');
+      if (root && shortRootHash(root) === fallback.hash) {
+        const 节 = 节点Of(db, fallback.编号);
+        if (节) return 节;
+      }
+    } catch { /* ignore */ }
+  }
   const match = /^[Nn]?(\d+)$/.exec(text);
   if (!match) return null;
   const n = Number(match[1]);
@@ -1609,7 +1757,8 @@ function publicNode(loc: Loc, status: NodeStatus): PublicNode {
   const receipts = pendingReceiptsForNode(db, 编号);
   const number = numOf(编号);
   const versions = versionsPayload(db, 编号, 节);
-  const parentId = 节?.上一层 ? (openchamberIdOf(db, 节.上一层) || null) : null;
+  const parentExists = 节?.上一层 ? !!节点Of(db, 节.上一层) : false;
+  const parentId = parentExists ? openchamberIdOf(db, 节.上一层) : null;
   return {
     id: openchamberIdOf(db, 编号),
     number,
@@ -1623,7 +1772,7 @@ function publicNode(loc: Loc, status: NodeStatus): PublicNode {
     status,
     pendingCount: pend.length,
     waitingReason: waitingReasonFor(pend),
-    model: kernelModelToApi(节点模型(db, 编号)),
+    model: publicModelOf(db, 编号),
     agent: agentOf(节),
     error: errorFor(节?.会话),
     position: positionOfNode(db, 编号),
@@ -1676,7 +1825,7 @@ function publicTrashEntry(item: { root: string; db: Db; 编号: string; entry: a
   const prompt = promptOf(db, 编号);
   const parentId = node?.上一层 ? (openchamberIdOf(db, String(node.上一层)) || null) : null;
   const sessionId = node?.会话 ?? null;
-  const model = kernelModelToApi(节点模型(db, 编号));
+  const model = publicModelOf(db, 编号);
   return {
     id,
     number,
@@ -1709,6 +1858,20 @@ function findTrashRaw(id: string): { root: string; db: Db; 编号: string; row: 
       const listed = 回收节点们(db).some((e: any) => String(e.编号) === 编号);
       if (listed) return { root, db, 编号, row: null };
     } catch { /* ignore */ }
+  }
+  const fallback = parseFallbackNodeId(text);
+  if (fallback) {
+    for (const { root, db } of rootsWithDb()) {
+      if (shortRootHash(root) !== fallback.hash) continue;
+      const 编号 = fallback.编号;
+      let recycled: any = null;
+      try { recycled = db.prepare(`SELECT * FROM "节点回收" WHERE "编号" = ?`).get(编号); } catch { recycled = null; }
+      if (recycled) return { root, db, 编号, row: recycled };
+      try {
+        const listed = 回收节点们(db).some((e: any) => String(e.编号) === 编号);
+        if (listed) return { root, db, 编号, row: null };
+      } catch { /* ignore */ }
+    }
   }
   return null;
 }
@@ -1916,6 +2079,8 @@ function publicReceipt(db: Db, 件: any): Record<string, unknown> | null {
 // ---------------------------------------------------------------------------
 
 const ocAgents = new Map<string, any>();
+/** Sessions known to be live OpenCode sessions in this process (avoids a GET probe on every send). */
+const aliveOcSessions = new Set<string>();
 const idleHandled = new Set<string>();
 /** Last non-empty assistant text already processed per session (dedupes repeated turn-end events). */
 const lastTurnText = new Map<string, string>();
@@ -1979,15 +2144,30 @@ type OcSessionProbe = 'alive' | 'missing' | 'unknown';
 async function probeOcSession(sessionId: string): Promise<OcSessionProbe> {
   try {
     await ocRequest('GET', `/api/session/${encodeURIComponent(sessionId)}`);
+    aliveOcSessions.add(sessionId);
     return 'alive';
   } catch (error) {
     if (error instanceof OcError) {
       // ocRequest wraps upstream non-2xx as 502 with the upstream status in the message.
       const match = /返回 (\d{3}):/.exec(error.message);
-      if (match && Number(match[1]) === 404) return 'missing';
+      if (match && Number(match[1]) === 404) {
+        aliveOcSessions.delete(sessionId);
+        return 'missing';
+      }
     }
     return 'unknown';
   }
+}
+
+/** Probe an OpenCode session, trusting the in-process alive cache first. */
+async function sessionProbeCached(sessionId: string): Promise<OcSessionProbe> {
+  if (!sessionId) return 'missing';
+  if (aliveOcSessions.has(sessionId)) return 'alive';
+  return probeOcSession(sessionId);
+}
+
+function isNotFoundOcError(error: unknown): boolean {
+  return error instanceof OcError && /返回 404:/.test(error.message);
 }
 
 /** True when the parent session still exists; 404 means it was deleted externally. */
@@ -2029,6 +2209,7 @@ async function ensureProjectParentSession(root: string): Promise<string> {
   if (!sid) {
     throw new OcError('opencode-bad-response', 502, `创建项目父会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
   }
+  aliveOcSessions.add(sid);
   try { 记项目信息(db, PROJECT_PARENT_SESSION_KEY, sid); } catch (error) { console.warn(`[blueprint] 父会话没记到 ${resolved}: ${messageOf(error)}`); }
   setProjectMetaParentSession(resolved, sid);
   return sid;
@@ -2042,13 +2223,27 @@ const ocSessionApi = {
     return 会话 ? sseBusy.get(String(会话)) === true : false;
   },
   async 拿(会话: any, opts: { 根?: string; 编号?: string; 模型?: any } = {}) {
-    if (会话) {
-      const sid = String(会话);
-      return { agent: ocAgentOf(sid), 会话: sid, 新开: false };
-    }
     const root = String(opts.根 || DEFAULT_DIRECTORY);
     const db = openRootDb(root);
     const 编号 = String(opts.编号 ?? '');
+    if (会话) {
+      const sid = String(会话);
+      if (isOpenCodeSessionId(sid)) {
+        return { agent: ocAgentOf(sid), 会话: sid, 新开: false };
+      }
+      // A DSH session pointer (session-<uuid>) must not be returned as a usable
+      // OpenCode session: clear it and fall through to create a fresh one.
+      if (db && 编号) {
+        const 节: any = 节点Of(db, 编号);
+        if (节 && String(节.会话 ?? '') === sid) {
+          try { 记会话(db, 编号, null); }
+          catch (error) { console.warn(`[blueprint] 清 ${编号} 的 DSH 会话指针失败: ${messageOf(error)}`); }
+          clearNodeSessionMarkers(db, 编号);
+          aliveOcSessions.delete(sid);
+          if (!locateBySession(sid)) dropSessionState(sid);
+        }
+      }
+    }
     const 节: any = db ? 节点Of(db, 编号) : null;
     if (!节) throw new Error(`没有节点 ${编号}`);
     const parentSessionId = await ensureProjectParentSession(root);
@@ -2057,13 +2252,14 @@ const ocSessionApi = {
       agent: agentOf(节),
       parentID: parentSessionId,
     };
-    const ocModel = kernelModelToApi(opts.模型);
+    const ocModel = await resolveUsableSessionModel(root, opts.模型);
     if (ocModel) body.model = ocModel;
     const created = await ocRequest('POST', '/api/session', body);
     const sid = extractCreatedSessionId(created);
     if (!sid) {
       throw new OcError('opencode-bad-response', 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
     }
+    aliveOcSessions.add(sid);
     idleHandled.delete(sid);
     return { agent: ocAgentOf(sid), 会话: sid, 新开: true };
   },
@@ -2081,46 +2277,70 @@ const ocSessionApi = {
 const 会话器OfCached = (root: string) => 会话器Of({ 会话: ocSessionApi }, root);
 
 async function sendPromptToNode(root: string, db: Db, 编号: string, coreText: string, opts: PromptOpts = {}): Promise<void> {
-  const 节: any = 节点Of(db, 编号);
-  if (!节) throw new HttpError(404, 'node-not-found', `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
-  const sessionId = 节.会话 as string | null;
-  if (!sessionId) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
-  const opened = openedSessionsOf(db, 编号).includes(sessionId);
-  const parts: string[] = [];
-  let rel: any = null;
-  let openingText = '';
-  try {
-    if (!opened) {
-      openingText = buildOpeningBlock(root, db, 节);
-      parts.push(openingText);
-      rel = 准备节点关系(root, 编号, { 开场: openingText, 会话: sessionId });
-    } else {
-      rel = 准备节点关系(root, 编号, { 会话: sessionId });
-      if (rel && rel.更新) {
-        const body = String(rel.更新).replace(/^【当前关系】\n?/, '');
-        const table = 分工表文字(root);
-        parts.push(`【当前关系】\n【结构变了】\n${body}${table ? `\n\n【分工表】\n${table}` : ''}`);
+  let attempt = 0;
+  for (;;) {
+    const 节: any = 节点Of(db, 编号);
+    if (!节) throw new HttpError(404, 'node-not-found', `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
+    const sessionId = 节.会话 as string | null;
+    if (!sessionId) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+    const opened = openedSessionsOf(db, 编号).includes(sessionId);
+    const parts: string[] = [];
+    let rel: any = null;
+    let openingText = '';
+    try {
+      if (!opened) {
+        openingText = buildOpeningBlock(root, db, 节);
+        parts.push(openingText);
+        rel = 准备节点关系(root, 编号, { 开场: openingText, 会话: sessionId });
+      } else {
+        rel = 准备节点关系(root, 编号, { 会话: sessionId });
+        if (rel && rel.更新) {
+          const body = String(rel.更新).replace(/^【当前关系】\n?/, '');
+          const table = 分工表文字(root);
+          parts.push(`【当前关系】\n【结构变了】\n${body}${table ? `\n\n【分工表】\n${table}` : ''}`);
+        }
       }
+    } catch (error) {
+      console.warn(`[blueprint] ${编号} 的注入块没拼出来: ${messageOf(error)}`);
     }
-  } catch (error) {
-    console.warn(`[blueprint] ${编号} 的注入块没拼出来: ${messageOf(error)}`);
+    // First prompt of a fresh (or just-rebuilt) session always carries 【开工】
+    // after 【开场】, even when the trigger was say / a note / a receipt reply
+    // rather than startOne's own heading.
+    const hasStartHeading = /^【(开工|继续)】/.test(coreText.trimStart());
+    if (!opened && !hasStartHeading) parts.push(`【开工】\n${开工话()}`);
+    if (coreText) parts.push(coreText);
+    const text = parts.join('\n\n');
+    clearSessionError(sessionId);
+    try {
+      const payload: Record<string, unknown> = { text };
+      if (opts.delivery) payload.delivery = opts.delivery;
+      await ocRequest('POST', sessionPath(sessionId, '/prompt'), payload);
+    } catch (error) {
+      // The pointer was cached as valid but OpenCode reports 404 (session
+      // deleted externally / old version): clear + create a fresh session and
+      // send once more (same as start/retry on a missing pointer).
+      if (attempt === 0 && isNotFoundOcError(error)) {
+        const current: any = 节点Of(db, 编号);
+        if (current && String(current.会话 ?? '') === sessionId) {
+          try {
+            await replaceDeadNodeSession(root, db, 编号, sessionId);
+            attempt += 1;
+            continue;
+          } catch (rebuildError) {
+            console.warn(`[blueprint] ${编号} 的失效会话没能重建: ${messageOf(rebuildError)}`);
+          }
+        }
+      }
+      setSessionError(sessionId, messageOf(error));
+      throw error;
+    }
+    idleHandled.delete(sessionId);
+    if (!opened && openingText) {
+      try { recordOpenedSession(db, 编号, sessionId); } catch { /* ignore */ }
+    }
+    try { rel?.已送?.(sessionId); } catch { /* ignore */ }
+    return;
   }
-  if (coreText) parts.push(coreText);
-  const text = parts.join('\n\n');
-  clearSessionError(sessionId);
-  try {
-    const payload: Record<string, unknown> = { text };
-    if (opts.delivery) payload.delivery = opts.delivery;
-    await ocRequest('POST', sessionPath(sessionId, '/prompt'), payload);
-  } catch (error) {
-    setSessionError(sessionId, messageOf(error));
-    throw error;
-  }
-  idleHandled.delete(sessionId);
-  if (!opened && openingText) {
-    try { recordOpenedSession(db, 编号, sessionId); } catch { /* ignore */ }
-  }
-  try { rel?.已送?.(sessionId); } catch { /* ignore */ }
 }
 
 function openedSessionsOf(db: Db, 编号: string): string[] {
@@ -2146,18 +2366,54 @@ function buildOpeningBlock(root: string, db: Db, 节: any): string {
   return `【开场】\n${body.replace(/\n{3,}/g, '\n\n').trim()}${decisionBlock}${tableBlock}`;
 }
 
-async function ensureNodeSession(root: string, db: Db, 编号: string): Promise<{ 节: KernelNode; 会话: string }> {
-  const 节: any = 节点Of(db, 编号);
-  if (!节) throw new HttpError(404, 'node-not-found', `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
-  if (节.会话) return { 节, 会话: String(节.会话) };
-  let hasVersions = false;
-  try { hasVersions = 版本们(db, 编号).length > 0; } catch { hasVersions = false; }
-  if (!hasVersions) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+/**
+ * Clears a dead/foreign session pointer on a node and creates a fresh OpenCode
+ * session for it (parent session included, valid agent/model only, kernel
+ * version appended by 记会话). Shared by ensureUsableNodeSession and the
+ * prompt-404 retry path.
+ */
+async function replaceDeadNodeSession(root: string, db: Db, 编号: string, deadSid: string): Promise<{ 节: KernelNode; 会话: string }> {
+  try { 记会话(db, 编号, null); }
+  catch (error) { console.warn(`[blueprint] 清 ${编号} 的失效会话指针失败: ${messageOf(error)}`); }
+  clearNodeSessionMarkers(db, 编号);
+  aliveOcSessions.delete(deadSid);
+  if (!locateBySession(deadSid)) dropSessionState(deadSid);
   await 会话器OfCached(root).拿(编号);
   const fresh: any = 节点Of(db, 编号);
   if (!fresh?.会话) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
   return { 节: fresh, 会话: String(fresh.会话) };
 }
+
+/**
+ * Returns a usable OpenCode session for a node. A session pointer that points
+ * to a non-OpenCode/DSH id (`session-...`) or a deleted OpenCode session
+ * (GET /api/session/{id} -> 404) is cleared and replaced with a fresh session;
+ * alive OpenCode sessions created in this process are trusted from memory
+ * (no extra GET).
+ */
+async function ensureUsableNodeSession(root: string, db: Db, 编号: string): Promise<{ 节: KernelNode; 会话: string; 新开?: boolean }> {
+  const 节: any = 节点Of(db, 编号);
+  if (!节) throw new HttpError(404, 'node-not-found', `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
+  if (节.会话) {
+    const sid = String(节.会话);
+    const probe = await sessionProbeCached(sid);
+    if (probe !== 'missing') return { 节, 会话: sid };
+    const replaced = await replaceDeadNodeSession(root, db, 编号, sid);
+    return { ...replaced, 新开: true };
+  }
+  let hasVersions = false;
+  try { hasVersions = 版本们(db, 编号).length > 0; } catch { hasVersions = false; }
+  // DSH-native nodes (no openchamberId key) may have never been run under
+  // OpenChamber at all: allow starting them with a fresh session.
+  const nativeForeign = !storedOpenchamberIdOf(db, 编号);
+  if (!hasVersions && !nativeForeign) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+  await 会话器OfCached(root).拿(编号);
+  const fresh: any = 节点Of(db, 编号);
+  if (!fresh?.会话) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+  return { 节: fresh, 会话: String(fresh.会话), 新开: true };
+}
+
+const ensureNodeSession = ensureUsableNodeSession;
 
 async function isSessionRunning(sessionId: string): Promise<boolean> {
   if (sseBusy.get(sessionId) === true) return true;
@@ -2571,6 +2827,7 @@ function interruptionText(reason: string): string {
 /** Drops in-memory event/error state for a session no visible node references. */
 function dropSessionState(sessionId: string | null | undefined): void {
   if (!sessionId) return;
+  aliveOcSessions.delete(sessionId);
   pendingBySession.delete(sessionId);
   liveBySession.delete(sessionId);
   sseBusy.delete(sessionId);
@@ -3538,6 +3795,117 @@ async function handlePatchProject(req: http.IncomingMessage, res: http.ServerRes
 }
 
 /**
+ * POST /projects/open (alias /projects/add) body `{ directory }`.
+ * Registers an existing Blueprint/DSH project directory (must contain
+ * `系统文档/信息.db`) in blueprint.json without touching the kernel database
+ * or creating any OpenCode sessions. Idempotent for already-known projects.
+ */
+async function handleOpenProject(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+  const body = await readJsonBody(req);
+  const raw = textField(body, 'directory');
+  const input = (raw ?? '').trim();
+  if (!input) throw new HttpError(400, 'invalid-directory', '缺少 directory');
+  if (/[\x00-\x1f]/.test(input)) throw new HttpError(400, 'invalid-directory', 'directory 含有非法控制字符');
+  if (!path.isAbsolute(input)) throw new HttpError(400, 'invalid-directory', `directory 必须是绝对路径: ${input}`);
+  const resolved = path.resolve(input);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new HttpError(404, 'invalid-directory', `项目目录不存在: ${resolved}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new HttpError(400, 'invalid-directory', `不是文件夹目录: ${resolved}`);
+  }
+  const dbPath = path.join(resolved, '系统文档', '信息.db');
+  let dbStat: fs.Stats | null = null;
+  try { dbStat = fs.statSync(dbPath); } catch { dbStat = null; }
+  if (!dbStat || !dbStat.isFile()) {
+    const looksLikeDocsDir = path.basename(resolved).toLowerCase() === '系统文档' || fs.existsSync(path.join(resolved, '信息.db'));
+    const hint = looksLikeDocsDir ? '（请提供项目的根目录，而不是 系统文档 目录或其下的文件）' : '';
+    throw new HttpError(404, 'not-blueprint-project', `这个目录下没有 系统文档\\信息.db，不是 Blueprint 项目${hint}: ${resolved}`);
+  }
+  const alreadyKnown = projectDirectoryKnown(resolved);
+  const root = registerRoot(resolved);
+  // Opening a project updates lastOpenedAt (same meta shape as PATCH /projects touch).
+  const current = projectMetaOf(root);
+  const nextMeta = sanitizeProjectMetaEntry({ ...current, lastOpenedAt: Date.now() });
+  if (nextMeta) projectMetaMap.set(root, nextMeta);
+  else projectMetaMap.delete(root);
+  writeBlueprintFile(loadSettings());
+  const project = projectOut(root, projectCounts().get(root) ?? 0);
+  sendJson(res, 200, { ok: true, project, added: !alreadyKnown });
+}
+
+// Optional discovery: read ~/.dsh/blueprint/项目存储.json (roots + defaultRoot)
+// and look for child directories containing 系统文档/信息.db (read-only).
+const DSH_PROJECT_SCAN_SKIP = new Set(['node_modules', '.git', '.blueprint', '系统文档', '回收站', 'System Volume Information', '$RECYCLE.BIN']);
+const DSH_PROJECT_SCAN_MAX_DEPTH = 6;
+const DSH_PROJECT_SCAN_MAX_DIRS = 3000;
+
+function collectBlueprintProjectsUnder(dir: string, out: Set<string>, budget: { seen: number }): void {
+  const walk = (current: string, depth: number): void => {
+    if (budget.seen >= DSH_PROJECT_SCAN_MAX_DIRS || depth > DSH_PROJECT_SCAN_MAX_DEPTH) return;
+    budget.seen += 1;
+    try {
+      if (!fs.statSync(current).isDirectory()) return;
+    } catch { return; }
+    try {
+      const dbFile = path.join(current, '系统文档', '信息.db');
+      if (fs.existsSync(dbFile) && fs.statSync(dbFile).isFile()) {
+        out.add(path.resolve(current));
+        return;
+      }
+    } catch { /* keep scanning */ }
+    let entries: fs.Dirent[] = [];
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || DSH_PROJECT_SCAN_SKIP.has(entry.name)) continue;
+      walk(path.join(current, entry.name), depth + 1);
+    }
+  };
+  walk(path.resolve(dir), 0);
+}
+
+function handleDshProjects(res: http.ServerResponse): void {
+  const storeFile = path.join(os.homedir(), '.dsh', 'blueprint', '项目存储.json');
+  const roots: string[] = [];
+  let defaultRoot: string | null = null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(storeFile, 'utf8')) as any;
+    if (raw && typeof raw === 'object') {
+      if (Array.isArray(raw.roots)) {
+        for (const item of raw.roots) {
+          if (typeof item === 'string' && item.trim()) roots.push(path.resolve(item.trim()));
+          else if (item && typeof item === 'object') {
+            if (typeof item.root === 'string' && item.root.trim()) roots.push(path.resolve(item.root.trim()));
+            else if (typeof item.path === 'string' && item.path.trim()) roots.push(path.resolve(item.path.trim()));
+            else if (typeof item.directory === 'string' && item.directory.trim()) roots.push(path.resolve(item.directory.trim()));
+          }
+        }
+      }
+      if (typeof raw.defaultRoot === 'string' && raw.defaultRoot.trim()) defaultRoot = path.resolve(raw.defaultRoot.trim());
+    }
+  } catch {
+    /* no DSH store (or unreadable) -> empty candidate list */
+  }
+  const uniqueRoots = [...new Set(roots)];
+  const found = new Set<string>();
+  const budget = { seen: 0 };
+  for (const root of uniqueRoots) collectBlueprintProjectsUnder(root, found, budget);
+  if (defaultRoot) collectBlueprintProjectsUnder(defaultRoot, found, budget);
+  const candidates = [...found]
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    .map((directory) => ({
+      directory,
+      name: directoryBasename(directory),
+      registered: knownRoots.has(directory),
+    }));
+  sendJson(res, 200, { ok: true, roots: uniqueRoots, defaultRoot, candidates });
+}
+
+/**
  * Clears per-session markers of a node so a fresh session starts like the
  * first run of a new version (【开场】+【开工】).
  */
@@ -3784,6 +4152,7 @@ async function handleCreateNode(req: http.IncomingMessage, res: http.ServerRespo
   if (!sessionId) {
     throw new OcError('opencode-bad-response', 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
   }
+  aliveOcSessions.add(sessionId);
 
   registerRoot(root);
   const db = openOrCreateRootDb(root);
@@ -3921,7 +4290,13 @@ async function handleNodeModel(req: http.IncomingMessage, res: http.ServerRespon
   else {
     next = await validateModel(body.model, dir);
     const 节: any = 节点Of(db, 编号);
-    if (节?.会话) await ocRequest('POST', sessionPath(String(节.会话), '/model'), { model: next });
+    if (节?.会话) {
+      const sid = String(节.会话);
+      // Foreign (DSH session-...) or externally-deleted sessions cannot switch
+      // model in OpenCode; keep the setting for the next fresh session.
+      const probe = isForeignSessionId(sid) ? 'missing' : await probeOcSession(sid);
+      if (probe === 'alive') await ocRequest('POST', sessionPath(sid, '/model'), { model: next });
+    }
   }
   设节点模型(db, 编号, apiModelToKernel(next));
   sendJson(res, 200, { node: nodeResponse({ root, db, 编号, 节: 节点Of(db, 编号) }) });
@@ -3935,7 +4310,11 @@ async function handleNodeAgent(req: http.IncomingMessage, res: http.ServerRespon
   const agent = await validateAgent(body.agent, dir);
   记已知外部类型(agent);
   const 节: any = 节点Of(db, 编号);
-  if (节?.会话) await ocRequest('POST', sessionPath(String(节.会话), '/agent'), { agent });
+  if (节?.会话) {
+    const sid = String(节.会话);
+    const probe = isForeignSessionId(sid) ? 'missing' : await probeOcSession(sid);
+    if (probe === 'alive') await ocRequest('POST', sessionPath(sid, '/agent'), { agent });
+  }
   try { 改节点(db, 编号, { 类型: agent, 谁: 你 }); }
   catch (error) { throw new HttpError(400, 'invalid-agent', messageOf(error)); }
   sendJson(res, 200, { node: nodeResponse({ root, db, 编号, 节: 节点Of(db, 编号) }) });
@@ -3980,6 +4359,8 @@ async function handleNodeVersionsSwitch(req: http.IncomingMessage, res: http.Ser
   try { 切版本(loc.db, loc.编号, number, { 谁: 你 }); }
   catch (error) { throw new HttpError(400, 'invalid-version', messageOf(error)); }
   const 节: any = 节点Of(loc.db, loc.编号);
+  // Switched-to older sessions may have been deleted externally: re-probe once on next send.
+  if (节?.会话) aliveOcSessions.delete(String(节.会话));
   const payload = versionsPayload(loc.db, loc.编号, 节);
   sendJson(res, 200, { ok: true, versions: payload.versions, currentVersion: payload.currentVersion });
 }
@@ -4132,7 +4513,10 @@ async function handleStartNode(res: http.ServerResponse, id: string): Promise<vo
   if (!loc.节?.会话) {
     let hasVersions = false;
     try { hasVersions = 版本们(loc.db, loc.编号).length > 0; } catch { hasVersions = false; }
-    if (!hasVersions) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+    // DSH-native nodes (no openchamberId key) may be started fresh.
+    if (!hasVersions && storedOpenchamberIdOf(loc.db, loc.编号)) {
+      throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+    }
   }
   const active = await fetchActiveSessions();
   const result = await startOne(loc.root, loc.db, loc.编号, active);
@@ -4142,7 +4526,7 @@ async function handleStartNode(res: http.ServerResponse, id: string): Promise<vo
 async function stopOne(db: Db, 编号: string): Promise<{ ok: true }> {
   const 节: any = 节点Of(db, 编号);
   const sid = 节?.会话 ? String(节.会话) : null;
-  if (!sid) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+  if (!sid || isForeignSessionId(sid)) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
   const wasRunning = sseBusy.get(sid) === true;
   await ocRequest('POST', sessionPath(sid, '/interrupt'));
   if (wasRunning) {
@@ -4176,9 +4560,23 @@ async function handleNodeMessages(res: http.ServerResponse, id: string): Promise
   const loc = findNodeLoc(id);
   const sid = loc.节?.会话 ? String(loc.节.会话) : null;
   if (!sid) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
-  const response = await ocRequest('GET', sessionPath(sid, `/message?limit=${MESSAGE_LIMIT}&order=asc`));
-  reconcileOutcomeFromMessages(sid, response);
-  sendJson(res, 200, { messages: cleanMessages(response) });
+  // DSH-era sessions are not OpenCode sessions: the node has no readable
+  // OpenCode transcript yet (same empty state as a fresh session slot).
+  if (isForeignSessionId(sid)) {
+    sendJson(res, 200, { messages: [] });
+    return;
+  }
+  try {
+    const response = await ocRequest('GET', sessionPath(sid, `/message?limit=${MESSAGE_LIMIT}&order=asc`));
+    reconcileOutcomeFromMessages(sid, response);
+    sendJson(res, 200, { messages: cleanMessages(response) });
+  } catch (error) {
+    if (isNotFoundOcError(error)) {
+      sendJson(res, 200, { messages: [] });
+      return;
+    }
+    throw error;
+  }
 }
 
 function handleNodePending(res: http.ServerResponse, id: string): void {
@@ -4686,6 +5084,7 @@ async function handleProposalConfirm(res: http.ServerResponse, id: string): Prom
     const created = await ocRequest('POST', '/api/session', body);
     const sid = extractCreatedSessionId(created);
     if (!sid) throw new OcError('opencode-bad-response', 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
+    aliveOcSessions.add(sid);
     记会话(db, 编号, sid);
   }
   // Edits: switch OpenCode agent when the type changed; apply edit `after` (move node).
@@ -5015,6 +5414,18 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
       return;
     }
     return sendError(res, 405, 'method-not-allowed', `${method} /projects`);
+  }
+
+  if (pathname === '/projects/open' || pathname === '/projects/add') {
+    if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} ${pathname}`);
+    await handleOpenProject(req, res);
+    return;
+  }
+
+  if (pathname === '/projects/dsh') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /projects/dsh`);
+    handleDshProjects(res);
+    return;
   }
 
   if (pathname === '/projects/delete') {

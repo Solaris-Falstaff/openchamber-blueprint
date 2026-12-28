@@ -1800,6 +1800,59 @@ select.bp-input { cursor: pointer; }
   letter-spacing: 0.06em;
   padding: 0 4px;
 }
+.bp-sidebar-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.bp-sidebar-open-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 70%;
+  padding: 2px 6px;
+  border: 1px dashed var(--line, #cfcfcf);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink-3, #707070);
+  font: 600 10.5px/1.4 var(--font-ui);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.bp-sidebar-open-btn:hover {
+  color: var(--ink, #171717);
+  border-color: var(--ink, #171717);
+  background: var(--chip, #f5f5f5);
+}
+.bp-open-project-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.bp-open-project-candidate {
+  appearance: none;
+  -webkit-appearance: none;
+  text-align: left;
+  padding: 5px 7px;
+  border: 1px solid var(--hairline, #e6e6e6);
+  border-radius: 2px;
+  background: #fff;
+  color: var(--ink, #171717);
+  font: 400 11.5px/1.35 var(--font-mono);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.bp-open-project-candidate:hover {
+  border-color: var(--ink, #171717);
+  background: var(--chip, #f5f5f5);
+}
 .bp-sidebar-list { display: flex; flex-direction: column; gap: 5px; }
 .bp-sidebar-item {
   display: flex;

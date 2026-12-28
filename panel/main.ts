@@ -617,6 +617,14 @@ let projectEditDescInput!: HTMLTextAreaElement;
 let projectEditErrEl!: HTMLDivElement;
 let projectEditSaveBtn!: HTMLButtonElement;
 let projectEditCancelBtn!: HTMLButtonElement;
+let openProjectModalEl!: HTMLDivElement;
+let openProjectInput!: HTMLInputElement;
+let openProjectErrEl!: HTMLDivElement;
+let openProjectCandidatesEl!: HTMLDivElement;
+let openProjectOpenBtn!: HTMLButtonElement;
+let openProjectCancelBtn!: HTMLButtonElement;
+let openProjectBusy = false;
+let openProjectError: string | null = null;
 let templateModalEl!: HTMLDivElement;
 let templateNameInput!: HTMLInputElement;
 let templatePromptInput!: HTMLTextAreaElement;
@@ -945,7 +953,14 @@ function buildShell(): void {
   sbClose.addEventListener('click', () => setSidebarOpen(false));
   sbHead.append(sbClose);
   const sbRecent = div('bp-sidebar-section');
-  sbRecent.append(div('bp-sidebar-section-title', '最近'));
+  const sbRecentHead = div('bp-sidebar-section-head');
+  sbRecentHead.append(div('bp-sidebar-section-title', '最近'));
+  const openProjectBtn = button('打开已有项目…', 'bp-sidebar-open-btn');
+  openProjectBtn.title = '打开已有项目：输入包含 系统文档\\信息.db 的项目文件夹路径（支持 DSH / 原版 Blueprint 项目）';
+  openProjectBtn.setAttribute('aria-label', '打开已有项目');
+  openProjectBtn.addEventListener('click', openOpenProjectModal);
+  sbRecentHead.append(openProjectBtn);
+  sbRecent.append(sbRecentHead);
   sidebarListEl = div('bp-sidebar-list');
   sidebarMoreEl = button('', 'bp-sidebar-more');
   sidebarMoreEl.hidden = true;
@@ -1446,6 +1461,41 @@ function buildShell(): void {
   );
   projectEditModalEl.append(projectEditModal);
 
+  // --- open existing project modal (sidebar 「打开已有项目…」)
+  openProjectModalEl = div('bp-modal-backdrop');
+  openProjectModalEl.hidden = true;
+  const openProjectModal = div('bp-modal bp-project-modal');
+  openProjectModal.setAttribute('role', 'dialog');
+  openProjectModal.setAttribute('aria-modal', 'true');
+  const opHead = div('bp-trash-head');
+  opHead.append(div('bp-modal-title', '打开已有项目'));
+  openProjectCancelBtn = iconButton('bp-icon-btn', ICON_CLOSE, '关闭', '关闭打开项目');
+  opHead.append(openProjectCancelBtn);
+  openProjectInput = document.createElement('input');
+  openProjectInput.type = 'text';
+  openProjectInput.className = 'bp-input';
+  openProjectInput.maxLength = 500;
+  openProjectInput.autocomplete = 'off';
+  openProjectInput.spellcheck = false;
+  openProjectInput.placeholder = '项目文件夹绝对路径（例如 D:\\…\\projects\\Blueprint Flow V2）';
+  openProjectInput.setAttribute('aria-label', '项目文件夹路径');
+  openProjectCandidatesEl = div('bp-open-project-candidates');
+  openProjectCandidatesEl.hidden = true;
+  openProjectErrEl = div('bp-modal-error');
+  openProjectErrEl.hidden = true;
+  const opActions = div('bp-modal-actions');
+  openProjectOpenBtn = button('打开', 'bp-btn bp-btn-primary');
+  opActions.append(openProjectOpenBtn);
+  openProjectModal.append(
+    opHead,
+    labeledField('项目文件夹路径', openProjectInput),
+    div('bp-delete-confirm-hint', '选择包含 系统文档\\信息.db 的项目根目录（DSH / 原版 Blueprint 项目也可直接打开）。打开只登记项目，不会自动启动会话或改动已有节点数据。'),
+    openProjectCandidatesEl,
+    openProjectErrEl,
+    opActions,
+  );
+  openProjectModalEl.append(openProjectModal);
+
   // --- new prompt template modal (sidebar 「+ 新建模板」)
   templateModalEl = div('bp-modal-backdrop');
   templateModalEl.hidden = true;
@@ -1499,7 +1549,7 @@ function buildShell(): void {
   confirmModal.append(cfHead, confirmTextEl, confirmErrEl, cfActions);
   confirmModalEl.append(confirmModal);
 
-  shellEl.append(bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl, briefModalEl, projectEditModalEl, templateModalEl, confirmModalEl);
+  shellEl.append(bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl, briefModalEl, projectEditModalEl, openProjectModalEl, templateModalEl, confirmModalEl);
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
@@ -1542,6 +1592,22 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape') {
       event.preventDefault();
       closeProjectEdit();
+    }
+  });
+
+  // open existing project modal
+  openProjectCancelBtn.addEventListener('click', () => closeOpenProjectModal());
+  openProjectOpenBtn.addEventListener('click', () => void submitOpenProject());
+  openProjectModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === openProjectModalEl && !openProjectBusy) closeOpenProjectModal();
+  });
+  openProjectInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      void submitOpenProject();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      closeOpenProjectModal();
     }
   });
 
@@ -1794,6 +1860,9 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape' && !projectEditModalEl.hidden) {
       event.preventDefault();
       if (!pending.has('project-meta')) closeProjectEdit();
+    } else if (event.key === 'Escape' && !openProjectModalEl.hidden) {
+      event.preventDefault();
+      if (!openProjectBusy) closeOpenProjectModal();
     } else if (event.key === 'Escape' && !templateModalEl.hidden) {
       event.preventDefault();
       if (!templateModalBusy) closeTemplateModal();
@@ -2203,6 +2272,105 @@ async function toggleProjectStar(project: BpProject): Promise<void> {
     }
   } catch (error) {
     showNotice(`星标失败：${describeError(error)}`, 'error');
+  }
+}
+
+// --- open existing project modal -------------------------------------------
+
+function setOpenProjectError(text: string | null): void {
+  openProjectError = text;
+  if (!openProjectErrEl) return;
+  openProjectErrEl.textContent = text ?? '';
+  openProjectErrEl.hidden = !text;
+}
+
+function openOpenProjectModal(): void {
+  openProjectBusy = false;
+  setOpenProjectError(null);
+  openProjectInput.value = '';
+  openProjectCandidatesEl.hidden = true;
+  openProjectCandidatesEl.replaceChildren();
+  openProjectOpenBtn.disabled = false;
+  openProjectOpenBtn.textContent = '打开';
+  openProjectModalEl.hidden = false;
+  window.setTimeout(() => openProjectInput.focus(), 0);
+  void loadDshProjectCandidates();
+}
+
+function closeOpenProjectModal(): void {
+  if (openProjectBusy) return;
+  openProjectModalEl.hidden = true;
+  setOpenProjectError(null);
+}
+
+/** Optional: candidates discovered from ~/.dsh/blueprint/项目存储.json (read-only, best effort). */
+async function loadDshProjectCandidates(): Promise<void> {
+  try {
+    const res = await call('GET', '/projects/dsh');
+    if (!openProjectModalEl || openProjectModalEl.hidden) return;
+    const candidates = res.status >= 200 && res.status < 300 && Array.isArray(res.json?.candidates)
+      ? (res.json.candidates as Array<{ directory?: unknown; name?: unknown; registered?: unknown }>)
+      : [];
+    openProjectCandidatesEl.replaceChildren();
+    if (candidates.length === 0) {
+      openProjectCandidatesEl.hidden = true;
+      return;
+    }
+    openProjectCandidatesEl.hidden = false;
+    openProjectCandidatesEl.append(div('bp-delete-confirm-hint', '在 DSH 项目存储里找到的项目（点击填入路径）：'));
+    for (const candidate of candidates) {
+      const dir = typeof candidate.directory === 'string' ? candidate.directory : '';
+      if (!dir) continue;
+      const name = typeof candidate.name === 'string' && candidate.name ? candidate.name : directoryBasename(dir);
+      const item = button(`${name} — ${dir}`, 'bp-open-project-candidate');
+      item.title = candidate.registered === true ? `已登记的项目：${dir}` : `填入路径：${dir}`;
+      item.addEventListener('click', () => {
+        openProjectInput.value = dir;
+        openProjectInput.focus();
+      });
+      openProjectCandidatesEl.append(item);
+    }
+  } catch {
+    /* discovery is optional; the plain path input still works */
+  }
+}
+
+async function submitOpenProject(): Promise<void> {
+  if (openProjectBusy) return;
+  const dir = openProjectInput.value.trim();
+  if (!dir) {
+    setOpenProjectError('请输入项目文件夹路径');
+    return;
+  }
+  openProjectBusy = true;
+  openProjectOpenBtn.disabled = true;
+  openProjectOpenBtn.textContent = '打开中…';
+  setOpenProjectError(null);
+  try {
+    const res = await call('POST', '/projects/open', { directory: dir });
+    if (res.status >= 200 && res.status < 300 && res.json?.ok === true && res.json?.project) {
+      const opened = res.json.project as BpProject;
+      await loadProjects(true);
+      const listed = Array.isArray(projects) && projects.some((project) => project.directory === opened.directory);
+      projectFilter = listed ? opened.directory : '';
+      projectSelectSig = '';
+      sidebarSignature = '';
+      openProjectBusy = false;
+      openProjectModalEl.hidden = true;
+      setOpenProjectError(null);
+      if (currentState) applyState(currentState);
+      else renderSidebar();
+      void tick();
+      showNotice(`已打开项目「${projectDisplayName(opened)}」`, 'ok', 3000);
+      return;
+    }
+    setOpenProjectError(`打开失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+  } catch (error) {
+    setOpenProjectError(`打开失败：${describeError(error)}`);
+  } finally {
+    openProjectBusy = false;
+    openProjectOpenBtn.disabled = false;
+    openProjectOpenBtn.textContent = '打开';
   }
 }
 

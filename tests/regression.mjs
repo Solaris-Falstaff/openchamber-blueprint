@@ -41,6 +41,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import * as kernelLib from '../service/内核/库.js';
 
 // Kernel storage helpers: per-project `<directory>/系统文档/信息.db` (SQLite) is the
 // source of truth for nodes/position/model/trash since the kernel was moved in.
@@ -5232,6 +5233,224 @@ async function runStandalone() {
         await removeNodePermanently(n);
       }
       return `parent first (location, build) -> node parentID=${parentP}; dirP reused for 2nd node + new version session; dirQ own parent ${parentQ}; external 404 -> recreated ${newParentP} + stored updated`;
+    });
+
+    await runCase('16c', 'open existing DSH project: POST /projects/open registers existing db (idempotent, no session/data writes), reads DSH node with fallback id/agent/prompt/model as null, start adapts dead session-<uuid> pointer -> parent+node session (orchestrator, no invalid model) with 开场+开工, external session delete auto-rebuilds', async () => {
+      const dshDir = path.join(tmpRoot, 'dshExistingProject');
+      fs.mkdirSync(path.join(dshDir, '系统文档'), { recursive: true });
+      fs.mkdirSync(path.join(dshDir, '.blueprint', '节点'), { recursive: true });
+      const dshTitle = 'reg-DSH-节点';
+      const dshPrompt = 'DSH 节点任务：只回复 pong。';
+      fs.writeFileSync(path.join(dshDir, '.blueprint', '节点', 'N0.md'), `${dshPrompt}\n`, 'utf8');
+      const dshSid = 'session-11111111-2222-3333-4444-555555555555';
+      const dshDb = kernelLib.开信息库(dshDir, { 新建: true });
+      try {
+        dshDb.prepare('INSERT OR REPLACE INTO "项目信息" ("键", "值") VALUES (?, ?)').run('编号到', '0');
+        dshDb.prepare('INSERT OR REPLACE INTO "项目信息" ("键", "值") VALUES (?, ?)').run(
+          '节点模型:N0',
+          JSON.stringify({ provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'high' }),
+        );
+        dshDb.prepare('INSERT OR REPLACE INTO "项目信息" ("键", "值") VALUES (?, ?)').run('收件到', '1');
+        dshDb.prepare(
+          'INSERT INTO "节点" ("编号", "类型", "名字", "描述", "上一层", "序", "会话", "专家", "结构到", "缩略", "开它的", "隐藏", "标记", "时间") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ).run('N0', '普通', dshTitle, 'DSH 节点描述', null, 0, dshSid, null, 0, '', '你', 0, 0, '2026-12-28T00:00:00.000Z');
+        dshDb.prepare('INSERT INTO "版本" ("节点", "第几版", "会话", "时间", "程序") VALUES (?, ?, ?, ?, ?)').run(
+          'N0', 1, dshSid, '2026-12-28T00:00:00.000Z', null,
+        );
+        dshDb.prepare(
+          'INSERT INTO "收件" ("号", "节点", "类", "给", "内容", "状态", "时间") VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run('Q1', 'N0', '答', '你', 'DSH 收件：要继续吗？', '待你', '2026-12-28T00:01:00.000Z');
+      } finally {
+        kernelLib.关信息库(dshDir);
+      }
+      const rowOfN0 = () => kernelGet(dshDir, 'SELECT * FROM "节点" WHERE "编号" = ?', 'N0');
+      const expectedId = `node-${crypto.createHash('sha1').update(path.resolve(dshDir)).digest('hex').slice(0, 8)}-N0`;
+      const stateNodeById = async (id) => {
+        const st = await invoke('GET', '/state');
+        expectStatus(st, 200, 'GET /state (DSH)');
+        return (st.json?.nodes ?? []).find((n) => n.id === id);
+      };
+
+      // --- invalid open requests
+      const missingBody = await invoke('POST', '/projects/open', { json: {} });
+      expectStatus(missingBody, 400, 'POST /projects/open without directory');
+      expect(missingBody.json?.error === 'invalid-directory', `missing directory error=${missingBody.json?.error}`);
+      const relativeOpen = await invoke('POST', '/projects/open', { json: { directory: 'relative\\some-project' } });
+      expectStatus(relativeOpen, 400, 'POST /projects/open relative path');
+      expect(relativeOpen.json?.error === 'invalid-directory', `relative error=${relativeOpen.json?.error}`);
+      const missingOpen = await invoke('POST', '/projects/open', { json: { directory: path.join(tmpRoot, 'no-such-dsh-project') } });
+      expectStatus(missingOpen, 404, 'POST /projects/open non-existent dir');
+      const plainDir = path.join(tmpRoot, 'notBlueprintDir');
+      fs.mkdirSync(plainDir, { recursive: true });
+      const notProject = await invoke('POST', '/projects/open', { json: { directory: plainDir } });
+      expectStatus(notProject, 404, 'POST /projects/open dir without 系统文档\\信息.db');
+      const notProjectDetail = String(notProject.json?.detail ?? '');
+      expect(
+        notProjectDetail.includes('信息.db') && notProjectDetail.includes('不是 Blueprint 项目'),
+        `not-blueprint detail=${notProjectDetail}`,
+      );
+      const docsDirOpen = await invoke('POST', '/projects/open', { json: { directory: path.join(dshDir, '系统文档') } });
+      expectStatus(docsDirOpen, 404, 'POST /projects/open 系统文档 itself');
+      expect(String(docsDirOpen.json?.detail ?? '').includes('根目录'), `docs-dir detail=${docsDirOpen.json?.detail}`);
+
+      // --- open DSH project: added:true, no sessions created, only blueprint.json directories/meta written
+      const sessionsBeforeOpen = fakeOc.counters.sessionCreates;
+      const open1 = await invoke('POST', '/projects/open', { json: { directory: dshDir } });
+      expectStatus(open1, 200, 'POST /projects/open DSH project');
+      expect(open1.json?.ok === true && open1.json?.added === true, `open1 body=${truncate(JSON.stringify(open1.json))}`);
+      const openedProject = open1.json?.project;
+      expect(
+        openedProject && openedProject.directory === path.resolve(dshDir) && openedProject.name === path.basename(dshDir) &&
+          openedProject.nodeCount === 1 && typeof openedProject.lastOpenedAt === 'number',
+        `opened project=${truncate(JSON.stringify(openedProject))}`,
+      );
+      expect(fakeOc.counters.sessionCreates === sessionsBeforeOpen, 'opening a project must not create OpenCode sessions');
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const storeAfterOpen = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(
+        Array.isArray(storeAfterOpen.directories) && storeAfterOpen.directories.includes(path.resolve(dshDir)),
+        `blueprint.json directories missing DSH dir: ${truncate(JSON.stringify(storeAfterOpen.directories))}`,
+      );
+      expect(
+        typeof storeAfterOpen.projectMeta?.[path.resolve(dshDir)]?.lastOpenedAt === 'number',
+        `blueprint.json projectMeta missing lastOpenedAt: ${truncate(JSON.stringify(storeAfterOpen.projectMeta?.[path.resolve(dshDir)]))}`,
+      );
+      const open2 = await invoke('POST', '/projects/add', { json: { directory: dshDir } });
+      expectStatus(open2, 200, 'POST /projects/add alias idempotent');
+      expect(open2.json?.ok === true && open2.json?.added === false && open2.json?.project?.directory === path.resolve(dshDir), `open2 body=${truncate(JSON.stringify(open2.json))}`);
+
+      // --- /projects lists it; /projects/dsh discovery endpoint is safe
+      const projectsRes = await invoke('GET', '/projects');
+      expectStatus(projectsRes, 200, 'GET /projects after DSH open');
+      const dshProject = (projectsRes.json?.projects ?? []).find((p) => p.directory === path.resolve(dshDir));
+      expect(dshProject && dshProject.nodeCount === 1, `DSH project not listed: ${truncate(JSON.stringify(projectsRes.json?.projects))}`);
+      const dshScan = await invoke('GET', '/projects/dsh');
+      expectStatus(dshScan, 200, 'GET /projects/dsh');
+      expect(dshScan.json?.ok === true && Array.isArray(dshScan.json?.candidates), `dsh scan body=${preview(dshScan)}`);
+
+      // --- /state reads DSH data without mutating it
+      const st1 = await invoke('GET', '/state');
+      expectStatus(st1, 200, 'GET /state after DSH open');
+      const n1 = (st1.json?.nodes ?? []).find((n) => n.title === dshTitle);
+      expect(n1, `DSH node missing from /state: ${truncate(JSON.stringify(st1.json?.nodes))}`);
+      expect(n1.id === expectedId, `fallback id=${n1.id} expected ${expectedId}`);
+      expect(n1.number === 0 && n1.numberLabel === 'N0', `number fields=${n1.number}/${n1.numberLabel}`);
+      expect(n1.agent === 'orchestrator', `DSH 普通 node.agent expected orchestrator, got ${JSON.stringify(n1.agent)}`);
+      expect(n1.prompt === dshPrompt, `prompt should fall back to .blueprint/节点/N0.md: ${JSON.stringify(n1.prompt)}`);
+      expect(n1.model === null, `deepseek-official model should be hidden (null), got ${truncate(JSON.stringify(n1.model))}`);
+      expect(n1.sessionId === dshSid && n1.directory === path.resolve(dshDir), `session/directory=${n1.sessionId}/${n1.directory}`);
+      expect(n1.status === 'idle' && n1.hasRun === true, `status/hasRun=${n1.status}/${n1.hasRun}`);
+      expect(
+        n1.versionCount === 1 && n1.currentVersion === 1 && Array.isArray(n1.versions) &&
+          n1.versions[0]?.sessionId === dshSid && n1.versions[0]?.current === true,
+        `DSH versions=${truncate(JSON.stringify(n1.versions))}`,
+      );
+      const st2 = await invoke('GET', '/state');
+      const n1again = (st2.json?.nodes ?? []).find((n) => n.title === dshTitle);
+      expect(n1again?.id === expectedId, `fallback id not stable: ${n1?.id} vs ${n1again?.id}`);
+      expect(kernelInfo(dshDir, 'openchamberId:N0') === null, 'reading DSH node must not write openchamberId');
+      expect(kernelInfo(dshDir, 'openchamber父会话') === null, 'opening/reading must not create parent session key');
+      expect(rowOfN0()?.类型 === '普通' && rowOfN0()?.会话 === dshSid, `DSH node row changed on read: ${truncate(JSON.stringify(rowOfN0()))}`);
+
+      // --- other endpoints work; DSH receipt is readable with fallback node id
+      for (const pathname of ['/proposals', '/notes', '/trash', '/inbox']) {
+        const r = await invoke('GET', pathname);
+        expectStatus(r, 200, `GET ${pathname} with DSH project`);
+      }
+      const receipts = await invoke('GET', '/receipts');
+      expectStatus(receipts, 200, 'GET /receipts with DSH project');
+      const q1 = (receipts.json?.receipts ?? []).find((r) => r.id === 'Q1' && r.nodeId === expectedId);
+      expect(q1 && q1.kind === 'answer' && q1.text === 'DSH 收件：要继续吗？', `DSH receipt=${truncate(JSON.stringify(receipts.json?.receipts))}`);
+
+      // --- messages read is empty before start; fallback id resolves routes; PATCH keeps 类型
+      const msgBefore = await invoke('GET', `/nodes/${encodeURIComponent(expectedId)}/messages`);
+      expectStatus(msgBefore, 200, 'GET /nodes/:id/messages for DSH session');
+      expect(Array.isArray(msgBefore.json?.messages) && msgBefore.json.messages.length === 0, `DSH messages should be empty: ${truncate(JSON.stringify(msgBefore.json))}`);
+      const versionsRes = await invoke('GET', `/nodes/${encodeURIComponent(expectedId)}/versions`);
+      expectStatus(versionsRes, 200, 'GET /nodes/:id/versions by fallback id');
+      expect(versionsRes.json?.currentVersion === 1 && versionsRes.json?.versions?.length === 1, `versions=${truncate(JSON.stringify(versionsRes.json))}`);
+      const patchRes = await invoke('PATCH', `/nodes/${encodeURIComponent(expectedId)}`, { json: { description: 'DSH 节点描述-改' } });
+      expectStatus(patchRes, 200, 'PATCH /nodes/:id by fallback id');
+      expect(patchRes.json?.node?.id === expectedId && patchRes.json?.node?.title === dshTitle, `patched node=${truncate(JSON.stringify(patchRes.json?.node))}`);
+      expect(rowOfN0()?.类型 === '普通', 'PATCH must not rewrite DSH 类型');
+
+      // --- start: dead DSH session-<uuid> pointer -> clear pointer/markers, create parent + node session,
+      //     send 开场+开工, append a version, keep 类型=普通 and no openchamberId key
+      const bodiesBeforeStart = fakeOc.counters.sessionCreateBodies.length;
+      const promptsBeforeStart = fakeOc.counters.prompts.length;
+      const start = await invoke('POST', `/nodes/${encodeURIComponent(expectedId)}/start`);
+      expectStatus(start, 200, 'POST /nodes/:id/start for DSH node');
+      expect(start.json?.ok === true, `start body=${preview(start)}`);
+      const startBodies = fakeOc.counters.sessionCreateBodies.slice(bodiesBeforeStart);
+      expect(startBodies.length === 2, `start expected parent + node sessions, got ${truncate(JSON.stringify(startBodies))}`);
+      const parentSid = kernelInfo(dshDir, 'openchamber父会话');
+      expect(parentSid && fakeOc.sessions.has(parentSid), `project parent session=${parentSid}`);
+      const parentBody = startBodies[0];
+      expect(
+        parentBody?.title === `Blueprint · ${path.basename(dshDir)}` && parentBody?.agent === 'build' &&
+          parentBody?.location?.directory === path.resolve(dshDir) && !('parentID' in parentBody),
+        `DSH project parent body=${truncate(JSON.stringify(parentBody))}`,
+      );
+      const nodeBody = startBodies.find((b) => b && Object.prototype.hasOwnProperty.call(b, 'parentID'));
+      expect(
+        nodeBody?.title === dshTitle && nodeBody?.agent === 'orchestrator' && nodeBody?.parentID === parentSid &&
+          !('model' in nodeBody),
+        `DSH node session body=${truncate(JSON.stringify(nodeBody))}`,
+      );
+      const n2 = await stateNodeById(expectedId);
+      const newSid = n2?.sessionId;
+      expect(newSid && newSid !== dshSid && fakeOc.sessions.get(newSid)?.parentID === parentSid, `state after DSH start=${truncate(JSON.stringify(n2))}`);
+      expect(n2?.status === 'idle' && n2?.versionCount === 2 && n2?.currentVersion === 2 && n2?.hasRun === true, `DSH state after start=${truncate(JSON.stringify(n2))}`);
+      expect(n2?.model === null && n2?.agent === 'orchestrator', `model/agent after start=${truncate(JSON.stringify(n2))}`);
+      const startPrompts = fakeOc.counters.prompts.slice(promptsBeforeStart).filter((p) => p.sessionId === newSid);
+      const firstPrompt = startPrompts[0]?.text ?? '';
+      expect(
+        firstPrompt.includes('【开场】') && firstPrompt.includes('【开工】') && firstPrompt.includes(dshPrompt),
+        `DSH first prompt=${truncate(firstPrompt, 500)}`,
+      );
+      expect(rowOfN0()?.类型 === '普通' && rowOfN0()?.会话 === newSid, `DSH node row after start=${truncate(JSON.stringify(rowOfN0()))}`);
+      expect(kernelInfo(dshDir, 'openchamberId:N0') === null, 'start must not backfill openchamberId into DSH db');
+      expect(kernelInfo(dshDir, `openchamber开场:N0`)?.includes(newSid) === true, 'start should record per-session opening marker');
+      const msgAfter = await invoke('GET', `/nodes/${encodeURIComponent(expectedId)}/messages`);
+      expectStatus(msgAfter, 200, 'GET messages after DSH start');
+      expect(Array.isArray(msgAfter.json?.messages) && msgAfter.json.messages.length >= 1, `messages after start=${truncate(JSON.stringify(msgAfter.json))}`);
+
+      // --- DSH receipt reply flows through 用户回了 on the usable session (before say clears pending receipts)
+      const promptsBeforeReply = fakeOc.counters.prompts.length;
+      const receiptReply = await invoke('POST', `/nodes/${encodeURIComponent(expectedId)}/receipts/reply`, { json: { text: '继续' } });
+      expectStatus(receiptReply, 200, 'POST /nodes/:id/receipts/reply for DSH receipt');
+      const replyPrompt = fakeOc.counters.prompts.slice(promptsBeforeReply).find((p) => p.sessionId === newSid);
+      expect(
+        replyPrompt?.text.includes('【用户回了】') && replyPrompt.text.includes('继续'),
+        `DSH receipt reply prompt=${truncate(JSON.stringify(replyPrompt))}`,
+      );
+      const receiptsAfter = await invoke('GET', '/receipts');
+      expect(!(receiptsAfter.json?.receipts ?? []).some((r) => r.id === 'Q1' && r.nodeId === expectedId), 'DSH receipt should be answered after reply');
+
+      // --- external delete of the new OpenCode session: say auto-rebuilds a fresh session under the same parent
+      fakeOc.sessions.delete(newSid);
+      const bodiesBeforeSay = fakeOc.counters.sessionCreateBodies.length;
+      const promptsBeforeSay = fakeOc.counters.prompts.length;
+      const say = await invoke('POST', `/nodes/${encodeURIComponent(expectedId)}/say`, { json: { text: '会话被删后我说一句' } });
+      expectStatus(say, 200, 'POST /nodes/:id/say after external session delete');
+      const sayBodies = fakeOc.counters.sessionCreateBodies.slice(bodiesBeforeSay);
+      expect(
+        sayBodies.length === 1 && sayBodies[0]?.parentID === parentSid && sayBodies[0]?.agent === 'orchestrator' && !('model' in sayBodies[0]),
+        `say rebuild session body=${truncate(JSON.stringify(sayBodies))}`,
+      );
+      const n3 = await stateNodeById(expectedId);
+      const rebuiltSid = n3?.sessionId;
+      expect(
+        rebuiltSid && rebuiltSid !== newSid && rebuiltSid !== dshSid && fakeOc.sessions.has(rebuiltSid) &&
+          n3?.versionCount === 3 && n3?.currentVersion === 3,
+        `state after say rebuild=${truncate(JSON.stringify(n3))}`,
+      );
+      const sayPrompt = fakeOc.counters.prompts.slice(promptsBeforeSay).find((p) => p.sessionId === rebuiltSid);
+      expect(
+        sayPrompt?.text.includes('会话被删后我说一句') && sayPrompt.text.includes('【开场】') && sayPrompt.text.includes('【开工】'),
+        `say prompt after rebuild=${truncate(JSON.stringify(sayPrompt))}`,
+      );
+      return 'open invalid 400/404; open DSH added:true idempotent added:false no session created; /state fallback id node-<hash>-N0 stable, agent orchestrator, prompt from 节点文件, model null, hasRun true; endpoints 200; start clears session-<uuid> -> parent+node session (orchestrator, no invalid model) + 开场+开工, 类型 stays 普通, no openchamberId; receipt reply sends 用户回了; external delete auto-rebuilds on say';
     });
 
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');

@@ -45,7 +45,7 @@ import {
   你开口,
   关闭收件提醒
 } from "./内核/收件.js";
-import { 记已知外部类型 } from "./外部agent/目录.js";
+import { 记已知外部类型, 是外部agent类型 } from "./外部agent/目录.js";
 import { 开场段, 准备节点关系, 开工话, 继续话, 填 } from "./看得到.js";
 import { 节选 } from "./页.js";
 import { 会话器Of } from "./会话器.js";
@@ -224,8 +224,10 @@ async function deleteOcSession(sessionId) {
     try {
       text = await response.text();
     } catch {}
-    if (response.ok || response.status === 404)
+    if (response.ok || response.status === 404) {
+      aliveOcSessions.delete(sessionId);
       return { ok: true };
+    }
     return { ok: false, error: `OpenCode DELETE ${pathname} 返回 ${response.status}: ${text.slice(0, 400) || "(空响应)"}` };
   } catch (error) {
     return { ok: false, error: messageOf(error) };
@@ -293,6 +295,24 @@ async function fetchActiveSessions() {
 }
 const MODELS_TTL_MS = 30000;
 let modelsCache = null;
+const MODELS_BY_DIR_LIMIT = 20;
+const modelsByDir = new Map;
+let lastKnownModels = null;
+function rememberKnownModels(directory, models) {
+  if (!models.length)
+    return;
+  lastKnownModels = models;
+  try {
+    const key = path.resolve(directory);
+    modelsByDir.set(key, models);
+    while (modelsByDir.size > MODELS_BY_DIR_LIMIT) {
+      const oldest = modelsByDir.keys().next().value;
+      if (oldest === undefined)
+        break;
+      modelsByDir.delete(oldest);
+    }
+  } catch {}
+}
 const EMPTY_CATALOG_RETRIES = 5;
 const EMPTY_CATALOG_RETRY_MS = 300;
 const waitForEmptyCatalogRetry = () => new Promise((resolve) => setTimeout(resolve, EMPTY_CATALOG_RETRY_MS));
@@ -359,10 +379,56 @@ async function fetchModels(directory, force = false) {
   }
   if (models.length > 0) {
     modelsCache = { at: Date.now(), directory, models };
+    rememberKnownModels(directory, models);
   } else if (modelsCache && modelsCache.directory === directory) {
     modelsCache = null;
   }
   return models;
+}
+function publicModelOf(db, 编号) {
+  const ocModel = kernelModelToApi(节点模型(db, 编号));
+  if (!ocModel)
+    return null;
+  const dirRaw = publicDirectoryOf(db, 编号) ?? 根Of库(db) ?? "";
+  let models = null;
+  if (dirRaw) {
+    try {
+      models = modelsByDir.get(path.resolve(String(dirRaw))) ?? null;
+    } catch {
+      models = null;
+    }
+  }
+  if (!models)
+    models = lastKnownModels;
+  if (!models) {
+    return /^deepseek/i.test(ocModel.providerID) || /^dsh/i.test(ocModel.providerID) ? null : ocModel;
+  }
+  const info = models.find((item) => item.providerID === ocModel.providerID && item.id === ocModel.id);
+  if (!info)
+    return null;
+  if (ocModel.variant && !info.variants.some((variant) => variant.id === ocModel.variant)) {
+    return { providerID: ocModel.providerID, id: ocModel.id };
+  }
+  return ocModel;
+}
+async function resolveUsableSessionModel(root, kernelModel) {
+  const ocModel = kernelModelToApi(kernelModel);
+  if (!ocModel)
+    return null;
+  let models;
+  try {
+    models = await fetchModels(root);
+  } catch (error) {
+    console.warn(`[blueprint] 校验会话模型失败，改用默认模型 (${root}): ${messageOf(error)}`);
+    return null;
+  }
+  const info = models.find((item) => item.providerID === ocModel.providerID && item.id === ocModel.id);
+  if (!info)
+    return null;
+  if (ocModel.variant && !info.variants.some((variant) => variant.id === ocModel.variant)) {
+    return { providerID: ocModel.providerID, id: ocModel.id };
+  }
+  return ocModel;
 }
 async function validateModel(raw, directory) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -1218,8 +1284,25 @@ function numOf(编号) {
   const n = Number(String(编号 ?? "").replace(/^N/, ""));
   return Number.isInteger(n) && n >= 0 ? n : 0;
 }
-function openchamberIdOf(db, 编号) {
+function shortRootHash(root) {
+  const key = path.resolve(String(root || ""));
+  return key ? crypto.createHash("sha1").update(key).digest("hex").slice(0, 8) : "00000000";
+}
+function storedOpenchamberIdOf(db, 编号) {
   return 项目信息(db, `openchamberId:${编号}`) ?? "";
+}
+function openchamberIdOf(db, 编号) {
+  const stored = storedOpenchamberIdOf(db, 编号);
+  if (stored)
+    return stored;
+  const root = String(根Of库(db) ?? "");
+  return `node-${shortRootHash(root)}-${String(编号)}`;
+}
+function parseFallbackNodeId(id) {
+  const match = /^node-([0-9a-f]{8})-(N\d+)$/i.exec(String(id ?? "").trim());
+  if (!match)
+    return null;
+  return { hash: match[1].toLowerCase(), 编号: match[2] };
 }
 function readJsonInfo(db, key) {
   const raw = 项目信息(db, key);
@@ -1239,9 +1322,12 @@ function publicDirectoryOf(db, 编号) {
 }
 function agentOf(节) {
   const type = 节?.类型;
-  if (!type || type === "普通" || type === "专家")
+  if (!type)
     return DEFAULT_AGENT;
-  return String(type);
+  const text = String(type);
+  if (!是外部agent类型(text))
+    return DEFAULT_AGENT;
+  return text;
 }
 function flagOf(节) {
   if (节?.标记色 === "red")
@@ -1256,12 +1342,21 @@ function positionOfNode(db, 编号) {
   } catch {}
   return null;
 }
+function isOpenCodeSessionId(sessionId) {
+  return /^ses[_-]/i.test(String(sessionId ?? ""));
+}
+function isForeignSessionId(sessionId) {
+  const sid = sessionId ? String(sessionId) : "";
+  return !!sid && !isOpenCodeSessionId(sid);
+}
 function sessionHasRun(db, 编号, sessionId) {
   const sid = sessionId ? String(sessionId) : "";
   if (!sid)
     return false;
   const opened = openedSessionsOf(db, 编号);
   if (opened.includes(sid))
+    return true;
+  if (isForeignSessionId(sid))
     return true;
   return opened.length === 0 && 项目信息(db, `openchamber已跑过:${编号}`) === "1";
 }
@@ -1270,7 +1365,17 @@ function hasRunOf(db, 编号, 节) {
   return sessionHasRun(db, 编号, node?.会话);
 }
 function promptOf(db, 编号) {
-  return 项目信息(db, `openchamber提示词:${编号}`) ?? "";
+  const stored = 项目信息(db, `openchamber提示词:${编号}`);
+  if (stored !== null && stored !== undefined)
+    return stored;
+  const root = String(根Of库(db) ?? "");
+  if (!root)
+    return "";
+  try {
+    return 节点文件(root, 编号);
+  } catch {
+    return "";
+  }
 }
 function locateById(id) {
   const text = String(id ?? "");
@@ -1289,6 +1394,16 @@ function locateById(id) {
     const 节 = 节点Of(db, 编号);
     if (节)
       return { root, db, 编号, 节 };
+  }
+  const fallback = parseFallbackNodeId(text);
+  if (fallback) {
+    for (const { root, db } of rootsWithDb()) {
+      if (shortRootHash(root) !== fallback.hash)
+        continue;
+      const 节 = 节点Of(db, fallback.编号);
+      if (节)
+        return { root, db, 编号: fallback.编号, 节 };
+    }
   }
   return null;
 }
@@ -1327,6 +1442,17 @@ function resolveNodeRefInDb(db, raw) {
         return 节;
     }
   } catch {}
+  const fallback = parseFallbackNodeId(text);
+  if (fallback) {
+    try {
+      const root = String(根Of库(db) ?? "");
+      if (root && shortRootHash(root) === fallback.hash) {
+        const 节 = 节点Of(db, fallback.编号);
+        if (节)
+          return 节;
+      }
+    } catch {}
+  }
   const match = /^[Nn]?(\d+)$/.exec(text);
   if (!match)
     return null;
@@ -1383,7 +1509,8 @@ function publicNode(loc, status) {
   const receipts = pendingReceiptsForNode(db, 编号);
   const number = numOf(编号);
   const versions = versionsPayload(db, 编号, 节);
-  const parentId = 节?.上一层 ? openchamberIdOf(db, 节.上一层) || null : null;
+  const parentExists = 节?.上一层 ? !!节点Of(db, 节.上一层) : false;
+  const parentId = parentExists ? openchamberIdOf(db, 节.上一层) : null;
   return {
     id: openchamberIdOf(db, 编号),
     number,
@@ -1397,7 +1524,7 @@ function publicNode(loc, status) {
     status,
     pendingCount: pend.length,
     waitingReason: waitingReasonFor(pend),
-    model: kernelModelToApi(节点模型(db, 编号)),
+    model: publicModelOf(db, 编号),
     agent: agentOf(节),
     error: errorFor(节?.会话),
     position: positionOfNode(db, 编号),
@@ -1460,7 +1587,7 @@ function publicTrashEntry(item) {
   const prompt = promptOf(db, 编号);
   const parentId = node?.上一层 ? openchamberIdOf(db, String(node.上一层)) || null : null;
   const sessionId = node?.会话 ?? null;
-  const model = kernelModelToApi(节点模型(db, 编号));
+  const model = publicModelOf(db, 编号);
   return {
     id,
     number,
@@ -1501,6 +1628,27 @@ function findTrashRaw(id) {
       if (listed)
         return { root, db, 编号, row: null };
     } catch {}
+  }
+  const fallback = parseFallbackNodeId(text);
+  if (fallback) {
+    for (const { root, db } of rootsWithDb()) {
+      if (shortRootHash(root) !== fallback.hash)
+        continue;
+      const 编号 = fallback.编号;
+      let recycled = null;
+      try {
+        recycled = db.prepare(`SELECT * FROM "节点回收" WHERE "编号" = ?`).get(编号);
+      } catch {
+        recycled = null;
+      }
+      if (recycled)
+        return { root, db, 编号, row: recycled };
+      try {
+        const listed = 回收节点们(db).some((e) => String(e.编号) === 编号);
+        if (listed)
+          return { root, db, 编号, row: null };
+      } catch {}
+    }
   }
   return null;
 }
@@ -1711,6 +1859,7 @@ function publicReceipt(db, 件) {
   };
 }
 const ocAgents = new Map;
+const aliveOcSessions = new Set;
 const idleHandled = new Set;
 const lastTurnText = new Map;
 function ocAgentOf(sessionId) {
@@ -1767,15 +1916,28 @@ function setProjectMetaParentSession(root, sessionId) {
 async function probeOcSession(sessionId) {
   try {
     await ocRequest("GET", `/api/session/${encodeURIComponent(sessionId)}`);
+    aliveOcSessions.add(sessionId);
     return "alive";
   } catch (error) {
     if (error instanceof OcError) {
       const match = /返回 (\d{3}):/.exec(error.message);
-      if (match && Number(match[1]) === 404)
+      if (match && Number(match[1]) === 404) {
+        aliveOcSessions.delete(sessionId);
         return "missing";
+      }
     }
     return "unknown";
   }
+}
+async function sessionProbeCached(sessionId) {
+  if (!sessionId)
+    return "missing";
+  if (aliveOcSessions.has(sessionId))
+    return "alive";
+  return probeOcSession(sessionId);
+}
+function isNotFoundOcError(error) {
+  return error instanceof OcError && /返回 404:/.test(error.message);
 }
 async function parentSessionAlive(sessionId) {
   return await probeOcSession(sessionId) !== "missing";
@@ -1812,6 +1974,7 @@ async function ensureProjectParentSession(root) {
   if (!sid) {
     throw new OcError("opencode-bad-response", 502, `创建项目父会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
   }
+  aliveOcSessions.add(sid);
   try {
     记项目信息(db, PROJECT_PARENT_SESSION_KEY, sid);
   } catch (error) {
@@ -1828,13 +1991,29 @@ const ocSessionApi = {
     return 会话 ? sseBusy.get(String(会话)) === true : false;
   },
   async 拿(会话, opts = {}) {
-    if (会话) {
-      const sid = String(会话);
-      return { agent: ocAgentOf(sid), 会话: sid, 新开: false };
-    }
     const root = String(opts.根 || DEFAULT_DIRECTORY);
     const db = openRootDb(root);
     const 编号 = String(opts.编号 ?? "");
+    if (会话) {
+      const sid = String(会话);
+      if (isOpenCodeSessionId(sid)) {
+        return { agent: ocAgentOf(sid), 会话: sid, 新开: false };
+      }
+      if (db && 编号) {
+        const 节 = 节点Of(db, 编号);
+        if (节 && String(节.会话 ?? "") === sid) {
+          try {
+            记会话(db, 编号, null);
+          } catch (error) {
+            console.warn(`[blueprint] 清 ${编号} 的 DSH 会话指针失败: ${messageOf(error)}`);
+          }
+          clearNodeSessionMarkers(db, 编号);
+          aliveOcSessions.delete(sid);
+          if (!locateBySession(sid))
+            dropSessionState(sid);
+        }
+      }
+    }
     const 节 = db ? 节点Of(db, 编号) : null;
     if (!节)
       throw new Error(`没有节点 ${编号}`);
@@ -1844,7 +2023,7 @@ const ocSessionApi = {
       agent: agentOf(节),
       parentID: parentSessionId
     };
-    const ocModel = kernelModelToApi(opts.模型);
+    const ocModel = await resolveUsableSessionModel(root, opts.模型);
     if (ocModel)
       body.model = ocModel;
     const created = await ocRequest("POST", "/api/session", body);
@@ -1852,6 +2031,7 @@ const ocSessionApi = {
     if (!sid) {
       throw new OcError("opencode-bad-response", 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
     }
+    aliveOcSessions.add(sid);
     idleHandled.delete(sid);
     return { agent: ocAgentOf(sid), 会话: sid, 新开: true };
   },
@@ -1869,61 +2049,81 @@ const ocSessionApi = {
 };
 const 会话器OfCached = (root) => 会话器Of({ 会话: ocSessionApi }, root);
 async function sendPromptToNode(root, db, 编号, coreText, opts = {}) {
-  const 节 = 节点Of(db, 编号);
-  if (!节)
-    throw new HttpError(404, "node-not-found", `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
-  const sessionId = 节.会话;
-  if (!sessionId)
-    throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
-  const opened = openedSessionsOf(db, 编号).includes(sessionId);
-  const parts = [];
-  let rel = null;
-  let openingText = "";
-  try {
-    if (!opened) {
-      openingText = buildOpeningBlock(root, db, 节);
-      parts.push(openingText);
-      rel = 准备节点关系(root, 编号, { 开场: openingText, 会话: sessionId });
-    } else {
-      rel = 准备节点关系(root, 编号, { 会话: sessionId });
-      if (rel && rel.更新) {
-        const body = String(rel.更新).replace(/^【当前关系】\n?/, "");
-        const table = 分工表文字(root);
-        parts.push(`【当前关系】
+  let attempt = 0;
+  for (;; ) {
+    const 节 = 节点Of(db, 编号);
+    if (!节)
+      throw new HttpError(404, "node-not-found", `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
+    const sessionId = 节.会话;
+    if (!sessionId)
+      throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+    const opened = openedSessionsOf(db, 编号).includes(sessionId);
+    const parts = [];
+    let rel = null;
+    let openingText = "";
+    try {
+      if (!opened) {
+        openingText = buildOpeningBlock(root, db, 节);
+        parts.push(openingText);
+        rel = 准备节点关系(root, 编号, { 开场: openingText, 会话: sessionId });
+      } else {
+        rel = 准备节点关系(root, 编号, { 会话: sessionId });
+        if (rel && rel.更新) {
+          const body = String(rel.更新).replace(/^【当前关系】\n?/, "");
+          const table = 分工表文字(root);
+          parts.push(`【当前关系】
 【结构变了】
 ${body}${table ? `
 
 【分工表】
 ${table}` : ""}`);
+        }
       }
+    } catch (error) {
+      console.warn(`[blueprint] ${编号} 的注入块没拼出来: ${messageOf(error)}`);
     }
-  } catch (error) {
-    console.warn(`[blueprint] ${编号} 的注入块没拼出来: ${messageOf(error)}`);
-  }
-  if (coreText)
-    parts.push(coreText);
-  const text = parts.join(`
+    const hasStartHeading = /^【(开工|继续)】/.test(coreText.trimStart());
+    if (!opened && !hasStartHeading)
+      parts.push(`【开工】
+${开工话()}`);
+    if (coreText)
+      parts.push(coreText);
+    const text = parts.join(`
 
 `);
-  clearSessionError(sessionId);
-  try {
-    const payload = { text };
-    if (opts.delivery)
-      payload.delivery = opts.delivery;
-    await ocRequest("POST", sessionPath(sessionId, "/prompt"), payload);
-  } catch (error) {
-    setSessionError(sessionId, messageOf(error));
-    throw error;
-  }
-  idleHandled.delete(sessionId);
-  if (!opened && openingText) {
+    clearSessionError(sessionId);
     try {
-      recordOpenedSession(db, 编号, sessionId);
+      const payload = { text };
+      if (opts.delivery)
+        payload.delivery = opts.delivery;
+      await ocRequest("POST", sessionPath(sessionId, "/prompt"), payload);
+    } catch (error) {
+      if (attempt === 0 && isNotFoundOcError(error)) {
+        const current = 节点Of(db, 编号);
+        if (current && String(current.会话 ?? "") === sessionId) {
+          try {
+            await replaceDeadNodeSession(root, db, 编号, sessionId);
+            attempt += 1;
+            continue;
+          } catch (rebuildError) {
+            console.warn(`[blueprint] ${编号} 的失效会话没能重建: ${messageOf(rebuildError)}`);
+          }
+        }
+      }
+      setSessionError(sessionId, messageOf(error));
+      throw error;
+    }
+    idleHandled.delete(sessionId);
+    if (!opened && openingText) {
+      try {
+        recordOpenedSession(db, 编号, sessionId);
+      } catch {}
+    }
+    try {
+      rel?.已送?.(sessionId);
     } catch {}
+    return;
   }
-  try {
-    rel?.已送?.(sessionId);
-  } catch {}
 }
 function openedSessionsOf(db, 编号) {
   const raw = readJsonInfo(db, `openchamber开场:${编号}`);
@@ -1963,26 +2163,50 @@ ${body.replace(/\n{3,}/g, `
 
 `).trim()}${decisionBlock}${tableBlock}`;
 }
-async function ensureNodeSession(root, db, 编号) {
-  const 节 = 节点Of(db, 编号);
-  if (!节)
-    throw new HttpError(404, "node-not-found", `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
-  if (节.会话)
-    return { 节, 会话: String(节.会话) };
-  let hasVersions = false;
+async function replaceDeadNodeSession(root, db, 编号, deadSid) {
   try {
-    hasVersions = 版本们(db, 编号).length > 0;
-  } catch {
-    hasVersions = false;
+    记会话(db, 编号, null);
+  } catch (error) {
+    console.warn(`[blueprint] 清 ${编号} 的失效会话指针失败: ${messageOf(error)}`);
   }
-  if (!hasVersions)
-    throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+  clearNodeSessionMarkers(db, 编号);
+  aliveOcSessions.delete(deadSid);
+  if (!locateBySession(deadSid))
+    dropSessionState(deadSid);
   await 会话器OfCached(root).拿(编号);
   const fresh = 节点Of(db, 编号);
   if (!fresh?.会话)
     throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
   return { 节: fresh, 会话: String(fresh.会话) };
 }
+async function ensureUsableNodeSession(root, db, 编号) {
+  const 节 = 节点Of(db, 编号);
+  if (!节)
+    throw new HttpError(404, "node-not-found", `节点不存在: ${openchamberIdOf(db, 编号) || 编号}`);
+  if (节.会话) {
+    const sid = String(节.会话);
+    const probe = await sessionProbeCached(sid);
+    if (probe !== "missing")
+      return { 节, 会话: sid };
+    const replaced = await replaceDeadNodeSession(root, db, 编号, sid);
+    return { ...replaced, 新开: true };
+  }
+  let hasVersions = false;
+  try {
+    hasVersions = 版本们(db, 编号).length > 0;
+  } catch {
+    hasVersions = false;
+  }
+  const nativeForeign = !storedOpenchamberIdOf(db, 编号);
+  if (!hasVersions && !nativeForeign)
+    throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+  await 会话器OfCached(root).拿(编号);
+  const fresh = 节点Of(db, 编号);
+  if (!fresh?.会话)
+    throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+  return { 节: fresh, 会话: String(fresh.会话), 新开: true };
+}
+const ensureNodeSession = ensureUsableNodeSession;
 async function isSessionRunning(sessionId) {
   if (sseBusy.get(sessionId) === true)
     return true;
@@ -2332,6 +2556,7 @@ function interruptionText(reason) {
 function dropSessionState(sessionId) {
   if (!sessionId)
     return;
+  aliveOcSessions.delete(sessionId);
   pendingBySession.delete(sessionId);
   liveBySession.delete(sessionId);
   sseBusy.delete(sessionId);
@@ -3256,6 +3481,126 @@ async function handlePatchProject(req, res) {
   writeBlueprintFile(loadSettings());
   sendJson(res, 200, { ok: true, project: projectOut(resolved, projectCounts().get(resolved) ?? 0) });
 }
+async function handleOpenProject(req, res) {
+  const body = await readJsonBody(req);
+  const raw = textField(body, "directory");
+  const input = (raw ?? "").trim();
+  if (!input)
+    throw new HttpError(400, "invalid-directory", "缺少 directory");
+  if (/[\x00-\x1f]/.test(input))
+    throw new HttpError(400, "invalid-directory", "directory 含有非法控制字符");
+  if (!path.isAbsolute(input))
+    throw new HttpError(400, "invalid-directory", `directory 必须是绝对路径: ${input}`);
+  const resolved = path.resolve(input);
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new HttpError(404, "invalid-directory", `项目目录不存在: ${resolved}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new HttpError(400, "invalid-directory", `不是文件夹目录: ${resolved}`);
+  }
+  const dbPath = path.join(resolved, "系统文档", "信息.db");
+  let dbStat = null;
+  try {
+    dbStat = fs.statSync(dbPath);
+  } catch {
+    dbStat = null;
+  }
+  if (!dbStat || !dbStat.isFile()) {
+    const looksLikeDocsDir = path.basename(resolved).toLowerCase() === "系统文档" || fs.existsSync(path.join(resolved, "信息.db"));
+    const hint = looksLikeDocsDir ? "（请提供项目的根目录，而不是 系统文档 目录或其下的文件）" : "";
+    throw new HttpError(404, "not-blueprint-project", `这个目录下没有 系统文档\\信息.db，不是 Blueprint 项目${hint}: ${resolved}`);
+  }
+  const alreadyKnown = projectDirectoryKnown(resolved);
+  const root = registerRoot(resolved);
+  const current = projectMetaOf(root);
+  const nextMeta = sanitizeProjectMetaEntry({ ...current, lastOpenedAt: Date.now() });
+  if (nextMeta)
+    projectMetaMap.set(root, nextMeta);
+  else
+    projectMetaMap.delete(root);
+  writeBlueprintFile(loadSettings());
+  const project = projectOut(root, projectCounts().get(root) ?? 0);
+  sendJson(res, 200, { ok: true, project, added: !alreadyKnown });
+}
+const DSH_PROJECT_SCAN_SKIP = new Set(["node_modules", ".git", ".blueprint", "系统文档", "回收站", "System Volume Information", "$RECYCLE.BIN"]);
+const DSH_PROJECT_SCAN_MAX_DEPTH = 6;
+const DSH_PROJECT_SCAN_MAX_DIRS = 3000;
+function collectBlueprintProjectsUnder(dir, out, budget) {
+  const walk = (current, depth) => {
+    if (budget.seen >= DSH_PROJECT_SCAN_MAX_DIRS || depth > DSH_PROJECT_SCAN_MAX_DEPTH)
+      return;
+    budget.seen += 1;
+    try {
+      if (!fs.statSync(current).isDirectory())
+        return;
+    } catch {
+      return;
+    }
+    try {
+      const dbFile = path.join(current, "系统文档", "信息.db");
+      if (fs.existsSync(dbFile) && fs.statSync(dbFile).isFile()) {
+        out.add(path.resolve(current));
+        return;
+      }
+    } catch {}
+    let entries = [];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory())
+        continue;
+      if (entry.name.startsWith(".") || DSH_PROJECT_SCAN_SKIP.has(entry.name))
+        continue;
+      walk(path.join(current, entry.name), depth + 1);
+    }
+  };
+  walk(path.resolve(dir), 0);
+}
+function handleDshProjects(res) {
+  const storeFile = path.join(os.homedir(), ".dsh", "blueprint", "项目存储.json");
+  const roots = [];
+  let defaultRoot = null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(storeFile, "utf8"));
+    if (raw && typeof raw === "object") {
+      if (Array.isArray(raw.roots)) {
+        for (const item of raw.roots) {
+          if (typeof item === "string" && item.trim())
+            roots.push(path.resolve(item.trim()));
+          else if (item && typeof item === "object") {
+            if (typeof item.root === "string" && item.root.trim())
+              roots.push(path.resolve(item.root.trim()));
+            else if (typeof item.path === "string" && item.path.trim())
+              roots.push(path.resolve(item.path.trim()));
+            else if (typeof item.directory === "string" && item.directory.trim())
+              roots.push(path.resolve(item.directory.trim()));
+          }
+        }
+      }
+      if (typeof raw.defaultRoot === "string" && raw.defaultRoot.trim())
+        defaultRoot = path.resolve(raw.defaultRoot.trim());
+    }
+  } catch {}
+  const uniqueRoots = [...new Set(roots)];
+  const found = new Set;
+  const budget = { seen: 0 };
+  for (const root of uniqueRoots)
+    collectBlueprintProjectsUnder(root, found, budget);
+  if (defaultRoot)
+    collectBlueprintProjectsUnder(defaultRoot, found, budget);
+  const candidates = [...found].sort((a, b) => a < b ? -1 : a > b ? 1 : 0).map((directory) => ({
+    directory,
+    name: directoryBasename(directory),
+    registered: knownRoots.has(directory)
+  }));
+  sendJson(res, 200, { ok: true, roots: uniqueRoots, defaultRoot, candidates });
+}
 function clearNodeSessionMarkers(db, 编号) {
   try {
     db.prepare('DELETE FROM "项目信息" WHERE "键" IN (?, ?)').run(`openchamber开场:${编号}`, `openchamber已跑过:${编号}`);
@@ -3512,6 +3857,7 @@ async function handleCreateNode(req, res) {
   if (!sessionId) {
     throw new OcError("opencode-bad-response", 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
   }
+  aliveOcSessions.add(sessionId);
   registerRoot(root);
   const db = openOrCreateRootDb(root);
   try {
@@ -3669,8 +4015,12 @@ async function handleNodeModel(req, res, id) {
   else {
     next = await validateModel(body.model, dir);
     const 节 = 节点Of(db, 编号);
-    if (节?.会话)
-      await ocRequest("POST", sessionPath(String(节.会话), "/model"), { model: next });
+    if (节?.会话) {
+      const sid = String(节.会话);
+      const probe = isForeignSessionId(sid) ? "missing" : await probeOcSession(sid);
+      if (probe === "alive")
+        await ocRequest("POST", sessionPath(sid, "/model"), { model: next });
+    }
   }
   设节点模型(db, 编号, apiModelToKernel(next));
   sendJson(res, 200, { node: nodeResponse({ root, db, 编号, 节: 节点Of(db, 编号) }) });
@@ -3683,8 +4033,12 @@ async function handleNodeAgent(req, res, id) {
   const agent = await validateAgent(body.agent, dir);
   记已知外部类型(agent);
   const 节 = 节点Of(db, 编号);
-  if (节?.会话)
-    await ocRequest("POST", sessionPath(String(节.会话), "/agent"), { agent });
+  if (节?.会话) {
+    const sid = String(节.会话);
+    const probe = isForeignSessionId(sid) ? "missing" : await probeOcSession(sid);
+    if (probe === "alive")
+      await ocRequest("POST", sessionPath(sid, "/agent"), { agent });
+  }
   try {
     改节点(db, 编号, { 类型: agent, 谁: 你 });
   } catch (error) {
@@ -3733,6 +4087,8 @@ async function handleNodeVersionsSwitch(req, res, id) {
     throw new HttpError(400, "invalid-version", messageOf(error));
   }
   const 节 = 节点Of(loc.db, loc.编号);
+  if (节?.会话)
+    aliveOcSessions.delete(String(节.会话));
   const payload = versionsPayload(loc.db, loc.编号, 节);
   sendJson(res, 200, { ok: true, versions: payload.versions, currentVersion: payload.currentVersion });
 }
@@ -3900,8 +4256,9 @@ async function handleStartNode(res, id) {
     } catch {
       hasVersions = false;
     }
-    if (!hasVersions)
+    if (!hasVersions && storedOpenchamberIdOf(loc.db, loc.编号)) {
       throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+    }
   }
   const active = await fetchActiveSessions();
   const result = await startOne(loc.root, loc.db, loc.编号, active);
@@ -3910,7 +4267,7 @@ async function handleStartNode(res, id) {
 async function stopOne(db, 编号) {
   const 节 = 节点Of(db, 编号);
   const sid = 节?.会话 ? String(节.会话) : null;
-  if (!sid)
+  if (!sid || isForeignSessionId(sid))
     throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
   const wasRunning = sseBusy.get(sid) === true;
   await ocRequest("POST", sessionPath(sid, "/interrupt"));
@@ -3952,9 +4309,21 @@ async function handleNodeMessages(res, id) {
   const sid = loc.节?.会话 ? String(loc.节.会话) : null;
   if (!sid)
     throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
-  const response = await ocRequest("GET", sessionPath(sid, `/message?limit=${MESSAGE_LIMIT}&order=asc`));
-  reconcileOutcomeFromMessages(sid, response);
-  sendJson(res, 200, { messages: cleanMessages(response) });
+  if (isForeignSessionId(sid)) {
+    sendJson(res, 200, { messages: [] });
+    return;
+  }
+  try {
+    const response = await ocRequest("GET", sessionPath(sid, `/message?limit=${MESSAGE_LIMIT}&order=asc`));
+    reconcileOutcomeFromMessages(sid, response);
+    sendJson(res, 200, { messages: cleanMessages(response) });
+  } catch (error) {
+    if (isNotFoundOcError(error)) {
+      sendJson(res, 200, { messages: [] });
+      return;
+    }
+    throw error;
+  }
 }
 function handleNodePending(res, id) {
   const loc = findNodeLoc(id);
@@ -4436,6 +4805,7 @@ async function handleProposalConfirm(res, id) {
     const sid = extractCreatedSessionId(created);
     if (!sid)
       throw new OcError("opencode-bad-response", 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
+    aliveOcSessions.add(sid);
     记会话(db, 编号, sid);
   }
   for (const 项 of kernelItems) {
@@ -4772,6 +5142,18 @@ async function route(req, res) {
       return;
     }
     return sendError(res, 405, "method-not-allowed", `${method} /projects`);
+  }
+  if (pathname === "/projects/open" || pathname === "/projects/add") {
+    if (method !== "POST")
+      return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);
+    await handleOpenProject(req, res);
+    return;
+  }
+  if (pathname === "/projects/dsh") {
+    if (method !== "GET")
+      return sendError(res, 405, "method-not-allowed", `${method} /projects/dsh`);
+    handleDshProjects(res);
+    return;
   }
   if (pathname === "/projects/delete") {
     if (method !== "POST")

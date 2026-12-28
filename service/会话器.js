@@ -69,7 +69,12 @@ export function 会话器Of(api, 根) {
     if (!节) throw new Error(`没有节点 ${编号}`)
     if (节.会话) {
       记住(根, 编号, 节.会话)
-      return (await api.会话.拿(节.会话, { 根, 调用者: 调用者Of(谁) })).agent
+      const r = await api.会话.拿(节.会话, { 根, 编号, 调用者: 调用者Of(谁), 模型: 节点模型(库, 编号) })
+      if (r && r.会话 && String(r.会话) !== String(节.会话)) {
+        记会话(库, 编号, r.会话)
+        记住(根, 编号, r.会话)
+      }
+      return r.agent
     }
     const r = await api.会话.拿(null, { 根, 编号, 调用者: 调用者Of(谁), 模型: 节点模型(库, 编号) })
     if (r && r.会话) { 记会话(库, 编号, r.会话); 记住(根, 编号, r.会话) }
