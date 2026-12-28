@@ -323,6 +323,15 @@ function sanitizeStoredModel(value) {
   const variant = typeof record.variant === "string" && record.variant ? record.variant : undefined;
   return variant ? { providerID, id, variant } : { providerID, id };
 }
+function sanitizePosition(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    return null;
+  const record = value;
+  const { x, y } = record;
+  if (typeof x !== "number" || !Number.isFinite(x) || typeof y !== "number" || !Number.isFinite(y))
+    return null;
+  return { x, y };
+}
 function sanitizeNode(value) {
   if (!value || typeof value !== "object")
     return null;
@@ -331,6 +340,7 @@ function sanitizeNode(value) {
     return null;
   const model = sanitizeStoredModel(record.model);
   const agent = typeof record.agent === "string" && record.agent.trim() ? record.agent.trim() : DEFAULT_AGENT;
+  const position = sanitizePosition(record.position);
   return {
     id: record.id,
     title: typeof record.title === "string" ? record.title : record.id,
@@ -340,6 +350,7 @@ function sanitizeNode(value) {
     createdAt: typeof record.createdAt === "number" ? record.createdAt : Date.now(),
     ...typeof record.directory === "string" ? { directory: record.directory } : {},
     ...model ? { model } : {},
+    ...position ? { position } : {},
     agent
   };
 }
@@ -395,7 +406,8 @@ function publicNode(node, status) {
     waitingReason: waitingReasonFor(pend),
     model: node.model ?? null,
     agent: node.agent || DEFAULT_AGENT,
-    error: errorFor(node.sessionId)
+    error: errorFor(node.sessionId),
+    position: node.position ?? null
   };
 }
 function publicTrashNode(node) {
@@ -1364,6 +1376,17 @@ async function handlePatchNode(req, res, id) {
   const body = await readJsonBody(req);
   const store = loadStore();
   const node = findNode(store, id);
+  if ("position" in body) {
+    if (body.position === null) {
+      node.position = null;
+    } else {
+      const position = sanitizePosition(body.position);
+      if (!position) {
+        throw new HttpError(400, "invalid-position", "position 必须是 {x:number, y:number} 对象或 null");
+      }
+      node.position = position;
+    }
+  }
   const title = textField(body, "title");
   if (title !== undefined) {
     const trimmed = title.trim();
@@ -1430,6 +1453,7 @@ function handleTrashRestore(res, id) {
     createdAt: item.createdAt,
     ...item.directory !== undefined ? { directory: item.directory } : {},
     ...item.model !== undefined ? { model: item.model } : {},
+    ...item.position ? { position: item.position } : {},
     agent: item.agent || DEFAULT_AGENT
   };
   store.nodes.push(restored);
