@@ -1,6 +1,6 @@
 # Blueprint
 
-OpenChamber 本地扩展（MVP）：一张「多节点 agent 画布」。每个节点对应一个 OpenCode 会话（默认 `agent: orchestrator`，可按节点选择 OpenCode agent 作为节点类型），可以单独或批量启动、停止、发消息、看消息。
+OpenChamber 本地扩展（v0.2.0）：一张「多节点 agent 画布」。每个节点对应一个 OpenCode 会话（默认 `agent: orchestrator`，可按节点选择 OpenCode agent 作为节点类型），可以单独或批量启动、停止、发消息、看消息。支持多项目、原版 Blueprint 2.0 内核（每项目 `系统文档\信息.db`）、树状/横排画布与「流程图」视图（`.blueprint\流程图.json` 定义阶段、核验台、评审与任务类型路线）。
 
 - 侧栏面板 + 全屏页面（`contributes.panel` + `contributes.page: true`，同一份 `panel/index.html`）
 - 全部数据经 `host.serviceRequest` 走本扩展的本地 service（Node，HTTP JSON），页面不直连网络
@@ -19,6 +19,20 @@ OpenChamber 本地扩展（MVP）：一张「多节点 agent 画布」。每个�
 - **移植来源**：面板节点卡片的 UI 样式、DOM 结构、图标与版本叠浮层移植并改写自 [`@wbohui123/blueprint`](https://github.com/wbohui123-sys/blueprint) 2.0.10 的 `blueprint-canvas` 等包（`节点身份.css`、`工程蓝图.css`、`当前运行.css`、`版本叠.js`、`client.js` 等；原包许可 `AGPL-3.0-only`）。原版权归原作者 `wbohui123-sys` 所有；搬运并改写的样式集中在 `panel/original-styles.ts`（文件头部保留来源与许可说明）。
 - **内核搬运**：`service/内核/`（含 README）、`service/记忆/`、`提示词/`、`service/页.js`、`service/看得到.js`、`service/快照.js`、`service/会话器.js` 来自同上 [`@wbohui123/blueprint`](https://github.com/wbohui123-sys/blueprint) 2.0.10 的 `defaults` 包（原包许可 `AGPL-3.0-only`），按本扩展的 OpenCode 适配改写：`service/外部agent/目录.js` 用 OpenCode agent id 作为节点类型、`Agent按类型` 留空；`会话器.js`、`看得到.js` 去掉外部 worker/专家大师宿主依赖；`节点.js`/`方案.js` 改用本目录的节点类型校验；`service/会话事件.js` 未搬运。原版权归原作者 `wbohui123-sys` 所有。
 - **许可证**：本仓库当前以 **AGPL-3.0-only** 发布（根目录 `LICENSE` 为 AGPL-3.0 全文，`package.json` 的 `"license": "AGPL-3.0-only"`）。此前已提交/发布的旧版本为 MIT；许可证变更不回溯到旧提交，当前仓库及之后版本按 AGPL-3.0-only 执行。
+
+## 版本记录
+
+### 0.2.0（2026-12-28）
+
+首个公开同步到 GitHub 的完整版本（取代早期 0.1.0 MVP；许可证 AGPL-3.0-only）。
+
+- **内核**：原版 Blueprint 2.0.10 内核搬运（节点/版本/事件/方案/纸条/收件/回收站/分工表/项目记忆/会话器/看得到/提示词），每项目一份 SQLite 存在 `<项目>\系统文档\信息.db`；`blueprint.json` 瘦身为设置 + 已知项目 + 项目元数据；旧数据自动迁移备份。
+- **界面**：纸面/墨色侧栏、项目列表（编辑/星标/删除/配置流程图）+ 模板区、悬浮工具条、待确认条、详情/对话/composer、状态色与完成状态词、版本叠、方案灰卡、收件箱、回收站、项目 brief、设置。
+- **项目与会话**：项目父会话 `Blueprint · <项目名>`，节点会话折叠挂在父会话下；`POST /projects/open` 打开已有项目（含 DSH/原版 Blueprint 项目）；删除项目同时删除其 OpenCode 会话，回收站恢复自动清理失效会话指针；跨宿主兼容（`类型=普通`→orchestrator、DSH 会话/失效会话自动重建、无效模型回落默认、`.blueprint\节点\N??.md` 取 prompt）。
+- **待处理**：待确认条/收件箱跟随项目筛选（`GET /inbox|/receipts?directory=`），「全部项目」时每条带项目名标签。
+- **画布**：自动布局方向切换（竖排默认 / 横排从左到右，`localStorage['blueprint.canvas.direction']`），横排连线父右→子左，待确认灰卡随方向；拖动位置持久化。
+- **流程图视图**：通用流程定义文件 `.blueprint\流程图.json`（开始/分诊/阶段+节点+核验台+额外门禁/横切评审/任务类型路线）+ 界面「配置流程图」面板，接口 `GET/PUT /flow`；旧 `.blueprint-flow\config.json` 只读兼容；流程图可拖动（仅视图内存位置），进入/切路线/切换项目自动重排。
+- **测试**：`tests/regression.mjs` standalone 79 条 + host 回归 12 passed / 1 skipped。
 
 ## 从 GitHub 安装
 
@@ -233,7 +247,7 @@ service/会话器.js    节点 ↔ OpenCode 会话适配（失败不记会话、
 tests/regression.mjs 接口层回归脚本（--mode standalone / --mode host）
 ```
 
-## 已知边界（MVP）
+## 已知边界
 
 - 画布节点默认按父子关系自动分层，工具条方向钮在竖排（默认，从上到下）和横排（从左到右流程图）之间切换并记住 `localStorage['blueprint.canvas.direction']`；拖动过或服务端存有 `position` 的节点固定在保存的绝对位置，不随自动布局/方向切换重排；新节点、没有 `position` 的旧节点按当前方向的自动布局。切换方向只重排自动节点（不清手动位置）。
 - 画布平移/缩放状态（`host.storage` 的 `bp-view`）是宿主实例级偏好；存储不可用时只在本次会话生效。
