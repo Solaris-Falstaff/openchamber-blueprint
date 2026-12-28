@@ -3837,6 +3837,83 @@ async function handleOpenProject(req: http.IncomingMessage, res: http.ServerResp
   sendJson(res, 200, { ok: true, project, added: !alreadyKnown });
 }
 
+/**
+ * Flow view metadata (GET /flow?directory=<abs>, read-only).
+ *
+ * A Blueprint Flow project keeps its role map in
+ * `<directory>/.blueprint-flow/config.json` → `nodeRoles` (e.g. `{ intake: "N0",
+ * "phase:requirement": "N2", ... }`). The task-type routes below mirror
+ * `v2/flow-engine.mjs` TASK_TYPES / PHASE_LABELS (built in on purpose: the
+ * extension never imports the external flow engine). This endpoint never writes.
+ */
+const FLOW_PHASE_LABELS: Record<string, string> = {
+  requirement: '需求',
+  design: '设计',
+  'data-review': '数据变更核验',
+  develop: '开发',
+  test: '测试',
+  summary: '总结',
+};
+
+const FLOW_TASK_TYPES = [
+  { id: 'feature', label: '需求 / 新功能', phases: ['requirement', 'design', 'develop', 'test', 'summary'] },
+  // Deliberate Blueprint policy: a bug has no separate requirement stage.
+  { id: 'bug', label: '缺陷', phases: ['design', 'develop', 'test', 'summary'] },
+  { id: 'config', label: '配置 / 开关', phases: ['requirement', 'design', 'develop', 'test', 'summary'] },
+  {
+    id: 'data',
+    label: '数据 / 脚本',
+    phases: ['requirement', 'design', 'develop', 'test', 'summary'],
+    extraGates: [{ id: 'data-review', after: 'design', label: '数据变更核验' }],
+  },
+  { id: 'quick', label: '极小改动', phases: ['develop', 'summary'] },
+  { id: 'design-only', label: '只做设计', phases: ['requirement', 'design', 'summary'] },
+];
+
+function handleFlow(res: http.ServerResponse, url: URL): void {
+  const input = (url.searchParams.get('directory') ?? '').trim();
+  if (!input) throw new HttpError(400, 'invalid-directory', '缺少 directory');
+  if (/[\x00-\x1f]/.test(input)) throw new HttpError(400, 'invalid-directory', 'directory 含有非法控制字符');
+  if (!path.isAbsolute(input)) throw new HttpError(400, 'invalid-directory', `directory 必须是绝对路径: ${input}`);
+  const resolved = path.resolve(input);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new HttpError(404, 'invalid-directory', `项目目录不存在: ${resolved}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new HttpError(400, 'invalid-directory', `不是文件夹目录: ${resolved}`);
+  }
+  let config: any = null;
+  try {
+    config = JSON.parse(fs.readFileSync(path.join(resolved, '.blueprint-flow', 'config.json'), 'utf8'));
+  } catch {
+    config = null;
+  }
+  const rawRoles =
+    config && typeof config === 'object' && !Array.isArray(config) ? (config as Record<string, unknown>).nodeRoles : null;
+  if (!rawRoles || typeof rawRoles !== 'object' || Array.isArray(rawRoles)) {
+    sendJson(res, 200, { available: false, directory: resolved });
+    return;
+  }
+  const nodeRoles: Record<string, string> = {};
+  for (const [role, value] of Object.entries(rawRoles as Record<string, unknown>)) {
+    if (typeof value === 'string' && value.trim()) nodeRoles[role] = value;
+  }
+  if (Object.keys(nodeRoles).length === 0) {
+    sendJson(res, 200, { available: false, directory: resolved });
+    return;
+  }
+  sendJson(res, 200, {
+    available: true,
+    directory: resolved,
+    nodeRoles,
+    phaseLabels: FLOW_PHASE_LABELS,
+    taskTypes: FLOW_TASK_TYPES,
+  });
+}
+
 // Optional discovery: read ~/.dsh/blueprint/项目存储.json (roots + defaultRoot)
 // and look for child directories containing 系统文档/信息.db (read-only).
 const DSH_PROJECT_SCAN_SKIP = new Set(['node_modules', '.git', '.blueprint', '系统文档', '回收站', 'System Volume Information', '$RECYCLE.BIN']);
@@ -5457,6 +5534,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
   if (pathname === '/projects/dsh') {
     if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /projects/dsh`);
     handleDshProjects(res);
+    return;
+  }
+
+  if (pathname === '/flow') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /flow`);
+    handleFlow(res, url);
     return;
   }
 

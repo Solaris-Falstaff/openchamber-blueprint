@@ -2461,5 +2461,121 @@ select.bp-input { cursor: pointer; }
   }
   .bp-detail { flex-basis: 340px; width: 340px; }
 }
+
+/* ------------------------------------------------------------ flow view (流程图) */
+.bp-float-top .bp-btn.bp-flow-toggle[aria-pressed="true"] {
+  background: var(--chip, #f5f5f5);
+  border-color: #dadada;
+  font-weight: 700;
+}
+/* Flow view is view-only: no drag handle on cards. */
+.bp-flow-mode .bp-node-drag { display: none; }
+
+/* Route switcher bar (bottom-left, mirroring the zoom controls' paper style). */
+.bp-flow-bar {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  max-width: calc(100% - 220px);
+  padding: 3px;
+  border-radius: 2px;
+  border: 1px solid #dadada;
+  background: #fff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.07);
+  color: var(--ink, #171717);
+  font: 500 12px/1 var(--font-ui);
+}
+.bp-flow-bar-title {
+  padding: 0 6px;
+  color: var(--ink-2, #626262);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.bp-flow-type {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--ink, #171717);
+  font: 500 12px/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bp-flow-type:hover { background: var(--chip, #f5f5f5); border-color: #dadada; }
+.bp-flow-type:focus-visible { outline: 1px solid var(--ink, #171717); outline-offset: 1px; }
+.bp-flow-type.is-active { background: #171717; border-color: #171717; color: #fff; }
+.bp-flow-bar-hint {
+  padding: 0 6px;
+  color: var(--muted, #8a8a8a);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* Virtual flow elements (column titles, end card, cross-row labels): read-only. */
+.bp-flow-virtual {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: var(--font-ui, var(--bp-sans));
+}
+.bp-flow-end {
+  display: grid;
+  place-items: center;
+  border: 1px dashed var(--line-strong, #cfcfcf);
+  border-radius: 2px;
+  background: color-mix(in srgb, #fff 62%, transparent);
+  color: var(--ink-2, #626262);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.bp-flow-label {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--ink-2, #626262);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.bp-flow-label.is-skipped { color: var(--muted, #8a8a8a); opacity: 0.75; }
+.bp-flow-label-cross-title { color: var(--muted, #8a8a8a); font-weight: 500; letter-spacing: 0.06em; }
+.bp-flow-label-cross-label { color: var(--muted, #8a8a8a); font-weight: 500; font-size: 10.5px; }
+
+/* Phases skipped by the current route: grayed, dashed card + corner badge.
+   The badge sits under the card's left edge (clear of the centered + button). */
+.bp-node.bp-flow-skipped { opacity: 0.48; }
+.bp-node.bp-flow-skipped:hover { opacity: 0.72; }
+.bp-node.bp-flow-skipped .nbrick { border-style: dashed; }
+.bp-node.bp-flow-skipped::after {
+  content: '本路线跳过';
+  position: absolute;
+  left: 0;
+  bottom: -17px;
+  padding: 1px 5px;
+  border: 1px dashed color-mix(in srgb, var(--muted, #8a8a8a) 60%, transparent);
+  border-radius: 2px;
+  background: #fff;
+  color: var(--muted, #8a8a8a);
+  font: 500 9.5px/1.35 var(--font-ui, var(--bp-sans));
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* Skipped-route edges: light dashed line. */
+.bp-edge.bp-flow-edge-skipped {
+  stroke-dasharray: 4 4;
+  stroke: color-mix(in srgb, var(--bp-line, #a6a6a6) 65%, transparent);
+  opacity: 0.6;
+}
 ${ORIGINAL_STYLES}
 `;

@@ -3525,6 +3525,73 @@ async function handleOpenProject(req, res) {
   const project = projectOut(root, projectCounts().get(root) ?? 0);
   sendJson(res, 200, { ok: true, project, added: !alreadyKnown });
 }
+const FLOW_PHASE_LABELS = {
+  requirement: "需求",
+  design: "设计",
+  "data-review": "数据变更核验",
+  develop: "开发",
+  test: "测试",
+  summary: "总结"
+};
+const FLOW_TASK_TYPES = [
+  { id: "feature", label: "需求 / 新功能", phases: ["requirement", "design", "develop", "test", "summary"] },
+  { id: "bug", label: "缺陷", phases: ["design", "develop", "test", "summary"] },
+  { id: "config", label: "配置 / 开关", phases: ["requirement", "design", "develop", "test", "summary"] },
+  {
+    id: "data",
+    label: "数据 / 脚本",
+    phases: ["requirement", "design", "develop", "test", "summary"],
+    extraGates: [{ id: "data-review", after: "design", label: "数据变更核验" }]
+  },
+  { id: "quick", label: "极小改动", phases: ["develop", "summary"] },
+  { id: "design-only", label: "只做设计", phases: ["requirement", "design", "summary"] }
+];
+function handleFlow(res, url) {
+  const input = (url.searchParams.get("directory") ?? "").trim();
+  if (!input)
+    throw new HttpError(400, "invalid-directory", "缺少 directory");
+  if (/[\x00-\x1f]/.test(input))
+    throw new HttpError(400, "invalid-directory", "directory 含有非法控制字符");
+  if (!path.isAbsolute(input))
+    throw new HttpError(400, "invalid-directory", `directory 必须是绝对路径: ${input}`);
+  const resolved = path.resolve(input);
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw new HttpError(404, "invalid-directory", `项目目录不存在: ${resolved}`);
+  }
+  if (!stat.isDirectory()) {
+    throw new HttpError(400, "invalid-directory", `不是文件夹目录: ${resolved}`);
+  }
+  let config = null;
+  try {
+    config = JSON.parse(fs.readFileSync(path.join(resolved, ".blueprint-flow", "config.json"), "utf8"));
+  } catch {
+    config = null;
+  }
+  const rawRoles = config && typeof config === "object" && !Array.isArray(config) ? config.nodeRoles : null;
+  if (!rawRoles || typeof rawRoles !== "object" || Array.isArray(rawRoles)) {
+    sendJson(res, 200, { available: false, directory: resolved });
+    return;
+  }
+  const nodeRoles = {};
+  for (const [role, value] of Object.entries(rawRoles)) {
+    if (typeof value === "string" && value.trim())
+      nodeRoles[role] = value;
+  }
+  if (Object.keys(nodeRoles).length === 0) {
+    sendJson(res, 200, { available: false, directory: resolved });
+    return;
+  }
+  sendJson(res, 200, {
+    available: true,
+    directory: resolved,
+    nodeRoles,
+    phaseLabels: FLOW_PHASE_LABELS,
+    taskTypes: FLOW_TASK_TYPES
+  });
+}
 const DSH_PROJECT_SCAN_SKIP = new Set(["node_modules", ".git", ".blueprint", "系统文档", "回收站", "System Volume Information", "$RECYCLE.BIN"]);
 const DSH_PROJECT_SCAN_MAX_DEPTH = 6;
 const DSH_PROJECT_SCAN_MAX_DIRS = 3000;
@@ -5188,6 +5255,12 @@ async function route(req, res) {
     if (method !== "GET")
       return sendError(res, 405, "method-not-allowed", `${method} /projects/dsh`);
     handleDshProjects(res);
+    return;
+  }
+  if (pathname === "/flow") {
+    if (method !== "GET")
+      return sendError(res, 405, "method-not-allowed", `${method} /flow`);
+    handleFlow(res, url);
     return;
   }
   if (pathname === "/projects/delete") {

@@ -5588,6 +5588,120 @@ async function runStandalone() {
       }
     });
 
+    await runCase('16e', 'GET /flow?directory=: reads <dir>/.blueprint-flow/config.json nodeRoles (read-only) + built-in taskTypes routes', async () => {
+      const flowDir = path.join(tmpRoot, 'flow-proj');
+      fs.mkdirSync(path.join(flowDir, '.blueprint-flow'), { recursive: true });
+      const nodeRoles = {
+        intake: 'N0',
+        triage: 'N1',
+        'phase:requirement': 'N2',
+        'gate:requirement': 'N3',
+        'phase:design': 'N4',
+        'gate:design': 'N5',
+        'phase:develop': 'N6',
+        'gate:develop': 'N7',
+        'phase:test': 'N8',
+        'gate:test': 'N9',
+        'phase:summary': 'N10',
+        'gate:summary': 'N11',
+        'gate:data-review': 'N12',
+        'review:critic': 'N13',
+        'review:judge': 'N14',
+      };
+      const cfgText = JSON.stringify({ nodeRoles, extra: { keep: true } });
+      fs.writeFileSync(path.join(flowDir, '.blueprint-flow', 'config.json'), cfgText, 'utf8');
+      const res = await invoke('GET', `/flow?directory=${encodeURIComponent(flowDir)}`);
+      expectStatus(res, 200, 'GET /flow (configured project)');
+      const body = res.json ?? {};
+      expect(body.available === true, `available expected true: ${preview(res)}`);
+      expect(path.resolve(String(body.directory)) === path.resolve(flowDir), `directory mismatch: ${body.directory}`);
+      expect(JSON.stringify(body.nodeRoles) === JSON.stringify(nodeRoles), `nodeRoles not echoed verbatim: ${preview(res)}`);
+      const types = body.taskTypes;
+      expect(Array.isArray(types) && types.length === 6, `taskTypes expected 6, got ${truncate(JSON.stringify(types))}`);
+      expect(
+        types.map((type) => type.id).join(',') === 'feature,bug,config,data,quick,design-only',
+        `taskTypes order: ${types.map((type) => type.id).join(',')}`,
+      );
+      const byId = Object.fromEntries(types.map((type) => [type.id, type]));
+      const phasesOf = (id) => JSON.stringify(byId[id]?.phases);
+      expect(byId.feature.label === '需求 / 新功能', `feature label: ${byId.feature?.label}`);
+      expect(phasesOf('feature') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']), `feature phases: ${phasesOf('feature')}`);
+      expect(!byId.feature.extraGates, `feature must not carry extraGates: ${truncate(JSON.stringify(byId.feature))}`);
+      expect(byId.bug.label === '缺陷', `bug label: ${byId.bug?.label}`);
+      expect(phasesOf('bug') === JSON.stringify(['design', 'develop', 'test', 'summary']), `bug phases (no requirement): ${phasesOf('bug')}`);
+      expect(byId.config.label === '配置 / 开关', `config label: ${byId.config?.label}`);
+      expect(phasesOf('config') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']), `config phases: ${phasesOf('config')}`);
+      expect(byId.data.label === '数据 / 脚本', `data label: ${byId.data?.label}`);
+      expect(phasesOf('data') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']), `data phases: ${phasesOf('data')}`);
+      const extra = Array.isArray(byId.data?.extraGates) ? byId.data.extraGates : [];
+      expect(
+        extra.length === 1 && extra[0].id === 'data-review' && extra[0].after === 'design' && extra[0].label === '数据变更核验',
+        `data extraGates: ${truncate(JSON.stringify(byId.data?.extraGates))}`,
+      );
+      expect(byId.quick.label === '极小改动', `quick label: ${byId.quick?.label}`);
+      expect(phasesOf('quick') === JSON.stringify(['develop', 'summary']), `quick phases: ${phasesOf('quick')}`);
+      expect(byId['design-only'].label === '只做设计', `design-only label: ${byId['design-only']?.label}`);
+      expect(phasesOf('design-only') === JSON.stringify(['requirement', 'design', 'summary']), `design-only phases: ${phasesOf('design-only')}`);
+      const labels = body.phaseLabels ?? {};
+      expect(
+        labels.requirement === '需求' && labels.design === '设计' && labels.develop === '开发' && labels.test === '测试' &&
+          labels.summary === '总结' && labels['data-review'] === '数据变更核验',
+        `phaseLabels: ${truncate(JSON.stringify(labels))}`,
+      );
+      expect(fs.readFileSync(path.join(flowDir, '.blueprint-flow', 'config.json'), 'utf8') === cfgText, 'GET /flow must be read-only (config.json changed)');
+      const again = await invoke('GET', `/flow?directory=${encodeURIComponent(flowDir)}`);
+      expectStatus(again, 200, 'GET /flow (second call)');
+      expect(JSON.stringify(again.json) === JSON.stringify(body), 'GET /flow should be stable across calls');
+      return 'available true; nodeRoles echoed verbatim (15 roles); taskTypes feature,bug,config,data,quick,design-only (bug no requirement, quick develop+summary, design-only requirement+design+summary, data extraGate data-review after design); phaseLabels 6; config.json untouched';
+    });
+
+    await runCase('16f', 'GET /flow?directory=: missing/invalid nodeRoles -> 200 available:false; bad/missing/relative/file directory -> 4xx invalid-directory; POST -> 405', async () => {
+      const plainDir = path.join(tmpRoot, 'flow-plain');
+      fs.mkdirSync(plainDir, { recursive: true });
+      const plain = await invoke('GET', `/flow?directory=${encodeURIComponent(plainDir)}`);
+      expectStatus(plain, 200, 'GET /flow (directory without .blueprint-flow/config.json)');
+      expect(plain.json?.available === false, `plain project should be available:false: ${preview(plain)}`);
+      expect(path.resolve(String(plain.json?.directory)) === path.resolve(plainDir), `plain directory mismatch: ${preview(plain)}`);
+
+      const variants = [
+        ['empty-roles', JSON.stringify({ nodeRoles: {} })],
+        ['no-roles', JSON.stringify({ other: 1 })],
+        ['array-roles', JSON.stringify({ nodeRoles: ['N0'] })],
+        ['bad-json', '{"nodeRoles":'],
+        ['non-string-values', JSON.stringify({ nodeRoles: { intake: 0 } })],
+      ];
+      for (const [name, text] of variants) {
+        const dir = path.join(tmpRoot, `flow-${name}`);
+        fs.mkdirSync(path.join(dir, '.blueprint-flow'), { recursive: true });
+        fs.writeFileSync(path.join(dir, '.blueprint-flow', 'config.json'), text, 'utf8');
+        const res = await invoke('GET', `/flow?directory=${encodeURIComponent(dir)}`);
+        expectStatus(res, 200, `GET /flow (${name})`);
+        expect(res.json?.available === false, `${name}: expected available:false: ${preview(res)}`);
+        expect(fs.readFileSync(path.join(dir, '.blueprint-flow', 'config.json'), 'utf8') === text, `${name}: config.json modified by GET /flow`);
+      }
+
+      const noParam = await invoke('GET', '/flow');
+      expectStatus(noParam, 400, 'GET /flow without directory');
+      expect(noParam.json?.error === 'invalid-directory', `missing directory error: ${preview(noParam)}`);
+      const blankParam = await invoke('GET', '/flow?directory=%20%20');
+      expectStatus(blankParam, 400, 'GET /flow with blank directory');
+      expect(blankParam.json?.error === 'invalid-directory', `blank directory error: ${preview(blankParam)}`);
+      const relativeParam = await invoke('GET', `/flow?directory=${encodeURIComponent('relative/flow-dir')}`);
+      expectStatus(relativeParam, 400, 'GET /flow with relative directory');
+      expect(relativeParam.json?.error === 'invalid-directory', `relative directory error: ${preview(relativeParam)}`);
+      const missingDir = await invoke('GET', `/flow?directory=${encodeURIComponent(path.join(tmpRoot, 'no-such-flow-dir'))}`);
+      expect(missingDir.status === 404 || missingDir.status === 400, `missing directory expected 404/400, got ${missingDir.status}`);
+      expect(missingDir.json?.error === 'invalid-directory', `missing directory error: ${preview(missingDir)}`);
+      const filePath = path.join(tmpRoot, 'flow-not-a-dir.txt');
+      fs.writeFileSync(filePath, 'x', 'utf8');
+      const notDir = await invoke('GET', `/flow?directory=${encodeURIComponent(filePath)}`);
+      expectStatus(notDir, 400, 'GET /flow with a file path');
+      expect(notDir.json?.error === 'invalid-directory', `not-a-dir error: ${preview(notDir)}`);
+      const wrongMethod = await invoke('POST', `/flow?directory=${encodeURIComponent(plainDir)}`, { json: {} });
+      expectStatus(wrongMethod, 405, 'POST /flow');
+      return 'no config / empty roles / array roles / bad JSON / non-string roles -> 200 available:false; missing/blank/relative/file directory -> 400 invalid-directory; nonexistent dir -> 404; POST /flow -> 405';
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();
