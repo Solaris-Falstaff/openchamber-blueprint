@@ -88,6 +88,8 @@ type StoredNode = {
   seenRelationKey?: string;
   /** Last short summary (first paragraph of the last assistant reply, <=80 chars). */
   lastNote?: string;
+  /** Small flag on the card: 0 = none, 1 = yellow, 2 = red (`PATCH /nodes/:id { flag }`). */
+  flag?: 0 | 1 | 2;
 };
 
 /** One item of a `propose_nodes` proposal. */
@@ -252,6 +254,10 @@ type PublicNode = {
   lastNote: string;
   /** Number of pending receipts (待回答/待确认) for this node. */
   receiptCount: number;
+  /** Kind of this node's newest pending receipt ('answer' | 'confirm'), or null when none. */
+  receiptKind: ReceiptKind | null;
+  /** Small card flag: 0 = none, 1 = yellow, 2 = red. */
+  flag: 0 | 1 | 2;
 };
 
 type CleanMessage = {
@@ -673,6 +679,7 @@ function sanitizeNode(value: unknown): StoredNode | null {
   const hasRun = record.hasRun === true ? true : undefined;
   const seenRelationKey = typeof record.seenRelationKey === 'string' && record.seenRelationKey ? record.seenRelationKey : undefined;
   const lastNote = typeof record.lastNote === 'string' && record.lastNote ? record.lastNote : undefined;
+  const flag = record.flag === 0 || record.flag === 1 || record.flag === 2 ? record.flag : undefined;
   return {
     id: record.id,
     title: typeof record.title === 'string' ? record.title : record.id,
@@ -689,6 +696,7 @@ function sanitizeNode(value: unknown): StoredNode | null {
     ...(hasRun !== undefined ? { hasRun } : {}),
     ...(seenRelationKey !== undefined ? { seenRelationKey } : {}),
     ...(lastNote !== undefined ? { lastNote } : {}),
+    ...(flag !== undefined ? { flag } : {}),
   };
 }
 
@@ -913,6 +921,20 @@ function receiptCountFor(receipts: Receipt[] | undefined, nodeId: string): numbe
   return count;
 }
 
+/** Kind of the newest pending receipt of a node (null when it has none). */
+function receiptKindFor(receipts: Receipt[] | undefined, nodeId: string): ReceiptKind | null {
+  if (!Array.isArray(receipts)) return null;
+  let kind: ReceiptKind | null = null;
+  for (const receipt of receipts) {
+    if (receipt && receipt.nodeId === nodeId && receipt.status === 'pending') kind = receipt.kind;
+  }
+  return kind;
+}
+
+function nodeFlagValue(flag: StoredNode['flag']): 0 | 1 | 2 {
+  return flag === 1 || flag === 2 ? flag : 0;
+}
+
 function publicNode(node: StoredNode, status: NodeStatus, receipts?: Receipt[]): PublicNode {
   const pend = pendingFor(node.sessionId);
   const number = typeof node.number === 'number' && node.number > 0 ? node.number : 0;
@@ -937,6 +959,8 @@ function publicNode(node: StoredNode, status: NodeStatus, receipts?: Receipt[]):
     hasRun: node.hasRun === true,
     lastNote: node.lastNote ?? '',
     receiptCount: receiptCountFor(receipts, node.id),
+    receiptKind: receiptKindFor(receipts, node.id),
+    flag: nodeFlagValue(node.flag),
   };
 }
 
@@ -3627,6 +3651,15 @@ async function handlePatchNode(req: http.IncomingMessage, res: http.ServerRespon
   const body = await readJsonBody(req);
   const store = loadStore();
   const node = findNode(store, id);
+  // flag must be the number 0, 1 or 2 (strings such as "1" are rejected).
+  let nextFlag: 0 | 1 | 2 | undefined;
+  if ('flag' in body) {
+    const raw = body.flag;
+    if (raw !== 0 && raw !== 1 && raw !== 2) {
+      throw new HttpError(400, 'invalid-flag', 'flag 只能是数字 0（无）、1（黄）或 2（红）');
+    }
+    nextFlag = raw;
+  }
   // position first, so an invalid value changes nothing (not even title/prompt).
   // `null` clears the manual placement (back to auto layout); anything else that
   // is not a {x:number,y:number} object is a 400.
@@ -3651,6 +3684,7 @@ async function handlePatchNode(req: http.IncomingMessage, res: http.ServerRespon
   if (prompt !== undefined) node.prompt = prompt;
   const description = textField(body, 'description');
   if (description !== undefined) node.description = description.trim();
+  if (nextFlag !== undefined) node.flag = nextFlag;
   saveStore(store);
   if (title !== undefined || description !== undefined) await writeDivisionTable(nodeDirectory(node), store);
   sendJson(res, 200, { node: publicNode(node, liveStatus(node.sessionId, pendingFor(node.sessionId)), store.receipts) });

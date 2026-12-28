@@ -32,6 +32,18 @@ type BpModelOption = {
 /** Trimmed entry from the service's `GET /agents` (internal agents already filtered out). */
 type BpAgentOption = { id: string; name: string };
 
+/** One session version of a node (`/state` / `GET /nodes/:id/versions`). */
+type BpVersion = {
+  number: number;
+  sessionId?: string | null;
+  createdAt?: number | string;
+  lastActiveAt?: number | string;
+  title?: string;
+  current?: boolean;
+  /** Optional background-run hint (original 版本叠 shows `在后台跑`). */
+  running?: boolean;
+};
+
 type BpNode = {
   id: string;
   /** Per-directory node number and its display label (`N<number>`). */
@@ -59,6 +71,16 @@ type BpNode = {
   lastNote?: string;
   /** Number of pending receipts (待回答/待确认) for this node. */
   receiptCount?: number;
+  /** Kind of the newest pending receipt, or null when none. */
+  receiptKind?: 'answer' | 'confirm' | null;
+  /** Small card flag: 0 = none, 1 = yellow, 2 = red. */
+  flag?: 0 | 1 | 2;
+  /** First start already happened (开工 vs 继续). */
+  hasRun?: boolean;
+  /** Session versions (ascending) + counters; absent until the service exposes them. */
+  versions?: BpVersion[];
+  versionCount?: number;
+  currentVersion?: number;
 };
 
 type BpState = {
@@ -229,10 +251,11 @@ const LIVE_POLL_MS = 800;
 const BRIEF_MAX = 20000;
 /** Quick-reply phrases for a 「答」 receipt card: fill the reply box, never send directly. */
 const RECEIPT_QUICK_REPLIES = ['可以，继续', '先别做', '收到'];
-const CARD_W = 240;
-const CARD_H = 110;
-const COL_STEP = 280; // 240 card + 40 gap
-const ROW_STEP = 160; // 110 card + 50 gap
+/** Original Blueprint 2.0 tree card (compact Dock): 200×88 incl. border. */
+const CARD_W = 200;
+const CARD_H = 88;
+const COL_STEP = 280; // 200 card + 80 gap (original COL_GAP)
+const ROW_STEP = 160;
 const PAD = 32;
 const PANEL_HEIGHT = 760;
 
@@ -262,6 +285,38 @@ const STATUS_TEXT: Record<NodeStatus, string> = {
 };
 
 const WAIT_RUN_HINT = '节点正在等待批准或表单答复；再次运行会再发一次任务';
+
+// Original Blueprint 2.0 icons (blueprint-canvas/client.js, AGPL-3.0-only).
+const ICON_START =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M5 3.5 12 8 5 12.5Z" fill="currentColor"/></svg>';
+const ICON_STOP =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="4" y="4" width="8" height="8" fill="currentColor"/></svg>';
+const ICON_BUSY =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><g fill="currentColor"><circle cx="3" cy="8" r="1"/><circle cx="8" cy="8" r="1"/><circle cx="13" cy="8" r="1"/></g></svg>';
+const ICON_ADD =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>';
+const ICON_REMOVE =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 8h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/></svg>';
+const ICON_DELETE =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3 4.5h10M6.5 4.5V2.8h3v1.7M4.5 4.5l.6 8.7h5.8l.6-8.7M7 7v4M9 7v4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/></svg>';
+const ICON_SWAP =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 5.5h10M10 3l2.5 2.5L10 8M13.5 10.5h-10M6 8l-2.5 2.5L6 13" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
+const ICON_MARK =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 14V2.5M4 3h8l-2 3 2 3H4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
+const ICON_MARKED =
+  '<svg class="node-icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M4 14V2.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/><path d="M4 3h8l-2 3 2 3H4Z" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linejoin="miter"/></svg>';
+
+// Version stack geometry (ported from original 版本叠.js).
+const VS_REVEAL = 3;
+const VS_STRIP_HEIGHT = 54;
+const VS_OVERLAP = 8;
+const VS_GAP = 8;
+const VS_SCALE_STEP = 0.035;
+const VS_FADE_STEP = 0.2;
+const VS_SWITCH_DELAY_MS = 650;
+
+type CardState = 'idle' | 'run' | 'done' | 'ask';
+type CardVisual = { state: CardState; word: string; glyph: string; confirm?: boolean; title?: string };
 
 // ---------------------------------------------------------------------------
 // Module state
@@ -428,6 +483,47 @@ let liveSignature = '';
 let liveFetching = false;
 let lastObservedStatus: string | null = null;
 
+// Card agent-switch menu (outside nodesEl so the 1.5s poll never destroys it).
+let agentMenu: { nodeId: string; el: HTMLDivElement } | null = null;
+
+// Version stack overlay over a card (original 版本叠.js).
+type VersionOverlayCard = {
+  number: number;
+  sessionId?: string | null;
+  createdAt?: number | string;
+  lastActiveAt?: number | string;
+  title?: string;
+  current?: boolean;
+  fresh?: boolean;
+  running?: boolean;
+};
+
+type VersionOverlay = {
+  nodeId: string;
+  nodeTitle: string;
+  root: HTMLDivElement;
+  stack: HTMLDivElement;
+  rail: HTMLDivElement;
+  msgEl: HTMLParagraphElement | null;
+  versions: VersionOverlayCard[];
+  focus: number;
+  opened: boolean;
+  closing: boolean;
+  msg: string;
+  used: number | null;
+  creating: boolean;
+  wheelAcc: number;
+  wheelAt: number;
+  switchTimer: number;
+  switchChain: Promise<void>;
+  cardEls: Array<{ el: HTMLDivElement; card: VersionOverlayCard; index: number }>;
+  metaEls: Map<number, HTMLParagraphElement | null>;
+};
+
+let versionOverlay: VersionOverlay | null = null;
+let softNoteEl: HTMLDivElement | null = null;
+let softNoteTimer = 0;
+
 // DOM references, filled by buildShell().
 let shellEl!: HTMLDivElement;
 let liveEl!: HTMLSpanElement;
@@ -491,6 +587,7 @@ let emptyTitleEl!: HTMLDivElement;
 let emptySubEl!: HTMLDivElement;
 let modalEl!: HTMLDivElement;
 let modalTitleEl!: HTMLDivElement;
+let modalParentHint!: HTMLDivElement;
 let titleInput!: HTMLInputElement;
 let promptInput!: HTMLTextAreaElement;
 let dirSelect!: HTMLSelectElement;
@@ -885,6 +982,8 @@ function buildShell(): void {
   modal.setAttribute('aria-modal', 'true');
   modalTitleEl = div('bp-modal-title', '新建节点');
   modalTitleEl.id = 'bp-modal-title';
+  modalParentHint = div('bp-modal-parent-hint');
+  modalParentHint.hidden = true;
 
   titleInput = document.createElement('input');
   titleInput.type = 'text';
@@ -940,6 +1039,7 @@ function buildShell(): void {
 
   modal.append(
     modalTitleEl,
+    modalParentHint,
     labeledField('名称', titleInput),
     labeledField('模板', templateSelect),
     labeledField('任务描述', promptInput),
@@ -1124,8 +1224,8 @@ function buildShell(): void {
 }
 
 function bindEvents(emptyNew: HTMLButtonElement): void {
-  newBtn.addEventListener('click', openModal);
-  emptyNew.addEventListener('click', openModal);
+  newBtn.addEventListener('click', () => openModal());
+  emptyNew.addEventListener('click', () => openModal());
   projectSelect.addEventListener('change', () => {
     projectFilter = projectSelect.value;
     projectSelectSig = '';
@@ -1213,8 +1313,14 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     const actionBtn = target.closest<HTMLElement>('[data-action]');
     if (actionBtn) {
       const action = actionBtn.dataset.action;
+      const node = currentState?.nodes.find((item) => item.id === nodeId);
       if (action === 'run') void nodeAction(nodeId, 'run');
       else if (action === 'stop') void nodeAction(nodeId, 'stop');
+      else if (action === 'flag') void cycleNodeFlag(nodeId);
+      else if (action === 'delete') void doDelete(nodeId, false);
+      else if (action === 'switch-agent') openAgentMenu(nodeId, actionBtn);
+      else if (action === 'versions') openVersionOverlay(nodeId);
+      else if (action === 'add-child') openModal({ parentId: nodeId, directory: node?.directory ?? null });
       return;
     }
     selectNode(nodeId);
@@ -1455,6 +1561,10 @@ function applyState(state: BpState): void {
   // project no longer exists, and the canvas below must render with that.
   renderProjectSelect();
   const filtered = visibleNodes();
+  if (agentMenu && !filtered.some((node) => node.id === agentMenu!.nodeId)) closeAgentMenu();
+  if (versionOverlay && !filtered.some((node) => node.id === versionOverlay!.nodeId)) {
+    void closeVersionOverlay(true);
+  }
 
   if (selectedId && !state.nodes.some((node) => node.id === selectedId)) {
     clearSelection();
@@ -1710,6 +1820,7 @@ function renderCanvas(nodes: BpNode[]): void {
   // saved position, another client) rebuilds the canvas exactly once.
   const signature = JSON.stringify([
     showProjectBadges,
+    Array.isArray(agents) ? agents.map((agent) => [agent.id, agent.name]) : null,
     nodes.map((n) => {
       const pos = renderedPositions.get(n.id) ?? { x: PAD, y: PAD };
       return [
@@ -1727,6 +1838,14 @@ function renderCanvas(nodes: BpNode[]): void {
         n.description ?? '',
         n.lastNote ?? '',
         n.receiptCount ?? 0,
+        n.receiptKind ?? null,
+        n.flag ?? 0,
+        n.hasRun === true,
+        nodeVersionCount(n),
+        nodeCurrentVersion(n),
+        Array.isArray(n.versions)
+          ? n.versions.map((v) => [v.number, v.current === true, v.title ?? '', v.lastActiveAt ?? '', v.running === true])
+          : null,
         Math.round(pos.x),
         Math.round(pos.y),
       ];
@@ -1770,6 +1889,7 @@ function renderCanvas(nodes: BpNode[]): void {
     nodesEl.append(buildCard(node, pos.x, pos.y, showProjectBadges));
   }
   for (const ghost of ghosts) nodesEl.append(buildGhostCard(ghost));
+  repositionAgentMenu();
 }
 
 /** Rebuilds every edge from the given card coordinates (also used while dragging). */
@@ -1917,9 +2037,10 @@ function bindCanvasInteractions(): void {
     if (!target) return;
     const card = target.closest<HTMLElement>('[data-node-id]');
     if (card) {
-      // Only the card header (title row, never the buttons) starts a drag;
+      // Only the six-dot handle outside the card's top-left starts a drag;
       // presses elsewhere on the card fall through to the click-to-select path.
-      if (target.closest('.bp-node-head') && card.dataset.nodeId) {
+      if (target.closest('.bp-node-drag') && card.dataset.nodeId) {
+        event.preventDefault();
         startNodeDrag(card, card.dataset.nodeId, event);
       }
       return;
@@ -2031,59 +2152,205 @@ async function saveNodePosition(id: string, pos: { x: number; y: number }): Prom
   }
 }
 
-function buildCard(node: BpNode, x: number, y: number, showProjectBadge: boolean): HTMLElement {
+function nodeFlagValue(node: BpNode): 0 | 1 | 2 {
+  return node.flag === 1 || node.flag === 2 ? node.flag : 0;
+}
+
+/** Agent display name in uppercase for the card's top row (`ORCHESTRATOR N3`). */
+function agentCardLabel(id: string): string {
+  const info = Array.isArray(agents) ? agents.find((item) => item.id === id) : null;
+  const name = (info?.name || id || DEFAULT_AGENT_ID).trim();
+  return name.toUpperCase();
+}
+
+function nodeNumberLabel(node: BpNode): string {
+  if (node.numberLabel) return node.numberLabel;
+  return typeof node.number === 'number' && node.number > 0 ? `N${node.number}` : '';
+}
+
+function nodeVersionCount(node: BpNode): number {
+  if (typeof node.versionCount === 'number' && Number.isFinite(node.versionCount) && node.versionCount >= 0) {
+    return Math.floor(node.versionCount);
+  }
+  if (Array.isArray(node.versions)) return node.versions.length;
+  return node.hasRun === true || node.sessionId ? 1 : 1;
+}
+
+function nodeCurrentVersion(node: BpNode): number {
+  if (typeof node.currentVersion === 'number' && Number.isFinite(node.currentVersion) && node.currentVersion >= 0) {
+    return Math.floor(node.currentVersion);
+  }
+  const cur = Array.isArray(node.versions) ? node.versions.find((version) => version && version.current === true) : null;
+  if (cur && typeof cur.number === 'number') return cur.number;
+  return nodeVersionCount(node) || 1;
+}
+
+/** Original semantics: the version entry appears only when there is something to switch to. */
+function showVersionEntry(node: BpNode): boolean {
+  const count = nodeVersionCount(node);
+  const current = nodeCurrentVersion(node);
+  return count > 1 || (count > 0 && current > count);
+}
+
+/**
+ * Card rail colour / glyph / status word.
+ * Maps our service statuses onto the original Blueprint state vocabulary:
+ *   idle → s-idle (−), run → s-run (three-bar wave), done → s-done (✓),
+ *   waiting/error → s-ask (!), receipt answer → s-ask (?),
+ *   receipt confirm → s-ask.is-confirm (!, wait tokens).
+ */
+function cardStateInfo(node: BpNode): CardVisual {
+  if (node.status === 'running') return { state: 'run', word: '执行中', glyph: '' };
+  if (node.status === 'waiting') {
+    return {
+      state: 'ask',
+      word: '待批准',
+      glyph: '!',
+      title: node.waitingReason ? `等待：${node.waitingReason}` : '等待批准或表单答复',
+    };
+  }
+  if (node.status === 'error') {
+    return { state: 'ask', word: '失败', glyph: '!', title: node.error ?? undefined };
+  }
+  if (node.status === 'idle') {
+    if (node.hasRun !== true) return { state: 'idle', word: '等待指令', glyph: '−' };
+    if (node.receiptKind === 'answer') return { state: 'ask', word: '待回答', glyph: '?' };
+    if (node.receiptKind === 'confirm') return { state: 'ask', word: '待确认', glyph: '!', confirm: true };
+    return { state: 'done', word: '交了', glyph: '✓' };
+  }
+  return { state: 'idle', word: '空闲', glyph: '−' };
+}
+
+function iconButton(className: string, iconHtml: string, title: string, ariaLabel: string): HTMLButtonElement {
+  const btn = button('', className);
+  btn.innerHTML = iconHtml;
+  btn.title = title;
+  btn.setAttribute('aria-label', ariaLabel);
+  return btn;
+}
+
+function buildCard(node: BpNode, x: number, y: number, _showProjectBadge: boolean): HTMLElement {
+  const agentId = node.agent || DEFAULT_AGENT_ID;
+  const info = cardStateInfo(node);
+  const flag = nodeFlagValue(node);
+  const isRunning = node.status === 'running';
+  const isWaiting = node.status === 'waiting';
+  const currentVersion = nodeCurrentVersion(node);
+  const numLabel = nodeNumberLabel(node);
+
   const card = div('bp-node');
   card.dataset.nodeId = node.id;
   card.dataset.status = node.status;
+  card.dataset.tone = info.state;
+  card.dataset.flag = String(flag);
   card.style.left = `${x}px`;
   card.style.top = `${y}px`;
   card.tabIndex = 0;
   if (node.id === selectedId) card.classList.add('bp-selected');
 
-  const head = div('bp-node-head');
-  const dot = span('bp-dot');
-  dot.dataset.status = node.status;
-  const titleText = node.numberLabel ? `${node.numberLabel} ${node.title}` : node.title;
-  const title = span('bp-node-title', titleText);
-  title.title = titleText;
-  const agentId = node.agent || DEFAULT_AGENT_ID;
-  const agentBadge = span('bp-agent-badge', `[${agentId}]`);
-  agentBadge.title = `节点类型：${agentLabel(agentId)}`;
-  head.append(dot, title, agentBadge);
-  if (node.status === 'waiting') {
-    const badge = span('bp-wait-badge', `待批准 ${node.pendingCount ?? 0}`);
-    badge.title = node.waitingReason ? `等待：${node.waitingReason}` : '等待批准或表单答复';
-    head.append(badge);
+  // Original node brick: o-<state> + compact Dock tree card + mark ring.
+  const brickClasses = ['nbrick', `o-${info.state}`, 'ncompact', 'ntree', 'ndock'];
+  if (info.state === 'ask' && !info.confirm) brickClasses.push('live');
+  if (info.confirm) brickClasses.push('is-confirm');
+  if (flag > 0) brickClasses.push('is-marked');
+  if (flag === 2) brickClasses.push('is-marked-red');
+  if (node.id === selectedId) brickClasses.push('sel');
+  const brick = div(brickClasses.join(' '));
+
+  // --- top row + name row (original .bhead grid: num/tools row 1, name/actions row 2)
+  const bhead = div('bhead');
+  const num = document.createElement('i');
+  num.className = 'num';
+  const kindEl = span('node-role-kind', agentCardLabel(agentId));
+  kindEl.title = `节点类型：${agentLabel(agentId)}`;
+  const numberEl = span('node-role-number', numLabel);
+  numberEl.title = numLabel;
+  num.append(kindEl, numberEl);
+
+  const tools = span('node-tools');
+  tools.setAttribute('role', 'group');
+  tools.setAttribute('aria-label', '节点管理');
+  const switchBtn = iconButton('node-switch', ICON_SWAP, '换类型', '切换节点类型');
+  switchBtn.dataset.action = 'switch-agent';
+  const delBtn = iconButton('node-delete', ICON_DELETE, '删除节点', '删除节点');
+  delBtn.dataset.action = 'delete';
+  tools.append(switchBtn, delBtn);
+
+  const nameEl = span('bname', node.title);
+  nameEl.title = node.title;
+
+  const actions = span('node-actions');
+  actions.setAttribute('role', 'group');
+  actions.setAttribute('aria-label', '节点操作');
+  const flagTitle = flag === 0 ? '标为黄色' : flag === 1 ? '标为红色' : '取消标记';
+  const flagBtn = iconButton('node-mark' + (flag > 0 ? ' is-on' : ''), flag > 0 ? ICON_MARKED : ICON_MARK, flagTitle, '标记节点');
+  flagBtn.dataset.action = 'flag';
+  flagBtn.setAttribute('aria-pressed', flag > 0 ? 'true' : 'false');
+  actions.append(flagBtn);
+  if (showVersionEntry(node)) {
+    const versionBtn = button(`v${currentVersion}`, 'node-versions');
+    versionBtn.dataset.action = 'versions';
+    versionBtn.title = '版本';
+    versionBtn.setAttribute('aria-label', '切换节点版本');
+    actions.append(versionBtn);
   }
-  if ((node.receiptCount ?? 0) > 0) {
-    const receiptBadge = span('bp-receipt-badge', `待收 ${node.receiptCount ?? 0}`);
-    receiptBadge.title = `${node.receiptCount ?? 0} 条节点收件（答/定），在收件箱里处理`;
-    head.append(receiptBadge);
+  const playBtn = iconButton(
+    'node-toggle',
+    isRunning ? ICON_STOP : ICON_START,
+    isRunning ? '停止节点' : isWaiting ? WAIT_RUN_HINT : node.status === 'error' && node.error ? node.error : '启动节点',
+    isRunning ? '停止节点' : '启动节点',
+  );
+  playBtn.dataset.action = isRunning ? 'stop' : 'run';
+  actions.append(playBtn);
+
+  bhead.append(num, tools, nameEl, actions);
+
+  // --- single state band: full-height rail + two-line summary with status word
+  const band = div(`band s-${info.state}`);
+  const rail = div('cell rail node-status-mark');
+  rail.title = info.title || info.word;
+  if (info.state === 'run') {
+    rail.innerHTML = '<i class="ld ld-wave"><b></b><b></b><b></b></i>';
+  } else {
+    const glyph = document.createElement('i');
+    glyph.textContent = info.glyph;
+    rail.append(glyph);
   }
+  const txt = div('cell txt');
+  const description = (node.description ?? '').trim();
+  const summaryText =
+    (node.lastNote ?? '').trim() ||
+    description ||
+    node.prompt.replace(/\s+/g, ' ').trim() ||
+    '（无任务描述）';
+  const r1 = div('r1 r1-two');
+  r1.title = summaryText;
+  const gap = span('r1-gap');
+  gap.setAttribute('aria-hidden', 'true');
+  const statusWord = span('node-tree-status', info.word);
+  if (info.title) statusWord.title = info.title;
+  r1.append(gap, statusWord, document.createTextNode(summaryText));
+  txt.append(r1);
+  band.append(rail, txt);
+  brick.append(bhead, band);
 
-  const statusText = statusLabel(node);
-  const status = div('bp-node-status', statusText);
-  if (node.status === 'error' && node.error) status.title = node.error;
-  if (showProjectBadge) {
-    // Tiny project badge on the status row (full path in the detail panel).
-    const dir = node.directory ?? DEFAULT_DIR_FALLBACK;
-    const badge = span('bp-proj-badge', directoryBasename(dir));
-    badge.title = `项目：${dir}`;
-    status.append(badge);
-  }
+  // six-dot drag handle outside top-left (only this handle drags the card)
+  const drag = button('', 'bp-node-drag');
+  drag.title = '按住拖动节点';
+  drag.setAttribute('aria-label', '拖动节点');
+  for (let i = 0; i < 6; i += 1) drag.append(span('bp-node-drag-dot'));
 
-  const promptText = node.prompt.replace(/\s+/g, ' ').trim();
-  const prompt = div('bp-node-prompt', promptText || '（无任务描述）');
-  prompt.title = node.prompt.trim();
+  // outer controls: + and - right column, + centered below the card
+  const side = div('bp-card-side');
+  const addSide = iconButton('bp-card-side-btn', ICON_ADD, '在它后面新建子节点', '在它后面新建子节点');
+  addSide.dataset.action = 'add-child';
+  const delSide = iconButton('bp-card-side-btn', ICON_REMOVE, '删除节点（移入回收站）', '删除节点');
+  delSide.dataset.action = 'delete';
+  side.append(addSide, delSide);
+  const addBottom = iconButton('bp-card-bottom-add', ICON_ADD, '在它后面新建子节点', '在它后面新建子节点');
+  addBottom.dataset.action = 'add-child';
 
-  const actions = div('bp-node-actions');
-  const runBtn = button(node.status === 'error' ? '重试' : '运行', 'bp-mini bp-mini-run');
-  runBtn.dataset.action = 'run';
-  const stopBtn = button('停止', 'bp-mini bp-mini-stop');
-  stopBtn.dataset.action = 'stop';
-  actions.append(runBtn, stopBtn);
-
-  card.append(head, status, prompt, actions);
+  card.append(drag, brick, side, addBottom);
   return card;
 }
 
@@ -2101,17 +2368,36 @@ function refreshButtons(): void {
   for (const card of nodesEl.querySelectorAll<HTMLElement>('.bp-node')) {
     const id = card.dataset.nodeId ?? '';
     const node = nodes.get(id);
-    const running = node?.status === 'running';
-    const waiting = node?.status === 'waiting';
-    const runBtn = card.querySelector<HTMLButtonElement>('[data-action="run"]');
-    const stopBtn = card.querySelector<HTMLButtonElement>('[data-action="stop"]');
-    if (runBtn) {
-      runBtn.textContent = node?.status === 'error' ? '重试' : '运行';
-      runBtn.disabled = running || pending.has(`run:${id}`);
-      // Waiting keeps "run" usable, but says why the node is paused.
-      runBtn.title = waiting ? WAIT_RUN_HINT : node?.status === 'error' && node.error ? node.error : '';
+    if (!node) continue;
+    const running = node.status === 'running';
+    const waiting = node.status === 'waiting';
+    const playBtn = card.querySelector<HTMLButtonElement>('.bp-card-play, .node-toggle');
+    if (playBtn) {
+      playBtn.innerHTML = running ? ICON_STOP : ICON_START;
+      playBtn.dataset.action = running ? 'stop' : 'run';
+      playBtn.disabled = running ? pending.has(`stop:${id}`) : pending.has(`run:${id}`);
+      playBtn.title = running
+        ? '停止节点'
+        : waiting
+          ? WAIT_RUN_HINT
+          : node.status === 'error' && node.error
+            ? node.error
+            : '启动节点';
+      playBtn.setAttribute('aria-label', running ? '停止节点' : '启动节点');
     }
-    if (stopBtn) stopBtn.disabled = !running || pending.has(`stop:${id}`);
+    const flagBtn = card.querySelector<HTMLButtonElement>('.node-mark');
+    if (flagBtn) {
+      const flag = nodeFlagValue(node);
+      flagBtn.disabled = pending.has(`flag:${id}`);
+      flagBtn.classList.toggle('is-on', flag > 0);
+      flagBtn.dataset.flag = String(flag);
+      flagBtn.setAttribute('aria-pressed', flag > 0 ? 'true' : 'false');
+    }
+    const switchBtn = card.querySelector<HTMLButtonElement>('.node-switch');
+    if (switchBtn) switchBtn.disabled = pending.has(`agent:${id}`);
+    for (const delBtn of card.querySelectorAll<HTMLButtonElement>('.node-delete, .bp-card-side-btn[data-action="delete"]')) {
+      delBtn.disabled = pending.has(`del:${id}`);
+    }
   }
   const selected = selectedId ? nodes.get(selectedId) : undefined;
   const running = selected?.status === 'running';
@@ -2780,6 +3066,754 @@ async function applyDetailAgent(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Card actions: flag, agent menu, version stack, soft note
+// ---------------------------------------------------------------------------
+
+function findCardById(id: string): HTMLElement | null {
+  for (const el of nodesEl.querySelectorAll<HTMLElement>('[data-node-id]')) {
+    if (el.dataset.nodeId === id) return el;
+  }
+  return null;
+}
+
+async function cycleNodeFlag(id: string): Promise<void> {
+  const key = `flag:${id}`;
+  if (pending.has(key)) return;
+  const node = currentState?.nodes.find((item) => item.id === id);
+  if (!node) return;
+  const current = nodeFlagValue(node);
+  const next = ((current + 1) % 3) as 0 | 1 | 2;
+  pending.add(key);
+  if (currentState) {
+    const nodes = currentState.nodes.map((item) => (item.id === id ? { ...item, flag: next } : item));
+    applyState({ ...currentState, nodes });
+  }
+  refreshButtons();
+  try {
+    const res = await call('PATCH', `/nodes/${encodeURIComponent(id)}`, { flag: next });
+    if (res.status >= 200 && res.status < 300) {
+      const updated = res.json?.node as BpNode | undefined;
+      if (updated && currentState) {
+        const nodes = currentState.nodes.map((item) =>
+          item.id === id ? { ...item, flag: nodeFlagValue(updated) } : item,
+        );
+        applyState({ ...currentState, nodes });
+      }
+      void tick();
+    } else {
+      showNotice(`标记失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
+      if (currentState) {
+        const nodes = currentState.nodes.map((item) => (item.id === id ? { ...item, flag: current } : item));
+        applyState({ ...currentState, nodes });
+      }
+    }
+  } catch (error) {
+    showNotice(`标记失败：${describeError(error)}`, 'error');
+    if (currentState) {
+      const nodes = currentState.nodes.map((item) => (item.id === id ? { ...item, flag: current } : item));
+      applyState({ ...currentState, nodes });
+    }
+  } finally {
+    pending.delete(key);
+    refreshButtons();
+  }
+}
+
+function agentMenuAnchor(): HTMLElement | null {
+  if (!agentMenu) return null;
+  const card = findCardById(agentMenu.nodeId);
+  return card?.querySelector<HTMLElement>('[data-action="switch-agent"]') ?? null;
+}
+
+function positionAgentMenu(menu: HTMLDivElement, anchor: HTMLElement): void {
+  const wrapRect = canvasWrap.getBoundingClientRect();
+  const btnRect = anchor.getBoundingClientRect();
+  menu.style.visibility = 'hidden';
+  const menuRect = menu.getBoundingClientRect();
+  let left = btnRect.left - wrapRect.left;
+  left = Math.max(4, Math.min(left, Math.max(4, wrapRect.width - menuRect.width - 4)));
+  let top = btnRect.top - wrapRect.top - menuRect.height - 4;
+  if (top < 4) top = btnRect.bottom - wrapRect.top + 4;
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  menu.style.visibility = '';
+}
+
+function repositionAgentMenu(): void {
+  if (!agentMenu) return;
+  const anchor = agentMenuAnchor();
+  if (!anchor) {
+    closeAgentMenu();
+    return;
+  }
+  positionAgentMenu(agentMenu.el, anchor);
+}
+
+function onAgentMenuDocDown(event: PointerEvent): void {
+  if (!agentMenu) return;
+  const target = event.target as Node | null;
+  if (target && (agentMenu.el.contains(target) || agentMenuAnchor()?.contains(target))) return;
+  closeAgentMenu();
+}
+
+function onAgentMenuDocKey(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  closeAgentMenu();
+}
+
+function closeAgentMenu(): void {
+  if (!agentMenu) return;
+  agentMenu.el.remove();
+  document.removeEventListener('pointerdown', onAgentMenuDocDown, true);
+  document.removeEventListener('keydown', onAgentMenuDocKey, true);
+  agentMenu = null;
+}
+
+function openAgentMenu(nodeId: string, anchor: HTMLElement): void {
+  const same = agentMenu?.nodeId === nodeId;
+  closeAgentMenu();
+  if (same) return;
+  const node = currentState?.nodes.find((item) => item.id === nodeId);
+  if (!node) return;
+  const menu = div('bp-agent-menu');
+  menu.setAttribute('role', 'menu');
+  const current = node.agent || DEFAULT_AGENT_ID;
+  if (!Array.isArray(agents) || agents.length === 0) {
+    menu.append(div('bp-agent-menu-empty', agentsError ? '类型列表加载失败' : '加载类型列表中…'));
+    if (!agentsLoaded || agentsError !== null) {
+      void loadAgents(true).then(() => {
+        if (agentMenu && agentMenu.nodeId === nodeId) {
+          const refreshed =
+            findCardById(nodeId)?.querySelector<HTMLElement>('[data-action="switch-agent"]') ?? null;
+          closeAgentMenu();
+          if (refreshed) openAgentMenu(nodeId, refreshed);
+        }
+      });
+    }
+  } else {
+    for (const agent of agents) {
+      const item = button('', 'bp-agent-menu-item');
+      item.setAttribute('role', 'menuitem');
+      item.dataset.agent = agent.id;
+      item.textContent = agentOptionText(agent);
+      if (agent.id === current) item.classList.add('bp-active');
+      item.disabled = pending.has(`agent:${nodeId}`);
+      item.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeAgentMenu();
+        void setNodeAgent(nodeId, agent.id);
+      });
+      menu.append(item);
+    }
+  }
+  canvasWrap.append(menu);
+  agentMenu = { nodeId, el: menu };
+  positionAgentMenu(menu, anchor);
+  document.addEventListener('pointerdown', onAgentMenuDocDown, true);
+  document.addEventListener('keydown', onAgentMenuDocKey, true);
+}
+
+async function setNodeAgent(id: string, agent: string): Promise<void> {
+  const key = `agent:${id}`;
+  if (pending.has(key)) return;
+  const node = currentState?.nodes.find((item) => item.id === id);
+  if (!node) return;
+  if ((node.agent || DEFAULT_AGENT_ID) === agent) return;
+  pending.add(key);
+  refreshButtons();
+  try {
+    const res = await call('POST', `/nodes/${encodeURIComponent(id)}/agent`, { agent });
+    if (res.status >= 200 && res.status < 300) {
+      const updated = res.json?.node as BpNode | undefined;
+      if (updated && updated.id === id && currentState) {
+        const nodes = currentState.nodes.map((item) =>
+          item.id === id ? { ...item, agent: updated.agent ?? agent } : item,
+        );
+        applyState({ ...currentState, nodes });
+      }
+      void tick();
+    } else {
+      showNotice(`切换节点类型失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
+    }
+  } catch (error) {
+    showNotice(`切换节点类型失败：${describeError(error)}`, 'error');
+  } finally {
+    pending.delete(key);
+    if (selectedId === id) updateDetail();
+    refreshButtons();
+  }
+}
+
+function showSoftNote(text: string): void {
+  if (!text) return;
+  window.clearTimeout(softNoteTimer);
+  if (softNoteEl) softNoteEl.remove();
+  const el = div('bp-soft-note', text);
+  softNoteEl = el;
+  canvasWrap.append(el);
+  softNoteTimer = window.setTimeout(() => {
+    if (softNoteEl === el) softNoteEl = null;
+    el.remove();
+  }, 4300);
+}
+
+// --- version stack (ported from original 版本叠.js) --------------------------
+
+function versionTimeText(value: number | string | undefined): string {
+  if (value === undefined || value === null || value === '') return '';
+  const date = typeof value === 'number' ? new Date(value) : new Date(String(value));
+  if (Number.isNaN(date.getTime())) return '';
+  const p = (n: number) => String(n).padStart(2, '0');
+  const year = date.getFullYear() === new Date().getFullYear() ? '' : `${date.getFullYear()}-`;
+  return `${year}${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}`;
+}
+
+function versionAgoText(value: number | string | undefined, now = Date.now()): string {
+  if (value === undefined || value === null || value === '') return '';
+  const t = typeof value === 'number' ? value : new Date(String(value)).getTime();
+  if (!t || Number.isNaN(t)) return '';
+  const mins = Math.round((now - t) / 60000);
+  if (mins < 2) return '刚才';
+  if (mins < 60) return `${mins} 分钟前`;
+  if (mins < 24 * 60) return `${Math.round(mins / 60)} 小时前`;
+  return versionTimeText(t);
+}
+
+function normalizeVersion(raw: unknown): VersionOverlayCard | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as Record<string, unknown>;
+  const number = Number(record.number);
+  if (!Number.isFinite(number) || number <= 0) return null;
+  return {
+    number: Math.floor(number),
+    sessionId: typeof record.sessionId === 'string' ? record.sessionId : null,
+    createdAt: record.createdAt as number | string | undefined,
+    lastActiveAt: record.lastActiveAt as number | string | undefined,
+    title: typeof record.title === 'string' ? record.title : undefined,
+    current: record.current === true,
+    running: record.running === true || record.inBackground === true,
+  };
+}
+
+function fallbackVersionsFromNode(node: BpNode): VersionOverlayCard[] {
+  const raw = Array.isArray(node.versions)
+    ? node.versions.map(normalizeVersion).filter((v): v is VersionOverlayCard => v !== null)
+    : [];
+  const list = [...raw].sort((a, b) => a.number - b.number);
+  if (list.length === 0) {
+    return [
+      {
+        number: 1,
+        sessionId: node.sessionId,
+        createdAt: node.createdAt,
+        title: node.title,
+        current: true,
+      },
+    ];
+  }
+  if (!list.some((v) => v.current)) {
+    const currentNum = nodeCurrentVersion(node);
+    const match = list.find((v) => v.number === currentNum);
+    if (match) match.current = true;
+    else {
+      const freshNum = currentNum > list.length ? currentNum : list.length + 1;
+      list.push({ number: freshNum, title: node.title, current: true, fresh: true });
+    }
+  }
+  return list;
+}
+
+function versionsFromList(rawList: unknown[], currentVersion: number | undefined, node?: BpNode): VersionOverlayCard[] {
+  const list = rawList
+    .map(normalizeVersion)
+    .filter((v): v is VersionOverlayCard => v !== null)
+    .sort((a, b) => a.number - b.number);
+  if (list.length === 0) return node ? fallbackVersionsFromNode(node) : [];
+  if (!list.some((v) => v.current)) {
+    const target = typeof currentVersion === 'number' && currentVersion > 0 ? Math.floor(currentVersion) : list.length;
+    const match = list.find((v) => v.number === target);
+    if (match) match.current = true;
+    else {
+      const freshNum = target > list.length ? target : list.length + 1;
+      list.push({ number: freshNum, title: node?.title, current: true, fresh: true });
+    }
+  }
+  return list;
+}
+
+function versionCardPosition(index: number, focus: number, height: number): { top: number; height: number; scale: number; opacity: number; z: number; at: string } {
+  const d = index - focus;
+  const k = Math.min(Math.abs(d), VS_REVEAL + 1);
+  if (d === 0) return { top: 0, height, scale: 1, opacity: 1, z: 20, at: 'mid' };
+  const step = VS_STRIP_HEIGHT - VS_OVERLAP;
+  const scale = 1 - k * VS_SCALE_STEP;
+  const opacity = Math.abs(d) > VS_REVEAL ? 0 : 1 - (k - 1) * VS_FADE_STEP;
+  if (d < 0) {
+    return { top: -VS_GAP - VS_OVERLAP - k * step, height: VS_STRIP_HEIGHT, scale, opacity, z: 20 - k, at: 'up' };
+  }
+  return { top: height + VS_GAP + (k - 1) * step, height: VS_STRIP_HEIGHT, scale, opacity, z: 20 - k, at: 'down' };
+}
+
+function renderVersionMsg(st: VersionOverlay): void {
+  if (!st.msg) {
+    if (st.msgEl) {
+      st.msgEl.remove();
+      st.msgEl = null;
+    }
+    return;
+  }
+  if (!st.msgEl) {
+    st.msgEl = document.createElement('p');
+    st.msgEl.className = 'bp-vs-msg';
+    st.msgEl.setAttribute('role', 'alert');
+    st.stack.append(st.msgEl);
+  }
+  st.msgEl.textContent = st.msg;
+  st.msgEl.style.top = `${Math.max(84, CARD_H) + 8}px`;
+}
+
+function updateVersionOverlay(st: VersionOverlay): void {
+  const H = Math.max(84, CARD_H);
+  const focus = Math.max(0, Math.min(st.versions.length - 1, st.focus));
+  st.focus = focus;
+  st.cardEls.forEach(({ el, card, index }) => {
+    const pos =
+      st.opened && !st.closing
+        ? versionCardPosition(index, focus, H)
+        : { top: 0, height: H, scale: 1, opacity: index === focus ? 1 : 0, z: index === focus ? 20 : 10, at: index === focus ? 'mid' : 'up' };
+    const d = index - focus;
+    el.dataset.at = pos.at;
+    el.style.top = `${pos.top}px`;
+    el.style.height = `${pos.height}px`;
+    el.style.transform = `scale(${pos.scale})`;
+    el.style.opacity = String(pos.opacity);
+    el.style.zIndex = String(pos.z);
+    el.style.transitionDelay = st.opened && !st.closing ? '0s' : `${Math.min(Math.abs(d), 3) * 0.03}s`;
+    el.style.pointerEvents = pos.opacity ? 'auto' : 'none';
+    const focused = index === focus;
+    const meta = st.metaEls.get(index);
+    if (meta) {
+      meta.hidden = !focused;
+      if (focused) {
+        const ago = card.fresh ? '' : card.lastActiveAt ? `最后动 ${versionAgoText(card.lastActiveAt)}` : '';
+        const hint = card.current ? '图上现在用的就是这一版' : card.fresh ? '' : '停在这里一会儿就切到这一版';
+        meta.textContent = [ago, hint].filter(Boolean).join(' · ');
+      }
+    }
+  });
+  const buttons = st.rail.querySelectorAll<HTMLButtonElement>('button');
+  if (buttons[0]) buttons[0].disabled = focus <= 0;
+  if (buttons[1]) buttons[1].disabled = focus >= st.versions.length - 1;
+  const counter = st.rail.querySelector<HTMLElement>('b');
+  if (counter) counter.textContent = `${focus + 1} / ${st.versions.length}`;
+  const dots = st.rail.querySelectorAll<HTMLElement>('.bp-vs-dots > i');
+  dots.forEach((dot, i) => {
+    if (i === focus) dot.setAttribute('data-on', '');
+    else dot.removeAttribute('data-on');
+  });
+  renderVersionMsg(st);
+}
+
+function buildVersionRail(st: VersionOverlay): void {
+  st.rail.replaceChildren();
+  const up = button('↑', '');
+  up.type = 'button';
+  up.title = '上一张';
+  up.setAttribute('aria-label', '上一张');
+  up.addEventListener('click', (event) => {
+    event.stopPropagation();
+    moveVersionFocus(st, -1);
+  });
+  const counter = document.createElement('b');
+  const down = button('↓', '');
+  down.type = 'button';
+  down.title = '下一张';
+  down.setAttribute('aria-label', '下一张');
+  down.addEventListener('click', (event) => {
+    event.stopPropagation();
+    moveVersionFocus(st, 1);
+  });
+  const dots = span('bp-vs-dots');
+  dots.setAttribute('aria-hidden', 'true');
+  st.versions.forEach((_, index) => {
+    const dot = document.createElement('i');
+    if (index === st.focus) dot.setAttribute('data-on', '');
+    dot.addEventListener('click', (event) => {
+      event.stopPropagation();
+      setVersionOverlayFocus(st, index);
+    });
+    dots.append(dot);
+  });
+  const small = document.createElement('small');
+  small.append(span('', '滚轮或 ↑↓ 翻'), span('', 'Esc 收起'));
+  st.rail.append(up, counter, down, dots, small);
+}
+
+function buildVersionOverlayCards(st: VersionOverlay): void {
+  for (const entry of st.cardEls) entry.el.remove();
+  st.cardEls = [];
+  st.metaEls.clear();
+  st.versions.forEach((card, index) => {
+    const el = div('bp-vs-card' + (card.current ? ' is-current' : '') + (card.fresh ? ' is-fresh' : ''));
+    el.setAttribute('role', 'button');
+    el.setAttribute('aria-label', `第 ${card.number} 版`);
+    if (card.current) el.setAttribute('aria-current', 'true');
+    const head = div('bp-vs-head');
+    const num = document.createElement('i');
+    num.textContent = `v${card.number}`;
+    const time = span('', card.fresh ? '当前会话尚未开始' : versionTimeText(card.createdAt ?? card.lastActiveAt));
+    time.title = time.textContent ?? '';
+    head.append(num, time);
+    if (card.current) {
+      const em = document.createElement('em');
+      em.textContent = '正在用';
+      head.append(em);
+    } else if (card.running) {
+      const em = document.createElement('em');
+      em.className = 'is-run';
+      em.textContent = '在后台跑';
+      head.append(em);
+    }
+    const title = document.createElement('b');
+    title.className = 'bp-vs-title';
+    title.textContent = card.fresh ? st.nodeTitle || `第 ${card.number} 版` : card.title || `第 ${card.number} 版的对话`;
+    title.title = title.textContent;
+    const meta = document.createElement('p');
+    meta.className = 'bp-vs-meta';
+    meta.hidden = true;
+    el.append(head, title, meta);
+    el.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (st.focus !== index) setVersionOverlayFocus(st, index);
+      else if (card.fresh) void createVersionFromOverlay(st);
+    });
+    st.cardEls.push({ el, card, index });
+    st.metaEls.set(index, meta);
+    st.stack.insertBefore(el, st.rail);
+  });
+  buildVersionRail(st);
+  updateVersionOverlay(st);
+}
+
+function scheduleVersionSwitch(st: VersionOverlay): void {
+  window.clearTimeout(st.switchTimer);
+  if (!st.opened || st.closing) return;
+  const card = st.versions[st.focus];
+  if (!card || card.fresh) return;
+  if (card.current || st.used === card.number) return;
+  st.switchTimer = window.setTimeout(() => {
+    if (versionOverlay !== st || st.closing) return;
+    void applyVersionSwitch(st, card);
+  }, VS_SWITCH_DELAY_MS);
+}
+
+function setVersionOverlayFocus(st: VersionOverlay, index: number): void {
+  const clamped = Math.max(0, Math.min(st.versions.length - 1, index));
+  if (clamped === st.focus) {
+    const card = st.versions[st.focus];
+    if (card && card.fresh) void createVersionFromOverlay(st);
+    else scheduleVersionSwitch(st);
+    return;
+  }
+  st.focus = clamped;
+  updateVersionOverlay(st);
+  const card = st.versions[st.focus];
+  if (card && card.fresh) void createVersionFromOverlay(st);
+  else scheduleVersionSwitch(st);
+}
+
+function moveVersionFocus(st: VersionOverlay, delta: number): void {
+  setVersionOverlayFocus(st, st.focus + delta);
+}
+
+function applyVersionSwitch(st: VersionOverlay, card: VersionOverlayCard): Promise<void> {
+  const req = st.switchChain.catch(() => undefined).then(async () => {
+    if (versionOverlay !== st) return;
+    if (st.used === card.number) return;
+    st.msg = '';
+    renderVersionMsg(st);
+    try {
+      const res = await call('POST', `/nodes/${encodeURIComponent(st.nodeId)}/versions/switch`, { number: card.number });
+      if (versionOverlay !== st) return;
+      if (res.status >= 200 && res.status < 300) {
+        st.used = card.number;
+        st.versions = st.versions.map((v) => ({
+          ...v,
+          current: v.number === card.number,
+          fresh: v.number === card.number ? false : v.fresh,
+        }));
+        const idx = st.versions.findIndex((v) => v.number === card.number);
+        if (idx >= 0) st.focus = idx;
+        if (currentState) {
+          const nodes = currentState.nodes.map((item) =>
+            item.id === st.nodeId
+              ? {
+                  ...item,
+                  currentVersion: card.number,
+                  sessionId: card.sessionId ?? item.sessionId,
+                  versions: st.versions.map((v) => ({ ...v })),
+                }
+              : item,
+          );
+          applyState({ ...currentState, nodes });
+        }
+        showSoftNote(`${st.nodeTitle} 换成了第 ${card.number} 版`);
+        buildVersionOverlayCards(st);
+        void tick();
+      } else {
+        st.msg = `切换版本失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+        renderVersionMsg(st);
+      }
+    } catch (error) {
+      st.msg = `切换版本失败：${describeError(error)}`;
+      renderVersionMsg(st);
+    }
+  });
+  st.switchChain = req.catch(() => undefined);
+  return req;
+}
+
+async function createVersionFromOverlay(st: VersionOverlay): Promise<void> {
+  if (st.creating || st.closing) return;
+  const card = st.versions[st.focus];
+  if (!card || !card.fresh) return;
+  st.creating = true;
+  window.clearTimeout(st.switchTimer);
+  try {
+    const res = await call('POST', `/nodes/${encodeURIComponent(st.nodeId)}/versions`, {});
+    if (versionOverlay !== st) return;
+    if (res.status >= 200 && res.status < 300) {
+      const node = currentState?.nodes.find((item) => item.id === st.nodeId);
+      const body = (res.json ?? {}) as any;
+      let list: VersionOverlayCard[] | null = null;
+      let currentVersion: number | undefined;
+      if (Array.isArray(body.versions)) {
+        currentVersion = typeof body.currentVersion === 'number' ? body.currentVersion : undefined;
+        list = versionsFromList(body.versions, currentVersion, node);
+      } else if (body.node && Array.isArray(body.node.versions)) {
+        currentVersion = typeof body.node.currentVersion === 'number' ? body.node.currentVersion : undefined;
+        list = versionsFromList(body.node.versions, currentVersion, node);
+      }
+      if (!list) {
+        const read = await call('GET', `/nodes/${encodeURIComponent(st.nodeId)}/versions`);
+        if (read.status >= 200 && read.status < 300 && read.json && Array.isArray(read.json.versions)) {
+          currentVersion = typeof read.json.currentVersion === 'number' ? read.json.currentVersion : currentVersion;
+          list = versionsFromList(read.json.versions, currentVersion, node);
+        }
+      }
+      if (list && list.length > 0) {
+        st.versions = list;
+        const cur = list.find((v) => v.current);
+        st.used = cur?.number ?? null;
+        const idx = list.findIndex((v) => v.current === true);
+        st.focus = idx >= 0 ? idx : Math.max(0, list.findIndex((v) => v.number === card.number));
+      } else {
+        st.versions = st.versions.map((v) =>
+          v.number === card.number
+            ? { ...v, fresh: false, current: true }
+            : { ...v, current: false, fresh: v.fresh },
+        );
+        const idx = st.versions.findIndex((v) => v.number === card.number);
+        st.focus = idx >= 0 ? idx : st.focus;
+        st.used = card.number;
+      }
+      st.msg = '';
+      buildVersionOverlayCards(st);
+      void tick();
+    } else {
+      st.msg = `新建版本失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+      renderVersionMsg(st);
+    }
+  } catch (error) {
+    st.msg = `新建版本失败：${describeError(error)}`;
+    renderVersionMsg(st);
+  } finally {
+    st.creating = false;
+  }
+}
+
+function destroyVersionOverlay(st: VersionOverlay): void {
+  window.clearTimeout(st.switchTimer);
+  document.removeEventListener('keydown', onVersionOverlayKey, true);
+  st.root.remove();
+  if (versionOverlay === st) versionOverlay = null;
+}
+
+function onVersionOverlayKey(event: KeyboardEvent): void {
+  const st = versionOverlay;
+  if (!st) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    void closeVersionOverlay();
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault();
+    event.stopPropagation();
+    moveVersionFocus(st, -1);
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault();
+    event.stopPropagation();
+    moveVersionFocus(st, 1);
+  }
+}
+
+function closeVersionOverlay(immediate = false): Promise<void> {
+  const st = versionOverlay;
+  if (!st) return Promise.resolve();
+  if (st.closing) return st.switchChain.catch(() => undefined);
+  st.closing = true;
+  window.clearTimeout(st.switchTimer);
+  const finish = (): void => {
+    st.root.dataset.closing = '';
+    delete st.root.dataset.open;
+    const reduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.setTimeout(() => {
+      if (versionOverlay === st) destroyVersionOverlay(st);
+    }, immediate || reduced ? 0 : 260);
+  };
+  if (immediate) {
+    finish();
+    return Promise.resolve();
+  }
+  const card = st.versions[st.focus];
+  if (card && !card.fresh && !card.current) {
+    return applyVersionSwitch(st, card).finally(finish);
+  }
+  return st.switchChain.catch(() => undefined).finally(finish);
+}
+
+async function fetchNodeVersions(st: VersionOverlay): Promise<void> {
+  try {
+    const res = await call('GET', `/nodes/${encodeURIComponent(st.nodeId)}/versions`);
+    if (versionOverlay !== st || st.closing) return;
+    if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.versions)) {
+      const node = currentState?.nodes.find((item) => item.id === st.nodeId);
+      const currentVersion = typeof res.json.currentVersion === 'number' ? res.json.currentVersion : undefined;
+      const list = versionsFromList(res.json.versions, currentVersion, node);
+      if (list.length > 0) {
+        st.versions = list;
+        const cur = list.find((v) => v.current);
+        st.used = cur && !cur.fresh ? cur.number : null;
+        const idx = list.findIndex((v) => v.current === true);
+        st.focus = idx >= 0 ? idx : 0;
+        if (!st.closing) {
+          buildVersionOverlayCards(st);
+          scheduleVersionSwitch(st);
+        }
+      }
+    }
+  } catch {
+    /* keep the local fallback version list */
+  }
+}
+
+function openVersionOverlay(nodeId: string): void {
+  if (versionOverlay && versionOverlay.nodeId === nodeId) {
+    void closeVersionOverlay();
+    return;
+  }
+  if (versionOverlay) destroyVersionOverlay(versionOverlay);
+  const node = currentState?.nodes.find((item) => item.id === nodeId);
+  const pos = renderedPositions.get(nodeId);
+  if (!node || !pos) return;
+  closeAgentMenu();
+  const H = Math.max(84, CARD_H);
+  const root = div('bp-vs');
+  const dim = div('bp-vs-dim');
+  dim.addEventListener('pointerdown', (event) => {
+    event.stopPropagation();
+    void closeVersionOverlay();
+  });
+  const stack = div('bp-vs-stack');
+  stack.tabIndex = -1;
+  stack.setAttribute('role', 'dialog');
+  stack.setAttribute('aria-modal', 'true');
+  stack.setAttribute('aria-label', `${node.title} 的版本`);
+  stack.style.left = `${pos.x}px`;
+  stack.style.top = `${pos.y}px`;
+  stack.style.width = `${CARD_W}px`;
+  stack.style.height = `${H}px`;
+  stack.addEventListener('pointerdown', (event) => event.stopPropagation());
+  stack.addEventListener('click', (event) => event.stopPropagation());
+  const rail = div('bp-vs-rail');
+  rail.style.left = `${CARD_W + 12}px`;
+  const versions = fallbackVersionsFromNode(node);
+  const currentIdx = Math.max(0, versions.findIndex((v) => v.current === true));
+  const st: VersionOverlay = {
+    nodeId,
+    nodeTitle: node.title,
+    root,
+    stack,
+    rail,
+    msgEl: null,
+    versions,
+    focus: currentIdx,
+    opened: false,
+    closing: false,
+    msg: '',
+    used: versions[currentIdx] && !versions[currentIdx].fresh ? versions[currentIdx].number : null,
+    creating: false,
+    wheelAcc: 0,
+    wheelAt: 0,
+    switchTimer: 0,
+    switchChain: Promise.resolve(),
+    cardEls: [],
+    metaEls: new Map(),
+  };
+  versionOverlay = st;
+  stack.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const now = performance.now();
+      if (now - st.wheelAt < 140) return;
+      st.wheelAcc += event.deltaY;
+      if (Math.abs(st.wheelAcc) >= 40) {
+        moveVersionFocus(st, st.wheelAcc > 0 ? 1 : -1);
+        st.wheelAcc = 0;
+        st.wheelAt = now;
+      }
+    },
+    { passive: false },
+  );
+  root.append(dim, stack);
+  root.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+    },
+    { passive: false },
+  );
+  stack.append(rail);
+  canvasInner.append(root);
+  buildVersionOverlayCards(st);
+  document.addEventListener('keydown', onVersionOverlayKey, true);
+  try {
+    stack.focus({ preventScroll: true });
+  } catch {
+    stack.focus();
+  }
+  const raf =
+    typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame
+      : (cb: FrameRequestCallback) => window.setTimeout(() => cb(Date.now()), 16);
+  raf(() =>
+    raf(() => {
+      if (versionOverlay !== st) return;
+      st.opened = true;
+      root.dataset.open = '';
+      root.removeAttribute('data-closing');
+      updateVersionOverlay(st);
+      scheduleVersionSwitch(st);
+    }),
+  );
+  void fetchNodeVersions(st);
+}
+
+// ---------------------------------------------------------------------------
 // Pending approvals & forms (feature A)
 // ---------------------------------------------------------------------------
 
@@ -3362,7 +4396,7 @@ async function nodeAction(id: string, kind: 'run' | 'stop'): Promise<void> {
   refreshButtons();
   const node = currentState?.nodes.find((item) => item.id === id);
   const retrying = kind === 'run' && node?.status === 'error';
-  const action = kind === 'stop' ? 'stop' : retrying ? 'retry' : 'start';
+  const action = kind === 'stop' ? 'stop' : 'start';
   const label = kind === 'stop' ? '停止' : retrying ? '重试' : '启动';
   try {
     const res = await call('POST', `/nodes/${encodeURIComponent(id)}/${action}`);
@@ -4956,17 +5990,46 @@ function applyModalTemplate(): void {
   promptInput.value = template.prompt;
 }
 
-function openModal(): void {
+type OpenModalOptions = { parentId?: string | null; directory?: string | null };
+
+function ensureModalDirOption(dir: string): void {
+  if (!dir) return;
+  if (![...dirSelect.options].some((option) => option.value === dir)) {
+    const option = document.createElement('option');
+    option.value = dir;
+    option.textContent = `${directoryBasename(dir)} — ${dir}`;
+    option.title = dir;
+    dirSelect.append(option);
+  }
+  dirSelect.value = dir;
+}
+
+function openModal(options: OpenModalOptions = {}): void {
   resetModalError();
   titleInput.value = '';
   promptInput.value = '';
   newBriefInput.value = '';
   modalTitleEl.textContent = '新建节点';
+  modalParentHint.hidden = true;
+  modalParentHint.textContent = '';
   populateModalDirs();
+  const forcedParentId = typeof options.parentId === 'string' && options.parentId ? options.parentId : '';
+  const parentNode = forcedParentId ? currentState?.nodes.find((node) => node.id === forcedParentId) : undefined;
+  if (parentNode) {
+    const dir = parentNode.directory ?? DEFAULT_DIR_FALLBACK;
+    ensureModalDirOption(dir);
+    const label = `${nodeNumberLabel(parentNode)}「${parentNode.title}」`;
+    modalTitleEl.textContent = `新建节点 · 接在 ${label} 后面`;
+    modalParentHint.textContent = `接在 ${label} 后面`;
+    modalParentHint.hidden = false;
+  } else if (options.directory) {
+    ensureModalDirOption(options.directory);
+  }
   populateParentSelect();
-  // 「+ 新建独立节点」 always defaults to 「无（独立节点）」, even when a node is
-  // selected on the canvas; the user can still pick another parent by hand.
-  parentSelect.value = '';
+  // 「+ 新建独立节点」 always defaults to 「无（独立节点）」; card + buttons
+  // pre-select the node they were opened from (and its project directory).
+  parentSelect.value = parentNode ? parentNode.id : '';
+  if (parentSelect.value !== (parentNode ? parentNode.id : '')) parentSelect.value = '';
   populateTemplateSelect();
   resetModalModel();
   resetModalAgent();

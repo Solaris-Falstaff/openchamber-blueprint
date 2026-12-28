@@ -6,6 +6,8 @@
  * variables on <html>; those tokens drive --bp-*. Without them the :root
  * fallbacks below draw a clean dark canvas with blue / teal accents.
  */
+import { ORIGINAL_STYLES } from './original-styles.ts';
+
 export const STYLES = `
 :root {
   --bp-bg: #0a0f14;
@@ -948,74 +950,7 @@ select.bp-input { cursor: pointer; }
 
 .bp-nodes { position: absolute; left: 0; top: 0; right: 0; bottom: 0; }
 
-.bp-node {
-  position: absolute;
-  width: 240px;
-  height: 110px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  border-radius: 12px;
-  border: 1px solid var(--bp-border);
-  background: var(--bp-panel);
-  cursor: pointer;
-  overflow: hidden;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  box-shadow: 0 6px 18px -14px rgba(0, 0, 0, 0.55);
-}
-
-.bp-node:hover {
-  border-color: color-mix(in srgb, var(--bp-primary) 45%, var(--bp-border));
-}
-
-.bp-node[data-status="running"] {
-  border-color: color-mix(in srgb, var(--bp-success) 55%, var(--bp-border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bp-success) 25%, transparent), 0 0 22px -8px color-mix(in srgb, var(--bp-success) 55%, transparent);
-}
-
-.bp-node[data-status="waiting"] {
-  border-color: color-mix(in srgb, var(--bp-wait) 65%, var(--bp-border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bp-wait) 28%, transparent), 0 0 22px -8px color-mix(in srgb, var(--bp-wait) 60%, transparent);
-}
-
-.bp-node[data-status="error"] {
-  border-color: color-mix(in srgb, var(--bp-error) 65%, var(--bp-border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bp-error) 28%, transparent), 0 0 20px -10px color-mix(in srgb, var(--bp-error) 55%, transparent);
-}
-
-.bp-node.bp-selected {
-  border-color: var(--bp-primary);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--bp-primary) 35%, transparent), 0 10px 26px -16px var(--bp-primary);
-}
-
-.bp-node-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  cursor: grab;
-}
-
-/* Active node drag: raised above siblings so it stays visible over edges. */
-.bp-node.bp-dragging {
-  cursor: grabbing;
-  z-index: 6;
-  border-color: color-mix(in srgb, var(--bp-primary) 60%, var(--bp-border));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bp-primary) 30%, transparent), 0 14px 30px -16px rgba(0, 0, 0, 0.7);
-  transition: none;
-}
-
-.bp-node-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-weight: 700;
-  font-size: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
+/* status dots used by the top bar / detail panel and legacy proposal cards */
 .bp-dot {
   flex: 0 0 auto;
   display: inline-block;
@@ -1083,7 +1018,6 @@ select.bp-input { cursor: pointer; }
   text-overflow: ellipsis;
 }
 
-/* tiny project badge on the card status row (only with >1 project) */
 .bp-proj-badge {
   flex: 0 1 auto;
   min-width: 0;
@@ -1098,69 +1032,6 @@ select.bp-input { cursor: pointer; }
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.bp-node[data-status="waiting"] .bp-node-status { color: color-mix(in srgb, var(--bp-wait) 80%, var(--bp-muted)); }
-
-.bp-node-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--bp-muted);
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.bp-node-status .bp-dot { width: 6px; height: 6px; }
-
-.bp-node[data-status="running"] .bp-node-status { color: color-mix(in srgb, var(--bp-success) 75%, var(--bp-muted)); }
-.bp-node[data-status="error"] .bp-node-status { color: var(--bp-error); }
-
-.bp-node-prompt {
-  font-size: 11.5px;
-  color: var(--bp-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-height: 16px;
-}
-
-.bp-node-actions {
-  display: flex;
-  gap: 6px;
-  margin-top: auto;
-}
-
-.bp-mini {
-  appearance: none;
-  -webkit-appearance: none;
-  flex: 1 1 0;
-  font: inherit;
-  font-size: 11px;
-  line-height: 1.2;
-  padding: 3px 0;
-  border-radius: 6px;
-  border: 1px solid var(--bp-border);
-  background: transparent;
-  color: var(--bp-fg);
-  cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease;
-}
-
-.bp-mini:hover:not(:disabled) { background: var(--bp-hover); }
-.bp-mini:disabled { opacity: 0.38; cursor: default; }
-
-.bp-mini-run:not(:disabled) {
-  color: var(--bp-success);
-  border-color: color-mix(in srgb, var(--bp-success) 45%, var(--bp-border));
-}
-
-.bp-mini-stop:not(:disabled) {
-  color: var(--bp-danger);
-  border-color: color-mix(in srgb, var(--bp-danger) 45%, var(--bp-border));
 }
 
 /* ------------------------------------------------------------------- empty */
@@ -1877,4 +1748,5 @@ select.bp-input { cursor: pointer; }
   }
   .bp-brand-title { font-size: 1rem; }
 }
+${ORIGINAL_STYLES}
 `;

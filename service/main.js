@@ -422,6 +422,7 @@ function sanitizeNode(value) {
   const hasRun = record.hasRun === true ? true : undefined;
   const seenRelationKey = typeof record.seenRelationKey === "string" && record.seenRelationKey ? record.seenRelationKey : undefined;
   const lastNote = typeof record.lastNote === "string" && record.lastNote ? record.lastNote : undefined;
+  const flag = record.flag === 0 || record.flag === 1 || record.flag === 2 ? record.flag : undefined;
   return {
     id: record.id,
     title: typeof record.title === "string" ? record.title : record.id,
@@ -437,7 +438,8 @@ function sanitizeNode(value) {
     ...description !== undefined ? { description } : {},
     ...hasRun !== undefined ? { hasRun } : {},
     ...seenRelationKey !== undefined ? { seenRelationKey } : {},
-    ...lastNote !== undefined ? { lastNote } : {}
+    ...lastNote !== undefined ? { lastNote } : {},
+    ...flag !== undefined ? { flag } : {}
   };
 }
 function sanitizeTrashNode(value) {
@@ -653,6 +655,19 @@ function receiptCountFor(receipts, nodeId) {
   }
   return count;
 }
+function receiptKindFor(receipts, nodeId) {
+  if (!Array.isArray(receipts))
+    return null;
+  let kind = null;
+  for (const receipt of receipts) {
+    if (receipt && receipt.nodeId === nodeId && receipt.status === "pending")
+      kind = receipt.kind;
+  }
+  return kind;
+}
+function nodeFlagValue(flag) {
+  return flag === 1 || flag === 2 ? flag : 0;
+}
 function publicNode(node, status, receipts) {
   const pend = pendingFor(node.sessionId);
   const number = typeof node.number === "number" && node.number > 0 ? node.number : 0;
@@ -676,7 +691,9 @@ function publicNode(node, status, receipts) {
     description: node.description ?? "",
     hasRun: node.hasRun === true,
     lastNote: node.lastNote ?? "",
-    receiptCount: receiptCountFor(receipts, node.id)
+    receiptCount: receiptCountFor(receipts, node.id),
+    receiptKind: receiptKindFor(receipts, node.id),
+    flag: nodeFlagValue(node.flag)
   };
 }
 function directoryBasename(dir) {
@@ -3071,6 +3088,14 @@ async function handlePatchNode(req, res, id) {
   const body = await readJsonBody(req);
   const store = loadStore();
   const node = findNode(store, id);
+  let nextFlag;
+  if ("flag" in body) {
+    const raw = body.flag;
+    if (raw !== 0 && raw !== 1 && raw !== 2) {
+      throw new HttpError(400, "invalid-flag", "flag 只能是数字 0（无）、1（黄）或 2（红）");
+    }
+    nextFlag = raw;
+  }
   if ("position" in body) {
     if (body.position === null) {
       node.position = null;
@@ -3095,6 +3120,8 @@ async function handlePatchNode(req, res, id) {
   const description = textField(body, "description");
   if (description !== undefined)
     node.description = description.trim();
+  if (nextFlag !== undefined)
+    node.flag = nextFlag;
   saveStore(store);
   if (title !== undefined || description !== undefined)
     await writeDivisionTable(nodeDirectory(node), store);

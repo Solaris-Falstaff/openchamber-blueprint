@@ -3832,6 +3832,128 @@ async function runStandalone() {
       return `confirm ${label1} recorded created N${aNum}/N${bNum} with parent; reject ${label2} recorded key/name/number; receipts/reply recorded question+reply; append kept earlier text; opening carries 【决策记录】+ entries before 【分工表】`;
     });
 
+    await runCase('14j', 'node flag: PATCH flag 0->1->2 reflected in /state; invalid values -> 400 and leave the stored flag unchanged', async () => {
+      const dir = path.join(tmpRoot, 'flagDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const node = await createInDir('reg-标记节点', dir);
+      const stateOf = async () => {
+        const st = await invoke('GET', '/state');
+        expectStatus(st, 200, 'GET /state (flag)');
+        return (st.json?.nodes ?? []).find((n) => n.id === node.id);
+      };
+      try {
+        expect(node.flag === 0, `new node flag expected 0, got ${node.flag}`);
+        expect((await stateOf())?.flag === 0, 'initial /state flag expected 0');
+        for (const next of [1, 2, 0, 1, 2]) {
+          const res = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { json: { flag: next } });
+          expectStatus(res, 200, `PATCH flag ${next}`);
+          expect(res.json?.node?.flag === next, `PATCH flag ${next} response flag=${res.json?.node?.flag}`);
+          const inState = await stateOf();
+          expect(inState?.flag === next, `/state flag after PATCH ${next}=${inState?.flag}`);
+        }
+        for (const bad of [3, -1, 'x', '1', 1.5, null, true]) {
+          const res = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, { json: { flag: bad } });
+          expectStatus(res, 400, `PATCH invalid flag ${JSON.stringify(bad)}`);
+          expect(res.json?.error === 'invalid-flag', `invalid flag error=${truncate(JSON.stringify(res.json))}`);
+        }
+        const after = await stateOf();
+        expect(after?.flag === 2, `/state flag must stay 2 after rejected PATCH, got ${after?.flag}`);
+        return 'flag 0->1->2 in PATCH response and /state; 3/-1/"x"/1.5/null/true -> 400 invalid-flag; stored flag unchanged';
+      } finally {
+        await removeNodePermanently(node);
+      }
+    });
+
+    await runCase('14k', 'receiptKind: /state reports the newest pending receipt kind (answer/confirm) and clears it after reply/ack', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'receiptKindDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const node = await createInDir('reg-收件类型', dir);
+      const sid = node.sessionId;
+      const pushEvt = (type, data) =>
+        fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+      const appendAssistant = (text) => {
+        const session = fakeOc.sessions.get(sid);
+        expect(session, `fake session ${sid} missing`);
+        session.messages.push({
+          id: `msg-${sid}-a-${session.messages.length + 1}`,
+          type: 'assistant',
+          content: [{ type: 'text', text }],
+          time: Date.now(),
+        });
+      };
+      const stateOf = async () => {
+        const st = await invoke('GET', '/state');
+        expectStatus(st, 200, 'GET /state (receiptKind)');
+        return (st.json?.nodes ?? []).find((n) => n.id === node.id);
+      };
+      try {
+        // answer receipt (last paragraph ends with a question mark)
+        appendAssistant('第一段近况。\n\n要开始收尾吗？');
+        pushEvt('session.execution.started', { sessionID: sid });
+        pushEvt('session.execution.succeeded', { sessionID: sid });
+        const ans = await waitFor('answer receiptKind in /state', async () => {
+          const n = await stateOf();
+          return n && n.receiptKind === 'answer' ? n : null;
+        });
+        expect(ans.receiptCount === 1, `answer receiptCount=${ans.receiptCount}`);
+        const reply = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/receipts/reply`, { json: { text: '可以，继续' } });
+        expectStatus(reply, 200, 'receipt reply (receiptKind)');
+        const cleared = await waitFor('receiptKind cleared after reply', async () => {
+          const n = await stateOf();
+          return n && n.receiptKind === null && n.receiptCount === 0 ? n : null;
+        });
+        expect(cleared.receiptKind === null, `receiptKind after reply=${cleared.receiptKind}`);
+
+        // confirm receipt (last paragraph has no question mark)
+        appendAssistant('第二轮做完了。');
+        pushEvt('session.execution.started', { sessionID: sid });
+        pushEvt('session.execution.succeeded', { sessionID: sid });
+        const con = await waitFor('confirm receiptKind in /state', async () => {
+          const n = await stateOf();
+          return n && n.receiptKind === 'confirm' ? n : null;
+        });
+        expect(con.receiptCount === 1, `confirm receiptCount=${con.receiptCount}`);
+        const ack = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/receipts/ack`);
+        expectStatus(ack, 200, 'receipt ack (receiptKind)');
+        const cleared2 = await waitFor('receiptKind cleared after ack', async () => {
+          const n = await stateOf();
+          return n && n.receiptKind === null && n.receiptCount === 0 ? n : null;
+        });
+        expect(cleared2.receiptKind === null, `receiptKind after ack=${cleared2.receiptKind}`);
+        return 'answer -> receiptKind=answer cleared after reply; confirm -> receiptKind=confirm cleared after ack';
+      } finally {
+        await removeNodePermanently(node);
+      }
+    });
+
+    await runCase('14l', 'POST /nodes parentId: creates a child under the parent (/state parentId) and unknown parentId -> 400', async () => {
+      const dir = path.join(tmpRoot, 'parentDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const parent = await createInDir('reg-父子父', dir);
+      let child = null;
+      try {
+        const bad = await invoke('POST', '/nodes', { json: { title: 'reg-父不存在', prompt: 'x', parentId: 'node-missing-parent', directory: dir } });
+        expectStatus(bad, 400, 'POST /nodes with missing parentId');
+        expect(bad.json?.error === 'parent-not-found', `bad parent error=${truncate(JSON.stringify(bad.json))}`);
+        const res = await invoke('POST', '/nodes', { json: { title: 'reg-父子子', prompt: 'x', parentId: parent.id, directory: dir } });
+        expectStatus(res, 201, 'POST /nodes with parentId');
+        child = res.json?.node;
+        expect(child && typeof child.id === 'string' && child.id !== parent.id, `child response=${preview(res)}`);
+        expect(child.parentId === parent.id, `created child parentId expected ${parent.id}, got ${child.parentId}`);
+        created.push({ id: child.id, sessionId: child.sessionId, deleted: false });
+        const state = await invoke('GET', '/state');
+        expectStatus(state, 200, 'GET /state after parented create');
+        const childInState = (state.json?.nodes ?? []).find((n) => n.id === child.id);
+        expect(childInState?.parentId === parent.id, `state child parentId=${childInState?.parentId}`);
+        const createdCount = (state.json?.nodes ?? []).length;
+        return `child.parentId=${child.parentId} in POST response and /state; unknown parentId -> 400 parent-not-found; stateNodes=${createdCount}`;
+      } finally {
+        if (child) await removeNodePermanently(child);
+        await removeNodePermanently(parent);
+      }
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();
