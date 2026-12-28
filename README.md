@@ -83,6 +83,7 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
 | `GET /proposals/:id` | `id` 可为方案 id / `F1` / 数字 | `200 { proposal }`；不存在 `404 proposal-not-found` |
 | `POST /proposals/:id/confirm` | | 按 items 执行：新节点 `POST /api/session` 建会话（`title=name`、`agent=type`、`location.directory=提案节点.directory`，不启动、`prompt=""`），按 `after`（key→同方案新建节点 / 编号→已有节点 / 无→提案节点）设 `parentId`；改节点（name→title、description、type→agent 并同步 OpenCode 会话、after→parentId）；delete 软删入回收站（保留编号）；方案 `confirmed`；重写 `.blueprint/分工表.md`；清提案节点 pending receipts。`200 { ok:true, proposal, created:[{key,nodeId,number,title}], updated:[{nodeId,number,title}], deleted:[{nodeId,number,title}] }` |
 | `POST /proposals/:id/reject` | | `200 { ok:true, proposal }`；方案 `rejected`，已占编号不复用 |
+| `PATCH /proposals/:id` | `{items:[{key,kind:"new"\|"edit"\|"delete",name?,type?,description?,after?,nodeId?,nodeNumber?}]}` | 面板改/加/撤方案项（仅 `pending` 方案）：校验同 `propose_nodes`（key 唯一；new 的 name/type/description≤25 字/after；edit/delete 指向已有节点；成环、接在要删节点后、edit 接自己后报错）；new 项沿用旧方案同 key 已占编号，新 key 分配新编号并写回 `numberSeq`（被撤 key 的号不回收）；`200 { ok:true, proposal }`；非法 `400`；已确认/拒绝/替换 `400 proposal-not-pending`；不存在 `404 proposal-not-found` |
 | `POST /tools/pass-note` | `{sessionId, to, text, reply?}` | 给同目录节点（`to` 支持 `N3`/`3`/nodeId 兼容）递纸条并立即送：模板【纸条】`{谁}递来一张纸条：…`，`reply` 时附【纸条要回】；目标运行中 `delivery:"steer"`，空闲直接 prompt 叫醒。成功 `200 { ok:true, text:"纸条 P<号> 送到 <to> 了。…" }`（`reply` 时附「它这一轮做完，最后说的话会送回给你。」）；校验错 `400 { ok:false, error }`；送达失败记 `void` 返回 `502 { ok:false, error:"纸条没送到 …" }`；非节点 `404` |
 | `GET /notes` | | `200 { notes:[{id,number,label,fromNodeId,fromNumber,fromTitle?,toNodeId,toNumber,toTitle?,text,reply,status:"delivered"\|"replied"\|"void",createdAt,deliveredAt?,replyText?,repliedAt?}] }`（按纸条号） |
 | `GET /receipts` | | `200 { receipts:[{id,nodeId,nodeTitle,nodeNumber,number,numberLabel,kind:"answer"\|"confirm",text,createdAt}] }`，只列可见节点的 `pending` 收件（按创建时间） |
@@ -95,7 +96,7 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
 
 - **插件**：manifest `openchamber.contributes.opencodePlugin: "plugin"`，入口 `plugin/index.js`（自包含 V2 插件，无 import）。全局注册 `propose_nodes`、`pass_note` 两个工具（说明与参数 schema 取自原版 `工具.md` / `分工工具.js`）。`execute` 用 `OPENCHAMBER_AGENT_TOOL_URL` 的 origin 调 `POST /api/guests/blueprint/service/request`（body `{method:"POST", path:"/tools/propose-nodes"|"/tools/pass-note", body:JSON}`），把 service 返回的 `text`/`error` 作为 `content` 返回，`metadata.blueprint.ok` 标成功与否，不抛异常。非 Blueprint 节点会话由 service 返回「这个会话不是 Blueprint 的节点」错误文本。
 - **编号**：每个节点在其项目目录内有一个整数 `number`（显示 `N<number>`，从 1 起递增），存于节点与回收站；`blueprint.json` 的 `numberSeq: { [directory]: 最大已分配 }` 持久化（并参考回收站与方案占号），删除/拒绝/替换方案释放出来的号永不复用；旧数据加载时按目录 `max+1` 补齐并落盘。
-- **方案**：`blueprint.json` 的 `proposals`、`notes`、`receipts` 数组；每份方案 `number` 递增（显示 `F<number>`）。确认才真正建/改/删节点；新建节点目录强制跟随提案节点目录；建了不开工。`PATCH /proposals/:id`（面板改/加/撤）暂未实现。
+- **方案**：`blueprint.json` 的 `proposals`、`notes`、`receipts` 数组；每份方案 `number` 递增（显示 `F<number>`）。确认才真正建/改/删节点；新建节点目录强制跟随提案节点目录；建了不开工。`PATCH /proposals/:id` 支持面板改/加/撤方案项（见接口表）。面板：顶栏「方案 (N)」打开待确认方案弹层（确认/拒绝/编辑：改名字/简介/类型/接在谁后面，撤除某项，添加节点项），画布上 pending 方案的新建项画成虚线灰节点（不可拖拽/不可选中，点击打开方案弹层）。
 - **纸条**：发送即到（`POST /api/session/{sid}/prompt`，运行中带 `delivery:"steer"`）；目标节点一轮结束（SSE `session.idle`，每轮只处理一次，`execution.succeeded` 不重复触发）时：取该节点最后一条 assistant 文本（截 4000 字）→ 所有 `delivered && reply && 未回` 的纸条置 `replied` 并向发送节点发【纸条回话】（发送节点运行中 `steer`，否则 prompt 叫醒）。
 - **收件（答/定）**：同一轮结束处理时取最后一条 assistant 消息的最后一段：含 `?`/`？` → `answer`，否则 `confirm`（空文本当 `answer`），写入 `receipts`（同一节点只保留一件 pending，新的一轮替换旧的）；同时取第一段压成一行 ≤80 字写回节点 `lastNote` 并入分工表。
 - **文件协议**（写入节点所属项目目录，`node:fs/promises`）：`.blueprint/分工表.md` 在结构/近况/标题/类型变化后重写，格式照原版 `分工表.js`（按 `parentId` 树排、每节点一行 `- N1「名字」（type，接在 N0「父」后面）：近况或简介`，缩进 2 空格）；`.blueprint/节点/N<number>.md` 只读用于开场注入（也兼容 `N<number>-*.md`），不自动创建；`.blueprint/项目记忆.md` 存在时一并注入。
@@ -158,5 +159,5 @@ tests/regression.mjs 接口层回归脚本（--mode standalone / --mode host）
 - 设置里的默认模型/默认类型只在保存时校验一次。之后模型或 agent 从 OpenCode 列表里消失，新建节点不会报错，而是静默回落到 OpenCode 默认模型 / `orchestrator`（设置弹层里该项会保留显示并带提示，方便发现并改掉）。
 - 新建弹层的模型下拉在设置了默认模型后没有单独的「跟随 OpenCode」项（首项即默认模型）；想让新节点不带模型，先在设置里把默认模型改回「跟随 OpenCode」。
 - 页面宽度 ≤ 640px 时详情栏改为覆盖在画布上方。
-- 父子机制（方案/纸条/收件）目前只有 service 接口与插件，画布面板暂未展示方案卡片、收件列表与回纸条；`PATCH /proposals/:id`（面板改/加/撤方案）未实现。
+- 父子机制面板：画布灰节点（方案待确认）、顶栏「方案 (N)」弹层（确认/拒绝/编辑改加撤）、节点编号（`N1 名字`）与详情栏编号/类型/简介/近况、收件箱「节点收件」区（答→回复、定→知道了）均已实现；`GET /notes`（纸条）只有接口，面板暂未展示纸条列表与回纸条；卡片的新建弹层不填 `description`（方案里的新建项可在方案编辑里改）。
 - 提案新建节点的 `directory` 强制跟随提案节点目录；新建节点不带模型（OpenCode 默认）。方案里的 `delete` 只软删目标节点本身入回收站（不级联子节点）；修改已有节点允许用 `after` 改 `parentId`（与面板拖拽/原版“改不换位置”略有放宽）。

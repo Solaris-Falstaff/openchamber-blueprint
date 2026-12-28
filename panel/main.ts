@@ -34,6 +34,9 @@ type BpAgentOption = { id: string; name: string };
 
 type BpNode = {
   id: string;
+  /** Per-directory node number and its display label (`N<number>`). */
+  number?: number;
+  numberLabel?: string;
   title: string;
   prompt: string;
   parentId: string | null;
@@ -50,9 +53,65 @@ type BpNode = {
   error?: string | null;
   /** Manually placed canvas position; null/absent = auto layered layout. */
   position?: { x: number; y: number } | null;
+  /** One-line description (card / 分工表). */
+  description?: string;
+  /** Last short summary from the last turn end (近况). */
+  lastNote?: string;
+  /** Number of pending receipts (待回答/待确认) for this node. */
+  receiptCount?: number;
 };
 
-type BpState = { nodes: BpNode[]; liveCount: number; trashCount?: number; inboxCount?: number };
+type BpState = {
+  nodes: BpNode[];
+  liveCount: number;
+  trashCount?: number;
+  inboxCount?: number;
+  /** Pending node receipts (答/定) across all visible nodes. */
+  receiptCount?: number;
+};
+
+/** One item of a pending proposal from `GET /proposals`. */
+type BpProposalItem = {
+  key: string;
+  kind: 'new' | 'edit' | 'delete';
+  nodeNumber?: number;
+  numberLabel?: string;
+  nodeId?: string;
+  delete?: boolean;
+  name?: string;
+  type?: string;
+  description?: string;
+  /** Item key of the same proposal or an existing node's number (`N3`). */
+  after?: string;
+  /** Existing node title for edit/delete items. */
+  targetTitle?: string;
+};
+
+type BpProposal = {
+  id: string;
+  number: number;
+  label?: string;
+  status: string;
+  proposerNodeId: string;
+  proposerNumber?: number;
+  proposerTitle?: string;
+  directory?: string;
+  createdAt?: number;
+  items: BpProposalItem[];
+};
+
+/** Pending node receipt from `GET /receipts` (答 = needs reply, 定 = just acknowledge). */
+type BpReceipt = {
+  id: string;
+  nodeId: string;
+  nodeTitle?: string;
+  nodeNumber?: number;
+  number?: number;
+  numberLabel?: string;
+  kind: 'answer' | 'confirm';
+  text: string;
+  createdAt?: number;
+};
 
 /** Trimmed entry from the service's `GET /projects`. */
 type BpProject = { directory: string; name: string; nodeCount: number };
@@ -297,6 +356,35 @@ let inboxItems: InboxEntry[] = [];
 let inboxSignature = '';
 let inboxLoading = false;
 
+// Node receipts (答/定) shown in the inbox modal's 「节点收件」 section + counted in the badge.
+let receiptCount = 0;
+let receiptsList: BpReceipt[] = [];
+let receiptsSignature = '';
+/** Unsaved reply drafts of 「答」 receipts, keyed by receipt id (survive the 1.5s poll). */
+const receiptDrafts = new Map<string, string>();
+
+// Pending proposals (Blueprint 2.0): ghost cards on the canvas + the 「方案」 modal.
+let proposalsList: BpProposal[] = [];
+let proposalsSignature = '';
+let proposalsLoading = false;
+/**
+ * Unsaved per-proposal edit drafts (keyed by proposal id). While a draft exists
+ * the poll never resets the editor's inputs; structural actions re-render from
+ * this state instead of from the DOM.
+ */
+type ProposalDraftItem = {
+  key: string;
+  kind: 'new' | 'edit' | 'delete';
+  nodeId?: string;
+  nodeNumber?: number;
+  name: string;
+  type: string;
+  description: string;
+  after: string;
+};
+type ProposalDraft = { items: ProposalDraftItem[]; error: string | null; busy: boolean };
+const proposalDrafts = new Map<string, ProposalDraft>();
+
 // Model catalogue (`GET /models`), shared by the create modal and the detail panel.
 let models: BpModelOption[] | null = null;
 let modelsLoaded = false;
@@ -409,6 +497,17 @@ let inboxModalEl!: HTMLDivElement;
 let inboxListEl!: HTMLDivElement;
 let inboxCloseBtn!: HTMLButtonElement;
 let inboxErrorEl!: HTMLDivElement;
+let receiptsSectionEl!: HTMLDivElement;
+let receiptsTitleEl!: HTMLDivElement;
+let receiptsListEl!: HTMLDivElement;
+let proposalsBtn!: HTMLButtonElement;
+let proposalsModalEl!: HTMLDivElement;
+let proposalsListEl!: HTMLDivElement;
+let proposalsErrorEl!: HTMLDivElement;
+let proposalsCloseBtn!: HTMLButtonElement;
+let dMetaEl!: HTMLDivElement;
+let dDescEl!: HTMLDivElement;
+let dLastNoteEl!: HTMLDivElement;
 
 // Settings modal (top-bar gear button).
 let settingsBtn!: HTMLButtonElement;
@@ -559,8 +658,10 @@ function buildShell(): void {
   stopAllBtn = button('全部停止', 'bp-btn');
   trashBtn = button('回收站 (0)', 'bp-btn');
   trashBtn.title = '打开回收站';
+  proposalsBtn = button('方案 (0)', 'bp-btn');
+  proposalsBtn.title = '打开待确认方案（提案节点提出的新建 / 修改 / 删除）';
   inboxBtn = button('收件箱 (0)', 'bp-btn');
-  inboxBtn.title = '打开收件箱（所有节点的待处理项）';
+  inboxBtn.title = '打开收件箱（待处理的权限/表单与节点收件）';
   settingsBtn = button('⚙ 设置', 'bp-btn');
   settingsBtn.title = '默认节点类型、默认模型与 prompt 模板';
   settingsBtn.setAttribute('aria-label', '设置');
@@ -570,7 +671,7 @@ function buildShell(): void {
   liveDot.dataset.status = 'idle';
   liveCountEl = span('bp-live-count', '0');
   liveEl.append(liveDot, span('bp-live-label', 'LIVE'), liveCountEl);
-  actions.append(projectSelect, newBtn, startAllBtn, stopAllBtn, trashBtn, inboxBtn, settingsBtn, liveEl);
+  actions.append(projectSelect, newBtn, startAllBtn, stopAllBtn, proposalsBtn, trashBtn, inboxBtn, settingsBtn, liveEl);
   top.append(brand, actions);
 
   bannerEl = div('bp-banner');
@@ -594,6 +695,12 @@ function buildShell(): void {
   dClose.setAttribute('aria-label', '关闭详情');
   dTitleRow.append(dDot, dTitle, dClose);
   dStatus = div('bp-detail-status');
+  // Number + type line, then the optional description / 近况 lines.
+  dMetaEl = div('bp-detail-meta');
+  dDescEl = div('bp-detail-desc');
+  dDescEl.hidden = true;
+  dLastNoteEl = div('bp-detail-lastnote');
+  dLastNoteEl.hidden = true;
   // Project line: shows the node's directory in small muted text.
   dProjectText = div('bp-detail-project');
   // Failure banner: shown above the prompt while the selected node is failed.
@@ -669,7 +776,7 @@ function buildShell(): void {
     div('bp-delete-confirm-hint', '节点会进入回收站，可在回收站恢复。'),
   );
 
-  dHead.append(dTitleRow, dStatus, dProjectText, dErrorBar, dPrompt, editBoxEl, dModelBox, dAgentBox, dActions, deleteConfirmEl);
+  dHead.append(dTitleRow, dStatus, dMetaEl, dDescEl, dLastNoteEl, dProjectText, dErrorBar, dPrompt, editBoxEl, dModelBox, dAgentBox, dActions, deleteConfirmEl);
 
   pendingEl = div('bp-pending');
   pendingEl.hidden = true;
@@ -855,8 +962,31 @@ function buildShell(): void {
   inboxErrorEl = div('bp-modal-error');
   inboxErrorEl.hidden = true;
   inboxListEl = div('bp-inbox-list');
-  inboxModal.append(inboxHead, inboxErrorEl, inboxListEl);
+  // 「节点收件」section: pending receipts (答 = reply, 定 = acknowledge).
+  receiptsSectionEl = div('bp-receipts-section');
+  receiptsTitleEl = div('bp-inbox-section-title', '节点收件（0）');
+  receiptsListEl = div('bp-receipts-list');
+  receiptsSectionEl.append(receiptsTitleEl, receiptsListEl);
+  inboxModal.append(inboxHead, inboxErrorEl, inboxListEl, receiptsSectionEl);
   inboxModalEl.append(inboxModal);
+
+  // --- proposals modal (pending proposals from propose_nodes)
+  proposalsModalEl = div('bp-modal-backdrop');
+  proposalsModalEl.hidden = true;
+  const proposalsModal = div('bp-modal bp-proposals-modal');
+  proposalsModal.setAttribute('role', 'dialog');
+  proposalsModal.setAttribute('aria-modal', 'true');
+  const proposalsHead = div('bp-inbox-head');
+  proposalsHead.append(div('bp-modal-title', '待确认方案'));
+  proposalsCloseBtn = button('×', 'bp-icon-btn');
+  proposalsCloseBtn.title = '关闭待确认方案';
+  proposalsCloseBtn.setAttribute('aria-label', '关闭待确认方案');
+  proposalsHead.append(proposalsCloseBtn);
+  proposalsErrorEl = div('bp-modal-error');
+  proposalsErrorEl.hidden = true;
+  proposalsListEl = div('bp-proposals-list');
+  proposalsModal.append(proposalsHead, proposalsErrorEl, proposalsListEl);
+  proposalsModalEl.append(proposalsModal);
 
   // --- settings modal (default agent/model + prompt templates)
   settingsModalEl = div('bp-modal-backdrop');
@@ -914,7 +1044,7 @@ function buildShell(): void {
   );
   settingsModalEl.append(settingsModal);
 
-  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl, settingsModalEl);
+  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl);
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
@@ -977,6 +1107,11 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
   inboxModalEl.addEventListener('mousedown', (event) => {
     if (event.target === inboxModalEl) closeInbox();
   });
+  proposalsBtn.addEventListener('click', openProposals);
+  proposalsCloseBtn.addEventListener('click', closeProposals);
+  proposalsModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === proposalsModalEl) closeProposals();
+  });
   sendBtn.addEventListener('click', () => void sendMessage());
   inputEl.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
@@ -993,6 +1128,13 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     }
     const target = event.target as HTMLElement | null;
     if (!target) return;
+    // Ghost cards of pending proposals (no data-node-id: never selectable/draggable)
+    // just open the proposals modal.
+    const ghost = target.closest<HTMLElement>('[data-proposal-id]');
+    if (ghost && !target.closest('[data-node-id]')) {
+      openProposals();
+      return;
+    }
     const card = target.closest<HTMLElement>('[data-node-id]');
     const nodeId = card?.dataset.nodeId;
     if (!nodeId) return;
@@ -1105,6 +1247,9 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape' && !inboxModalEl.hidden) {
       event.preventDefault();
       closeInbox();
+    } else if (event.key === 'Escape' && !proposalsModalEl.hidden) {
+      event.preventDefault();
+      closeProposals();
     } else if (event.key === 'Escape' && !settingsModalEl.hidden) {
       event.preventDefault();
       closeSettings();
@@ -1167,6 +1312,8 @@ async function tick(): Promise<void> {
         nodes: res.json.nodes as BpNode[],
         liveCount: typeof res.json.liveCount === 'number' ? res.json.liveCount : 0,
         ...(typeof res.json.trashCount === 'number' ? { trashCount: res.json.trashCount as number } : {}),
+        ...(typeof res.json.inboxCount === 'number' ? { inboxCount: res.json.inboxCount as number } : {}),
+        ...(typeof res.json.receiptCount === 'number' ? { receiptCount: res.json.receiptCount as number } : {}),
       });
     } else {
       const errBody = (res.json ?? {}) as ErrBody;
@@ -1176,6 +1323,8 @@ async function tick(): Promise<void> {
           nodes: errBody.nodes as BpNode[],
           liveCount: typeof errBody.liveCount === 'number' ? errBody.liveCount : 0,
           ...(typeof (res.json ?? {}).trashCount === 'number' ? { trashCount: res.json.trashCount as number } : {}),
+          ...(typeof (res.json ?? {}).inboxCount === 'number' ? { inboxCount: res.json.inboxCount as number } : {}),
+          ...(typeof (res.json ?? {}).receiptCount === 'number' ? { receiptCount: res.json.receiptCount as number } : {}),
         });
       }
     }
@@ -1187,6 +1336,8 @@ async function tick(): Promise<void> {
     }
     // Inbox refresh only while the modal is open; the badge count comes from /state above.
     if (!inboxModalEl.hidden) void loadInbox();
+    // Pending proposals (cheap local endpoint; signature-guarded inside applyProposals).
+    void loadProposals();
     // Project list for the top-bar filter and the create modal (cheap local
     // endpoint; re-render is signature-guarded inside loadProjects).
     void loadProjects(true);
@@ -1209,10 +1360,9 @@ function applyState(state: BpState): void {
     trashCount = state.trashCount;
     updateTrashButton();
   }
-  if (typeof state.inboxCount === 'number') {
-    inboxCount = state.inboxCount;
-    updateInboxButton();
-  }
+  if (typeof state.inboxCount === 'number') inboxCount = state.inboxCount;
+  if (typeof state.receiptCount === 'number') receiptCount = state.receiptCount;
+  updateInboxButton();
 
   // Rebuild the top-bar project select first: it may reset a filter whose
   // project no longer exists, and the canvas below must render with that.
@@ -1350,6 +1500,113 @@ function nodeRenderPosition(node: BpNode, placed: Map<string, Position>): { x: n
   return auto ? { x: auto.x, y: auto.y } : { x: PAD, y: PAD };
 }
 
+/** A ghost card drawn for a `new` item of a pending proposal. */
+type GhostCard = { proposal: BpProposal; item: BpProposalItem; x: number; y: number; parentLabel: string };
+
+/** `N3` / `n3` / `3` → 3; anything else → null (mirrors the service's parseNodeNumber). */
+function parseNodeNumberRef(raw: string | undefined): number | null {
+  const match = /^[Nn]?(\d+)$/.exec(String(raw ?? '').trim());
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Ghost cards for pending proposals' `new` items: placed below their `after`
+ * target (another item of the same proposal, or an existing node) or below the
+ * proposer node, siblings staggered to the right. Ghosts never enter
+ * `renderedPositions`, so dragging/selecting/persisting positions is untouched.
+ */
+function pendingGhosts(nodes: BpNode[]): GhostCard[] {
+  const ghosts: GhostCard[] = [];
+  const slotByBase = new Map<string, number>();
+  for (const proposal of proposalsList) {
+    if (projectFilter && (proposal.directory ?? DEFAULT_DIR_FALLBACK) !== projectFilter) continue;
+    const newItems = (proposal.items ?? []).filter((item) => item.kind === 'new');
+    if (newItems.length === 0) continue;
+    const byKey = new Map(newItems.map((item) => [item.key, item]));
+    const placed = new Map<string, { x: number; y: number; parentLabel: string }>();
+    const proposer = nodes.find((node) => node.id === proposal.proposerNodeId);
+    const proposerLabel = proposer
+      ? `${proposer.numberLabel ?? `N${proposer.number ?? 0}`}「${proposer.title}」`
+      : '提案节点';
+
+    const place = (item: BpProposalItem, seen: Set<string>): { x: number; y: number; parentLabel: string } => {
+      const cached = placed.get(item.key);
+      if (cached) return cached;
+      let base: { x: number; y: number } | null = null;
+      let parentLabel = proposerLabel;
+      const refPos = (target: BpNode | undefined): { x: number; y: number } | null => {
+        const pos = target ? renderedPositions.get(target.id) : undefined;
+        return pos ? { x: pos.x, y: pos.y } : null;
+      };
+      if (item.after) {
+        const keyItem = (proposal.items ?? []).find((entry) => entry.key === item.after);
+        if (keyItem && keyItem.kind === 'new' && byKey.has(keyItem.key)) {
+          parentLabel = `方案项 ${keyItem.key}${keyItem.name ? `「${keyItem.name}」` : ''}`;
+          if (!seen.has(item.key)) {
+            seen.add(item.key);
+            const parentPos = place(byKey.get(keyItem.key)!, seen);
+            base = { x: parentPos.x, y: parentPos.y };
+          }
+        } else if (keyItem) {
+          const target = keyItem.nodeId ? nodes.find((node) => node.id === keyItem.nodeId) : undefined;
+          base = refPos(target);
+          if (target) parentLabel = `${target.numberLabel ?? `N${target.number ?? 0}`}「${target.title}」`;
+        } else {
+          const num = parseNodeNumberRef(item.after);
+          const target = num !== null ? nodes.find((node) => node.number === num) : nodes.find((node) => node.id === item.after);
+          base = refPos(target);
+          if (target) parentLabel = `${target.numberLabel ?? `N${target.number ?? 0}`}「${target.title}」`;
+        }
+      }
+      if (!base) {
+        base = refPos(proposer);
+        if (base) parentLabel = proposerLabel;
+      }
+      if (!base) base = { x: PAD, y: PAD };
+      const baseKey = `${Math.round(base.x)},${Math.round(base.y)}`;
+      const slot = slotByBase.get(baseKey) ?? 0;
+      slotByBase.set(baseKey, slot + 1);
+      const result = { x: base.x + slot * (CARD_W + 24), y: base.y + ROW_STEP, parentLabel };
+      placed.set(item.key, result);
+      return result;
+    };
+
+    for (const item of newItems) {
+      const pos = place(item, new Set<string>());
+      ghosts.push({ proposal, item, x: pos.x, y: pos.y, parentLabel: pos.parentLabel });
+    }
+  }
+  return ghosts;
+}
+
+/** Ghost card for one pending-proposal `new` item (dashed, semi-transparent, not draggable). */
+function buildGhostCard(ghost: GhostCard): HTMLElement {
+  const { proposal, item } = ghost;
+  const card = div('bp-node bp-proposal-ghost');
+  card.dataset.proposalId = proposal.id;
+  card.style.left = `${ghost.x}px`;
+  card.style.top = `${ghost.y}px`;
+  card.title = `方案 ${proposal.label ?? `F${proposal.number}`} 待确认：点击查看或编辑`;
+  const head = div('bp-node-head');
+  const num = item.numberLabel ?? (item.nodeNumber !== undefined ? `N${item.nodeNumber}` : '');
+  const fullTitle = `${num} ${item.name ?? item.key}`.trim();
+  const title = span('bp-node-title', fullTitle);
+  title.title = fullTitle;
+  const badge = span('bp-proposal-badge', '方案待确认');
+  head.append(title, badge);
+  const meta = div('bp-node-status');
+  meta.append(
+    span('bp-proposal-label', proposal.label ?? `F${proposal.number}`),
+    span('bp-agent-badge', `[${item.type ?? DEFAULT_AGENT_ID}]`),
+  );
+  const desc = div('bp-node-prompt', (item.description ?? '').trim() || '（无描述）');
+  const parent = div('bp-proposal-parent', `接在 ${ghost.parentLabel}`);
+  card.append(head, meta, desc, parent);
+  return card;
+}
+
 function renderCanvas(nodes: BpNode[]): void {
   // While a node drag is active a poll re-render would rebuild the DOM under
   // the pointer and break the drag; the drag end re-renders synchronously.
@@ -1360,6 +1617,7 @@ function renderCanvas(nodes: BpNode[]): void {
 
   const { placed } = computeLayout(nodes);
   renderedPositions = new Map(nodes.map((node) => [node.id, nodeRenderPosition(node, placed)]));
+  const ghosts = pendingGhosts(nodes);
 
   // The signature includes the final render coordinates so a moved node (drag,
   // saved position, another client) rebuilds the canvas exactly once.
@@ -1369,6 +1627,7 @@ function renderCanvas(nodes: BpNode[]): void {
       const pos = renderedPositions.get(n.id) ?? { x: PAD, y: PAD };
       return [
         n.id,
+        n.numberLabel ?? null,
         n.title,
         n.prompt,
         n.parentId,
@@ -1378,17 +1637,32 @@ function renderCanvas(nodes: BpNode[]): void {
         n.agent ?? DEFAULT_AGENT_ID,
         n.error ?? null,
         n.directory ?? null,
+        n.description ?? '',
+        n.lastNote ?? '',
+        n.receiptCount ?? 0,
         Math.round(pos.x),
         Math.round(pos.y),
       ];
     }),
+    ghosts.map((g) => [
+      g.proposal.id,
+      g.proposal.label ?? `F${g.proposal.number}`,
+      g.item.key,
+      g.item.numberLabel ?? null,
+      g.item.name ?? '',
+      g.item.type ?? '',
+      g.item.description ?? '',
+      g.parentLabel,
+      Math.round(g.x),
+      Math.round(g.y),
+    ]),
   ]);
   if (signature === nodesSignature) return;
   nodesSignature = signature;
 
   let maxX = 0;
   let maxY = 0;
-  for (const pos of renderedPositions.values()) {
+  for (const pos of [...renderedPositions.values(), ...ghosts]) {
     maxX = Math.max(maxX, pos.x + CARD_W);
     maxY = Math.max(maxY, pos.y + CARD_H);
   }
@@ -1408,6 +1682,7 @@ function renderCanvas(nodes: BpNode[]): void {
     if (!pos) continue;
     nodesEl.append(buildCard(node, pos.x, pos.y, showProjectBadges));
   }
+  for (const ghost of ghosts) nodesEl.append(buildGhostCard(ghost));
 }
 
 /** Rebuilds every edge from the given card coordinates (also used while dragging). */
@@ -1681,8 +1956,9 @@ function buildCard(node: BpNode, x: number, y: number, showProjectBadge: boolean
   const head = div('bp-node-head');
   const dot = span('bp-dot');
   dot.dataset.status = node.status;
-  const title = span('bp-node-title', node.title);
-  title.title = node.title;
+  const titleText = node.numberLabel ? `${node.numberLabel} ${node.title}` : node.title;
+  const title = span('bp-node-title', titleText);
+  title.title = titleText;
   const agentId = node.agent || DEFAULT_AGENT_ID;
   const agentBadge = span('bp-agent-badge', `[${agentId}]`);
   agentBadge.title = `节点类型：${agentLabel(agentId)}`;
@@ -1691,6 +1967,11 @@ function buildCard(node: BpNode, x: number, y: number, showProjectBadge: boolean
     const badge = span('bp-wait-badge', `待批准 ${node.pendingCount ?? 0}`);
     badge.title = node.waitingReason ? `等待：${node.waitingReason}` : '等待批准或表单答复';
     head.append(badge);
+  }
+  if ((node.receiptCount ?? 0) > 0) {
+    const receiptBadge = span('bp-receipt-badge', `待收 ${node.receiptCount ?? 0}`);
+    receiptBadge.title = `${node.receiptCount ?? 0} 条节点收件（答/定），在收件箱里处理`;
+    head.append(receiptBadge);
   }
 
   const statusText = statusLabel(node);
@@ -1824,9 +2105,21 @@ function updateDetail(): void {
   }
   detailEl.hidden = false;
   dDot.dataset.status = node.status;
-  dTitle.textContent = node.title;
-  dTitle.title = node.title;
+  const detailTitle = node.numberLabel ? `${node.numberLabel} ${node.title}` : node.title;
+  dTitle.textContent = detailTitle;
+  dTitle.title = detailTitle;
   dStatus.textContent = statusLabel(node);
+  const numberText = node.numberLabel ?? (typeof node.number === 'number' ? `N${node.number}` : '');
+  const typeText = agentLabel(node.agent || DEFAULT_AGENT_ID);
+  dMetaEl.textContent = [numberText ? `编号 ${numberText}` : '', `类型 ${typeText}`].filter(Boolean).join(' · ');
+  const description = (node.description ?? '').trim();
+  dDescEl.hidden = !description;
+  dDescEl.textContent = description ? `简介：${description}` : '';
+  dDescEl.title = description;
+  const lastNote = (node.lastNote ?? '').trim();
+  dLastNoteEl.hidden = !lastNote;
+  dLastNoteEl.textContent = lastNote ? `近况：${lastNote}` : '';
+  dLastNoteEl.title = lastNote;
   const nodeDir = node.directory ?? null;
   dProjectText.textContent = nodeDir ? `项目：${nodeDir}` : '项目：默认目录（未记录）';
   dProjectText.title = nodeDir ?? '该节点创建时未记录目录（旧数据），按默认目录处理';
@@ -3391,8 +3684,8 @@ async function emptyTrash(): Promise<void> {
 
 function updateInboxButton(): void {
   if (!inboxBtn) return;
-  inboxBtn.textContent = `收件箱 (${inboxCount})`;
-  inboxBtn.title = '打开收件箱（所有节点的待处理项）';
+  inboxBtn.textContent = `收件箱 (${inboxCount + receiptCount})`;
+  inboxBtn.title = '打开收件箱（待处理的权限/表单与节点收件）';
 }
 
 function setInboxError(text: string | null): void {
@@ -3405,6 +3698,7 @@ function openInbox(): void {
   setInboxError(null);
   inboxModalEl.hidden = false;
   renderInbox();
+  renderReceipts();
   void loadInbox();
 }
 
@@ -3417,23 +3711,39 @@ async function loadInbox(): Promise<void> {
   if (inboxLoading) return;
   inboxLoading = true;
   try {
-    let res: ApiResult;
-    try {
-      res = await call('GET', '/inbox');
-    } catch (error) {
-      const message = `读取收件箱失败：${describeError(error)}`;
+    const [inboxResult, receiptsResult] = await Promise.allSettled([call('GET', '/inbox'), call('GET', '/receipts')]);
+    // --- pending permissions / forms
+    let inboxOk = false;
+    if (inboxResult.status === 'rejected') {
+      const message = `读取收件箱失败：${describeError(inboxResult.reason)}`;
       if (!inboxModalEl.hidden) setInboxError(message);
       else showNotice(message, 'error');
-      return;
+    } else {
+      const res = inboxResult.value;
+      if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.items)) {
+        inboxItems = res.json.items as InboxEntry[];
+        renderInbox();
+        inboxOk = true;
+      } else {
+        const message = `读取收件箱失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+        if (!inboxModalEl.hidden) setInboxError(message);
+        else showNotice(message, 'error');
+      }
     }
-    if (!(res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.items))) {
-      const message = `读取收件箱失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+    // --- node receipts (答/定)
+    if (receiptsResult.status === 'rejected') {
+      const message = `读取节点收件失败：${describeError(receiptsResult.reason)}`;
       if (!inboxModalEl.hidden) setInboxError(message);
-      else showNotice(message, 'error');
-      return;
+    } else {
+      const res = receiptsResult.value;
+      if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.receipts)) {
+        receiptsList = res.json.receipts as BpReceipt[];
+        renderReceipts();
+      } else if (inboxOk || !inboxModalEl.hidden) {
+        const message = `读取节点收件失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+        if (!inboxModalEl.hidden) setInboxError(message);
+      }
     }
-    inboxItems = res.json.items as InboxEntry[];
-    renderInbox();
   } finally {
     inboxLoading = false;
   }
@@ -3471,6 +3781,588 @@ function buildInboxEntry(entry: InboxEntry): HTMLElement {
       : buildFormCard(entry, entry.nodeId),
   );
   return row;
+}
+
+// ---------------------------------------------------------------------------
+// Node receipts (GET /receipts, answer/confirm): inbox modal 「节点收件」 section
+// ---------------------------------------------------------------------------
+
+function receiptLabel(receipt: BpReceipt): string {
+  const num = receipt.numberLabel ?? (typeof receipt.nodeNumber === 'number' && receipt.nodeNumber > 0 ? `N${receipt.nodeNumber}` : '');
+  const title = receipt.nodeTitle ? `「${receipt.nodeTitle}」` : '';
+  return `${num}${title}`.trim() || receipt.nodeId;
+}
+
+/**
+ * Renders the receipts section. Same signature guard as the inbox: the DOM is
+ * only rebuilt when the list changed, and 「答」 reply drafts live in
+ * `receiptDrafts` keyed by receipt id, so the 1.5s refresh never wipes typing.
+ */
+function renderReceipts(): void {
+  if (!receiptsListEl) return;
+  const signature = JSON.stringify(receiptsList);
+  if (signature === receiptsSignature) return;
+  receiptsSignature = signature;
+  if (receiptsTitleEl) receiptsTitleEl.textContent = `节点收件（${receiptsList.length}）`;
+  receiptsListEl.replaceChildren();
+  if (receiptsList.length === 0) {
+    receiptsListEl.append(div('bp-inbox-empty', '没有待收件的节点消息'));
+    return;
+  }
+  for (const receipt of receiptsList) receiptsListEl.append(buildReceiptItem(receipt));
+}
+
+function buildReceiptItem(receipt: BpReceipt): HTMLElement {
+  const row = div('bp-receipt-item');
+  row.dataset.receiptId = receipt.id;
+  row.dataset.kind = receipt.kind;
+  const head = div('bp-inbox-item-head');
+  const label = receiptLabel(receipt);
+  const tag = span('bp-receipt-tag', receipt.kind === 'answer' ? '答' : '定');
+  tag.title = receipt.kind === 'answer' ? '它在问你，等你回复' : '它在等你知晓/确认';
+  const title = span('bp-inbox-item-title', label);
+  title.title = label;
+  head.append(tag, title);
+  const text = div('bp-receipt-text', receipt.text || '（没有文本）');
+  text.title = receipt.text || '';
+  row.append(head, text);
+  const busy = pending.has(`receipt:${receipt.id}`);
+  if (receipt.kind === 'answer') {
+    const actions = div('bp-receipt-actions');
+    const input = document.createElement('textarea');
+    input.className = 'bp-textarea bp-receipt-input';
+    input.rows = 1;
+    input.placeholder = '回复它…（Ctrl+Enter 发送）';
+    input.setAttribute('aria-label', `回复 ${label}`);
+    input.value = receiptDrafts.get(receipt.id) ?? '';
+    const replyBtn = button('回复', 'bp-btn bp-btn-primary bp-sm');
+    const sync = (): void => {
+      replyBtn.disabled = !input.value.trim() || pending.has(`receipt:${receipt.id}`);
+    };
+    input.addEventListener('input', () => {
+      receiptDrafts.set(receipt.id, input.value);
+      sync();
+    });
+    const submit = (): void => {
+      if (replyBtn.disabled) return;
+      void submitReceiptReply(receipt, input, replyBtn);
+    };
+    replyBtn.addEventListener('click', submit);
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        submit();
+      }
+    });
+    sync();
+    actions.append(input, replyBtn);
+    row.append(actions);
+  } else {
+    const actions = div('bp-receipt-actions');
+    const ackBtn = button('知道了', 'bp-btn bp-sm');
+    ackBtn.disabled = busy;
+    ackBtn.addEventListener('click', () => void ackReceipt(receipt, ackBtn));
+    actions.append(ackBtn);
+    row.append(actions);
+  }
+  return row;
+}
+
+function removeReceiptLocally(receiptId: string): void {
+  receiptsList = receiptsList.filter((item) => item.id !== receiptId);
+  receiptDrafts.delete(receiptId);
+  renderReceipts();
+}
+
+async function submitReceiptReply(receipt: BpReceipt, input: HTMLTextAreaElement, btn: HTMLButtonElement): Promise<void> {
+  const text = input.value.trim();
+  if (!text) return;
+  const key = `receipt:${receipt.id}`;
+  if (pending.has(key)) return;
+  pending.add(key);
+  btn.disabled = true;
+  try {
+    const res = await call('POST', `/nodes/${encodeURIComponent(receipt.nodeId)}/receipts/reply`, { text });
+    if (res.status >= 200 && res.status < 300) {
+      removeReceiptLocally(receipt.id);
+      setInboxError(null);
+      void tick();
+    } else {
+      setInboxError(`回复失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+      btn.disabled = false;
+    }
+  } catch (error) {
+    setInboxError(`回复失败：${describeError(error)}`);
+    btn.disabled = false;
+  } finally {
+    pending.delete(key);
+  }
+}
+
+async function ackReceipt(receipt: BpReceipt, btn: HTMLButtonElement): Promise<void> {
+  const key = `receipt:${receipt.id}`;
+  if (pending.has(key)) return;
+  pending.add(key);
+  btn.disabled = true;
+  try {
+    const res = await call('POST', `/nodes/${encodeURIComponent(receipt.nodeId)}/receipts/ack`);
+    if (res.status >= 200 && res.status < 300) {
+      removeReceiptLocally(receipt.id);
+      setInboxError(null);
+      void tick();
+    } else {
+      setInboxError(`确认失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+      btn.disabled = false;
+    }
+  } catch (error) {
+    setInboxError(`确认失败：${describeError(error)}`);
+    btn.disabled = false;
+  } finally {
+    pending.delete(key);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pending proposals (GET /proposals, confirm/reject, PATCH items = 改/加/撤)
+// ---------------------------------------------------------------------------
+
+function proposalLabelOf(proposal: BpProposal): string {
+  return proposal.label ?? `F${proposal.number}`;
+}
+
+function updateProposalsButton(): void {
+  if (!proposalsBtn) return;
+  proposalsBtn.textContent = `方案 (${proposalsList.length})`;
+  proposalsBtn.title = '打开待确认方案（提案节点提出的新建 / 修改 / 删除）';
+}
+
+function setProposalsError(text: string | null): void {
+  if (!proposalsErrorEl) return;
+  proposalsErrorEl.textContent = text ?? '';
+  proposalsErrorEl.hidden = !text;
+}
+
+function openProposals(): void {
+  setProposalsError(null);
+  proposalsModalEl.hidden = false;
+  renderProposals();
+  void loadProposals(true);
+}
+
+function closeProposals(): void {
+  proposalsModalEl.hidden = true;
+  setProposalsError(null);
+}
+
+async function loadProposals(force = false): Promise<void> {
+  if (proposalsLoading) return;
+  proposalsLoading = true;
+  try {
+    const res = await call('GET', '/proposals');
+    if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.proposals)) {
+      applyProposals(res.json.proposals as BpProposal[]);
+    } else if (!proposalsModalEl.hidden) {
+      setProposalsError(`读取方案失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+    }
+  } catch (error) {
+    if (!proposalsModalEl.hidden) setProposalsError(`读取方案失败：${describeError(error)}`);
+  } finally {
+    proposalsLoading = false;
+  }
+}
+
+/** Applies a fresh pending-proposal list; rebuilds DOM only when it changed (drafts survive). */
+function applyProposals(list: BpProposal[]): void {
+  const ids = new Set(list.map((proposal) => proposal.id));
+  for (const id of [...proposalDrafts.keys()]) {
+    if (!ids.has(id)) proposalDrafts.delete(id);
+  }
+  const signature = JSON.stringify(list);
+  if (signature === proposalsSignature) return;
+  proposalsSignature = signature;
+  proposalsList = list;
+  updateProposalsButton();
+  if (proposalsModalEl && !proposalsModalEl.hidden) renderProposals();
+  if (currentState) renderCanvas(visibleNodes());
+}
+
+function renderProposals(): void {
+  if (!proposalsListEl) return;
+  proposalsListEl.replaceChildren();
+  if (proposalsList.length === 0) {
+    proposalsListEl.append(div('bp-inbox-empty', '没有待确认的方案'));
+    return;
+  }
+  for (const proposal of proposalsList) proposalsListEl.append(buildProposalCard(proposal));
+}
+
+function proposalItemAfterText(proposal: BpProposal, after: string | undefined): string {
+  if (!after) return '';
+  const keyItem = proposal.items.find((item) => item.key === after);
+  if (keyItem) return `${keyItem.kind === 'new' ? '方案项' : '节点'} ${keyItem.key}${keyItem.name ? `「${keyItem.name}」` : ''}`;
+  const num = parseNodeNumberRef(after);
+  const node = num !== null ? (currentState?.nodes ?? []).find((n) => n.number === num) : undefined;
+  return node ? `${node.numberLabel ?? `N${node.number ?? 0}`}「${node.title}」` : after;
+}
+
+function proposalItemLabel(item: BpProposalItem): string {
+  const num = item.numberLabel ?? (item.nodeNumber !== undefined ? `N${item.nodeNumber}` : '');
+  return `${num}「${item.name ?? item.targetTitle ?? ''}」`.trim();
+}
+
+function buildProposalItemsView(proposal: BpProposal): HTMLElement {
+  const list = div('bp-proposal-items');
+  for (const item of proposal.items ?? []) {
+    const row = div('bp-proposal-item');
+    row.dataset.kind = item.kind;
+    const main = div('bp-proposal-item-main');
+    if (item.kind === 'new') {
+      const after = item.after ? ` · 接在 ${proposalItemAfterText(proposal, item.after)}` : ' · 接在提案节点下';
+      main.append(
+        span('bp-proposal-kind', '新建'),
+        span('bp-proposal-item-name', proposalItemLabel(item)),
+        span('bp-agent-badge', `[${item.type ?? DEFAULT_AGENT_ID}]`),
+      );
+      row.append(main, div('bp-proposal-item-sub', `${(item.description ?? '').trim() || '（无描述）'}${after}`));
+    } else if (item.kind === 'edit') {
+      const target = item.targetTitle ?? item.name ?? '';
+      const after = item.after ? ` · 改接在 ${proposalItemAfterText(proposal, item.after)}` : '';
+      main.append(span('bp-proposal-kind', '修改'), span('bp-proposal-item-name', `${item.numberLabel ?? ''}「${target}」 →「${item.name ?? ''}」`), span('bp-agent-badge', `[${item.type ?? DEFAULT_AGENT_ID}]`));
+      row.append(main, div('bp-proposal-item-sub', `${(item.description ?? '').trim() || '（无描述）'}${after}`));
+    } else {
+      main.append(span('bp-proposal-kind', '删除'), span('bp-proposal-item-name', proposalItemLabel({ ...item, name: item.targetTitle ?? item.name })));
+      row.append(main);
+    }
+    list.append(row);
+  }
+  return list;
+}
+
+function buildProposalCard(proposal: BpProposal): HTMLElement {
+  const card = div('bp-proposal-card');
+  card.dataset.proposalId = proposal.id;
+  const head = div('bp-proposal-head');
+  const proposer =
+    proposal.proposerNumber !== undefined
+      ? `N${proposal.proposerNumber}「${proposal.proposerTitle ?? ''}」`
+      : proposal.proposerTitle ?? proposal.proposerNodeId;
+  const title = div('bp-proposal-title', `方案 ${proposalLabelOf(proposal)} · 由 ${proposer} 提出`);
+  title.title = title.textContent ?? '';
+  head.append(title);
+  card.append(head);
+
+  const draft = proposalDrafts.get(proposal.id);
+  if (draft) {
+    card.append(buildProposalEditor(proposal, draft));
+    if (draft.error) card.append(div('bp-proposal-error', draft.error));
+    return card;
+  }
+
+  const actions = div('bp-proposal-actions');
+  const busy = pending.has(`proposal:${proposal.id}`);
+  const editBtn = button('编辑', 'bp-btn bp-sm');
+  editBtn.disabled = busy;
+  editBtn.title = '改名字/简介/类型/接在谁后面，撤掉某项，或添加新节点';
+  editBtn.addEventListener('click', () => startProposalEdit(proposal));
+  const confirmBtn = button('确认', 'bp-btn bp-btn-primary bp-sm');
+  confirmBtn.disabled = busy;
+  confirmBtn.addEventListener('click', () => void decideProposal(proposal, 'confirm'));
+  const rejectBtn = button('拒绝', 'bp-btn bp-btn-danger bp-sm');
+  rejectBtn.disabled = busy;
+  rejectBtn.addEventListener('click', () => void decideProposal(proposal, 'reject'));
+  actions.append(editBtn, confirmBtn, rejectBtn);
+  card.append(actions);
+  card.append(buildProposalItemsView(proposal));
+  return card;
+}
+
+function startProposalEdit(proposal: BpProposal): void {
+  const draft: ProposalDraft = {
+    items: (proposal.items ?? []).map((item) => ({
+      key: item.key,
+      kind: item.kind,
+      ...(item.nodeId ? { nodeId: item.nodeId } : {}),
+      ...(item.nodeNumber !== undefined ? { nodeNumber: item.nodeNumber } : {}),
+      name: item.kind === 'delete' ? item.targetTitle ?? item.name ?? '' : item.name ?? '',
+      type: item.type ?? '',
+      description: item.description ?? '',
+      after: item.after ?? '',
+    })),
+    error: null,
+    busy: false,
+  };
+  proposalDrafts.set(proposal.id, draft);
+  setProposalsError(null);
+  renderProposals();
+}
+
+function cancelProposalEdit(proposalId: string): void {
+  proposalDrafts.delete(proposalId);
+  setProposalsError(null);
+  renderProposals();
+}
+
+/** A fresh draft key (`n1`, `n2`, …) not used by any item of the draft. */
+function nextDraftKey(items: ProposalDraftItem[]): string {
+  const used = new Set(items.map((item) => item.key));
+  for (let index = 1; ; index += 1) {
+    const key = `n${index}`;
+    if (!used.has(key)) return key;
+  }
+}
+
+function addDraftItem(proposalId: string): void {
+  const draft = proposalDrafts.get(proposalId);
+  if (!draft || draft.busy) return;
+  const type = Array.isArray(agents) && agents.length > 0 ? agents[0].id : DEFAULT_AGENT_ID;
+  draft.items.push({ key: nextDraftKey(draft.items), kind: 'new', name: '', type, description: '', after: '' });
+  draft.error = null;
+  renderProposals();
+}
+
+function removeDraftItem(proposalId: string, index: number): void {
+  const draft = proposalDrafts.get(proposalId);
+  if (!draft || draft.busy) return;
+  const [removed] = draft.items.splice(index, 1);
+  if (removed && removed.kind === 'new') {
+    // Clear `after` references pointing at the removed item so the select stays valid.
+    for (const other of draft.items) {
+      if (other.after === removed.key) other.after = '';
+    }
+  }
+  draft.error = null;
+  renderProposals();
+}
+
+function buildProposalEditor(proposal: BpProposal, draft: ProposalDraft): HTMLElement {
+  const box = div('bp-proposal-editor');
+  const items = draft.items;
+  const newKeys = items.filter((item) => item.kind === 'new').map((item) => item.key);
+  const dirNodes = (currentState?.nodes ?? []).filter(
+    (node) => !proposal.directory || (node.directory ?? DEFAULT_DIR_FALLBACK) === proposal.directory,
+  );
+  const dirty = draft.items.length !== (proposal.items ?? []).length;
+
+  const head = div('bp-proposal-editor-head');
+  head.append(div('bp-proposal-hint', '可改名字、简介、类型、接在谁后面；「撤除」删掉这一项；保存后生效（方案仍待确认）。'));
+  const headActions = div('bp-proposal-actions');
+  const saveBtn = button(draft.busy ? '保存中…' : '保存方案', 'bp-btn bp-btn-primary bp-sm');
+  saveBtn.disabled = draft.busy;
+  saveBtn.addEventListener('click', () => void saveProposalEdit(proposal, draft));
+  const cancelBtn = button('取消', 'bp-btn bp-sm');
+  cancelBtn.disabled = draft.busy;
+  cancelBtn.addEventListener('click', () => cancelProposalEdit(proposal.id));
+  headActions.append(saveBtn, cancelBtn);
+  head.append(headActions);
+  box.append(head);
+
+  if (items.length === 0) {
+    box.append(div('bp-inbox-empty', '方案里没有项了，添加一个或取消编辑'));
+  }
+
+  items.forEach((item, index) => {
+    const row = div('bp-proposal-edit-item');
+    row.dataset.kind = item.kind;
+    const rowHead = div('bp-proposal-item-main');
+    const kindTag = item.kind === 'new' ? '新建' : item.kind === 'edit' ? '修改' : '删除';
+    rowHead.append(span('bp-proposal-kind', kindTag));
+    if (item.kind === 'delete') {
+      rowHead.append(span('bp-proposal-item-name', `${item.nodeNumber !== undefined ? `N${item.nodeNumber} ` : ''}「${item.name}」`));
+      const removeBtn = button('撤除', 'bp-btn bp-btn-danger bp-sm');
+      removeBtn.disabled = draft.busy;
+      removeBtn.addEventListener('click', () => removeDraftItem(proposal.id, index));
+      rowHead.append(removeBtn);
+      row.append(rowHead);
+      box.append(row);
+      return;
+    }
+    if (item.kind === 'edit' && item.nodeNumber !== undefined) {
+      rowHead.append(span('bp-proposal-item-name', `N${item.nodeNumber}`));
+    } else if (item.kind === 'new' && item.key) {
+      rowHead.append(span('bp-proposal-item-key', `方案项 ${item.key}`));
+    }
+    const removeBtn = button('撤除', 'bp-btn bp-btn-danger bp-sm');
+    removeBtn.disabled = draft.busy;
+    removeBtn.title = '从方案里撤掉这一项';
+    removeBtn.addEventListener('click', () => removeDraftItem(proposal.id, index));
+    rowHead.append(removeBtn);
+    row.append(rowHead);
+
+    const grid = div('bp-proposal-edit-grid');
+    // Name
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.className = 'bp-input';
+    nameInput.placeholder = '名字';
+    nameInput.value = item.name;
+    nameInput.disabled = draft.busy;
+    nameInput.setAttribute('aria-label', '名字');
+    nameInput.addEventListener('input', () => {
+      item.name = nameInput.value;
+    });
+    grid.append(labeledField('名字', nameInput));
+    // Type
+    const typeSelect = document.createElement('select');
+    typeSelect.className = 'bp-input';
+    typeSelect.disabled = draft.busy;
+    typeSelect.setAttribute('aria-label', '类型');
+    const agentList: BpAgentOption[] = Array.isArray(agents) ? agents : [];
+    const typeOptions = [...agentList];
+    if (item.type && !typeOptions.some((agent) => agent.id === item.type)) typeOptions.unshift({ id: item.type, name: item.type });
+    if (typeOptions.length === 0) typeOptions.push({ id: item.type || DEFAULT_AGENT_ID, name: item.type || DEFAULT_AGENT_ID });
+    for (const agent of typeOptions) {
+      const option = document.createElement('option');
+      option.value = agent.id;
+      option.textContent = agentOptionText(agent);
+      typeSelect.append(option);
+    }
+    typeSelect.value = item.type || typeOptions[0].id;
+    item.type = typeSelect.value;
+    typeSelect.addEventListener('change', () => {
+      item.type = typeSelect.value;
+    });
+    grid.append(labeledField('类型', typeSelect));
+    // Description
+    const descInput = document.createElement('input');
+    descInput.type = 'text';
+    descInput.className = 'bp-input';
+    descInput.placeholder = '简介（不超过 25 字）';
+    descInput.value = item.description;
+    descInput.disabled = draft.busy;
+    descInput.setAttribute('aria-label', '简介');
+    descInput.addEventListener('input', () => {
+      item.description = descInput.value;
+    });
+    grid.append(labeledField('简介', descInput));
+    // After
+    const afterSelect = document.createElement('select');
+    afterSelect.className = 'bp-input';
+    afterSelect.disabled = draft.busy;
+    afterSelect.setAttribute('aria-label', '接在谁后面');
+    const deferOption = document.createElement('option');
+    deferOption.value = '';
+    deferOption.textContent = item.kind === 'edit' ? '不改父节点' : '接在提案节点下（默认）';
+    afterSelect.append(deferOption);
+    for (const key of newKeys) {
+      if (key === item.key) continue;
+      const target = items.find((entry) => entry.key === key);
+      const option = document.createElement('option');
+      option.value = key;
+      option.textContent = `方案项 ${key}${target?.name ? `「${target.name}」` : ''}`;
+      afterSelect.append(option);
+    }
+    for (const node of dirNodes) {
+      if (item.kind === 'edit' && node.id === item.nodeId) continue;
+      const value = node.numberLabel ?? (typeof node.number === 'number' ? `N${node.number}` : node.id);
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = `${value}「${node.title}」`;
+      afterSelect.append(option);
+    }
+    // Keep a stored reference visible even when its target is not in the lists.
+    if (item.after && ![...afterSelect.options].some((option) => option.value === item.after)) {
+      const option = document.createElement('option');
+      option.value = item.after;
+      const num = parseNodeNumberRef(item.after);
+      const target = num !== null ? dirNodes.find((node) => node.number === num) : dirNodes.find((node) => node.id === item.after);
+      option.textContent = target
+        ? `${target.numberLabel ?? `N${target.number ?? 0}`}「${target.title}」`
+        : item.after;
+      afterSelect.append(option);
+    }
+    afterSelect.value = item.after;
+    afterSelect.addEventListener('change', () => {
+      item.after = afterSelect.value;
+    });
+    grid.append(labeledField(item.kind === 'edit' ? '改接在' : '接在', afterSelect));
+    row.append(grid);
+    box.append(row);
+  });
+
+  const addBtn = button('+ 添加节点项', 'bp-btn bp-sm');
+  addBtn.disabled = draft.busy;
+  addBtn.addEventListener('click', () => addDraftItem(proposal.id));
+  const foot = div('bp-proposal-actions');
+  foot.append(addBtn);
+  if (dirty) foot.append(span('bp-proposal-dirty', '有改动未保存'));
+  box.append(foot);
+  return box;
+}
+
+function draftItemsPayload(draft: ProposalDraft): Array<Record<string, unknown>> {
+  return draft.items.map((item) => {
+    const base: Record<string, unknown> = { key: item.key, kind: item.kind };
+    if (item.nodeId) base.nodeId = item.nodeId;
+    if (item.nodeNumber !== undefined) base.nodeNumber = item.nodeNumber;
+    if (item.kind === 'delete') return base;
+    base.name = item.name.trim();
+    base.type = item.type;
+    base.description = item.description.trim();
+    if (item.after) base.after = item.after;
+    return base;
+  });
+}
+
+async function saveProposalEdit(proposal: BpProposal, draft: ProposalDraft): Promise<void> {
+  if (draft.busy) return;
+  draft.busy = true;
+  draft.error = null;
+  renderProposals();
+  try {
+    const res = await call('PATCH', `/proposals/${encodeURIComponent(proposal.id)}`, { items: draftItemsPayload(draft) });
+    if (res.status >= 200 && res.status < 300 && res.json?.ok === true && res.json.proposal) {
+      proposalDrafts.delete(proposal.id);
+      const updated = res.json.proposal as BpProposal;
+      proposalsSignature = '';
+      applyProposals(proposalsList.map((item) => (item.id === proposal.id ? updated : item)));
+      showNotice(`方案 ${proposalLabelOf(updated)} 已保存`, 'ok', 3000);
+      void loadProposals(true);
+      void tick();
+    } else {
+      draft.busy = false;
+      draft.error = `保存失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+      renderProposals();
+    }
+  } catch (error) {
+    draft.busy = false;
+    draft.error = `保存失败：${describeError(error)}`;
+    renderProposals();
+  }
+}
+
+async function decideProposal(proposal: BpProposal, action: 'confirm' | 'reject'): Promise<void> {
+  const key = `proposal:${proposal.id}`;
+  if (pending.has(key)) return;
+  pending.add(key);
+  proposalDrafts.delete(proposal.id);
+  setProposalsError(null);
+  renderProposals();
+  const verb = action === 'confirm' ? '确认' : '拒绝';
+  try {
+    const res = await call('POST', `/proposals/${encodeURIComponent(proposal.id)}/${action}`);
+    if (res.status >= 200 && res.status < 300 && res.json?.ok === true) {
+      const created = Array.isArray(res.json.created) ? res.json.created.length : 0;
+      const updated = Array.isArray(res.json.updated) ? res.json.updated.length : 0;
+      const deleted = Array.isArray(res.json.deleted) ? res.json.deleted.length : 0;
+      const detail = action === 'confirm' ? `（新建 ${created} · 修改 ${updated} · 删除 ${deleted}）` : '';
+      showNotice(`方案 ${proposalLabelOf(proposal)} 已${verb}${detail}`, 'ok', 5000);
+      proposalsList = proposalsList.filter((item) => item.id !== proposal.id);
+      proposalsSignature = '';
+      updateProposalsButton();
+      if (!proposalsModalEl.hidden) renderProposals();
+      if (currentState) renderCanvas(visibleNodes());
+      void loadProposals(true);
+      void loadProjects(true);
+      void tick();
+    } else {
+      setProposalsError(`${verb}失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+    }
+  } catch (error) {
+    setProposalsError(`${verb}失败：${describeError(error)}`);
+  } finally {
+    pending.delete(key);
+    if (!proposalsModalEl.hidden) renderProposals();
+  }
 }
 
 

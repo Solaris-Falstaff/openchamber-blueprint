@@ -1484,6 +1484,215 @@ function handleProposalGet(res, id) {
     throw new HttpError(404, "proposal-not-found", `没有方案 ${id}`);
   sendJson(res, 200, { proposal: publicProposal(store, proposal) });
 }
+async function handleProposalPatch(req, res, id) {
+  const body = await readJsonBody(req);
+  const store = loadStore();
+  const proposal = store.proposals.find((item) => item.id === id || proposalLabel(item) === id || String(item.number) === id);
+  if (!proposal)
+    throw new HttpError(404, "proposal-not-found", `没有方案 ${id}`);
+  if (proposal.status !== "pending") {
+    const how = proposal.status === "confirmed" ? "确认了" : proposal.status === "rejected" ? "拒绝了" : "被替换了";
+    throw new HttpError(400, "proposal-not-pending", `方案 ${proposalLabel(proposal)} 已经${how}`);
+  }
+  const proposer = store.nodes.find((node) => node.id === proposal.proposerNodeId);
+  if (!proposer)
+    throw new HttpError(404, "node-not-found", "提案节点已不在图上");
+  const directory = proposal.directory;
+  const rawItems = body.items;
+  if (!Array.isArray(rawItems)) {
+    throw new HttpError(400, "invalid-items", "items 要是方案项的数组");
+  }
+  if (rawItems.length === 0) {
+    throw new HttpError(400, "invalid-nodes", "方案里至少要有一个节点");
+  }
+  const agents = await fetchAgents(directory);
+  const agentIds = new Set(agents.map((agent) => agent.id));
+  const tooLong = rawItems.filter((item) => Array.from(String(item?.description ?? "")).length > DESCRIPTION_MAX).map((item) => {
+    const record = item;
+    return String(record?.name || record?.key || "");
+  });
+  if (tooLong.length) {
+    throw new HttpError(400, "description-too-long", `简介不超过 ${DESCRIPTION_MAX} 个字：${tooLong.join("、")} 的太长了，改短再摆。`);
+  }
+  const oldByKey = new Map;
+  for (const item of proposal.items)
+    oldByKey.set(item.key, item);
+  const seenKeys = new Set;
+  const seenEdit = new Set;
+  const seenDelete = new Set;
+  const items = [];
+  for (let index = 0;index < rawItems.length; index += 1) {
+    const raw = rawItems[index];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new HttpError(400, "invalid-nodes", "items 每项要写方案项信息");
+    }
+    const record = raw;
+    const keyRaw = typeof record.key === "string" ? record.key.trim() : "";
+    if (!keyRaw)
+      throw new HttpError(400, "key-required", `第 ${index + 1} 个方案项没写键`);
+    if (seenKeys.has(keyRaw))
+      throw new HttpError(400, "duplicate-key", `键「${keyRaw}」重复了`);
+    seenKeys.add(keyRaw);
+    const prev = oldByKey.get(keyRaw);
+    const kindRaw = typeof record.kind === "string" ? record.kind.trim() : "";
+    const kind = kindRaw || prev?.kind || "";
+    const rawAfter = typeof record.after === "string" && record.after.trim() ? record.after.trim() : typeof record.after === "number" ? String(record.after) : "";
+    const rawName = typeof record.name === "string" ? record.name.trim() : "";
+    const rawType = typeof record.type === "string" ? record.type.trim() : "";
+    const rawDescription = record.description !== undefined && record.description !== null ? String(record.description) : "";
+    if (kind === "new") {
+      const name = rawName;
+      if (!name)
+        throw new HttpError(400, "name-required", `「${keyRaw}」没写名字`);
+      if (!rawType) {
+        throw new HttpError(400, "type-required", `请为「${name || keyRaw}」选择 Agent，填写 type。
+${availableAgentsText(agents)}`);
+      }
+      if (isInternalAgent(rawType)) {
+        throw new HttpError(400, "invalid-agent", `内部 agent 不可用作节点类型: ${rawType}`);
+      }
+      if (!agentIds.has(rawType)) {
+        throw new HttpError(400, "invalid-agent", `${rawType} 现在开不了，请按「Agent 选择」的当前目录重新选择。
+${availableAgentsText(agents)}`);
+      }
+      const item = {
+        key: keyRaw,
+        kind: "new",
+        name,
+        type: rawType,
+        description: rawDescription,
+        ...rawAfter ? { after: rawAfter } : {}
+      };
+      if (prev && prev.kind === "new" && typeof prev.nodeNumber === "number")
+        item.nodeNumber = prev.nodeNumber;
+      items.push(item);
+      continue;
+    }
+    if (kind === "edit" || kind === "delete") {
+      let target = null;
+      const incomingNodeId = typeof record.nodeId === "string" ? record.nodeId.trim() : "";
+      const incomingNode = typeof record.node === "string" ? record.node.trim() : typeof record.node === "number" ? String(record.node) : typeof record.nodeNumber === "string" && record.nodeNumber.trim() ? record.nodeNumber.trim() : typeof record.nodeNumber === "number" && Number.isFinite(record.nodeNumber) ? `N${record.nodeNumber}` : "";
+      if (incomingNodeId)
+        target = store.nodes.find((node) => node.id === incomingNodeId) ?? null;
+      if (!target && incomingNode)
+        target = resolveNodeRef(store, directory, incomingNode);
+      if (!target && prev && prev.kind === kind && prev.nodeId) {
+        target = store.nodes.find((node) => node.id === prev.nodeId) ?? null;
+      }
+      if (!target) {
+        const ref = incomingNode || incomingNodeId || keyRaw;
+        if (kind === "delete")
+          throw new HttpError(400, "node-not-found", `要删的「${ref}」不是图上的节点`);
+        throw new HttpError(400, "node-not-found", `要改的「${ref}」不是图上的节点`);
+      }
+      if (kind === "delete") {
+        if (seenDelete.has(target.id))
+          throw new HttpError(400, "invalid-nodes", `${target.title} 在这份方案里删了两次`);
+        seenDelete.add(target.id);
+        if (target.id === proposer.id) {
+          throw new HttpError(400, "invalid-nodes", `${target.title} 是你自己或在你上面：删了你也跟着没了，不能放进你的方案`);
+        }
+        let ancestor = directParentOf(store, proposer);
+        const guard = new Set;
+        while (ancestor && !guard.has(ancestor.id)) {
+          guard.add(ancestor.id);
+          if (ancestor.id === target.id) {
+            throw new HttpError(400, "invalid-nodes", `${target.title} 是你自己或在你上面：删了你也跟着没了，不能放进你的方案`);
+          }
+          ancestor = directParentOf(store, ancestor);
+        }
+        items.push({
+          key: keyRaw,
+          kind: "delete",
+          nodeNumber: target.number,
+          nodeId: target.id,
+          delete: true,
+          name: target.title
+        });
+        continue;
+      }
+      if (seenEdit.has(target.id))
+        throw new HttpError(400, "invalid-nodes", `${target.title} 在这份方案里改了两次`);
+      seenEdit.add(target.id);
+      let type = target.agent || DEFAULT_AGENT;
+      if (rawType) {
+        if (!agentIds.has(rawType)) {
+          throw new HttpError(400, "invalid-agent", `${target.title} 的类型只能是当前可用 Agent：没有「${rawType}」
+${availableAgentsText(agents)}`);
+        }
+        type = rawType;
+      }
+      items.push({
+        key: keyRaw,
+        kind: "edit",
+        nodeNumber: target.number,
+        nodeId: target.id,
+        name: rawName || target.title,
+        type,
+        description: rawDescription === "" ? target.description ?? "" : rawDescription,
+        ...rawAfter ? { after: rawAfter } : {}
+      });
+      continue;
+    }
+    throw new HttpError(400, "invalid-nodes", `「${keyRaw}」的方案项类型（kind）只能是 new、edit 或 delete`);
+  }
+  for (const item of items) {
+    if (!item.after)
+      continue;
+    if (seenKeys.has(item.after)) {
+      const trail = new Set([item.key]);
+      let cursor = item.after;
+      while (cursor && seenKeys.has(cursor)) {
+        if (trail.has(cursor)) {
+          throw new HttpError(400, "invalid-nodes", `方案里的节点接成了环（${[...trail].join(" → ")} → ${cursor}）`);
+        }
+        trail.add(cursor);
+        const nextItem = items.find((candidate) => candidate.key === cursor);
+        cursor = nextItem?.after && seenKeys.has(nextItem.after) ? nextItem.after : undefined;
+      }
+      continue;
+    }
+    const ref = resolveNodeRef(store, directory, item.after);
+    if (!ref) {
+      throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的「${item.after}」不是这份方案里的键，也不是图上的节点`);
+    }
+    if (seenDelete.has(ref.id)) {
+      throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的 ${item.after} 要删掉（删一个节点会连它后面的一起删）`);
+    }
+  }
+  for (const item of items) {
+    if (item.kind === "edit" && item.after) {
+      if (seenKeys.has(item.after))
+        continue;
+      const ref = resolveNodeRef(store, directory, item.after);
+      if (!ref) {
+        throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的「${item.after}」不是这份方案里的键，也不是图上的节点`);
+      }
+      if (ref.id === item.nodeId)
+        throw new HttpError(400, "invalid-nodes", `「${item.key}」不能接在自己后面`);
+      if (seenDelete.has(ref.id))
+        throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的 ${item.after} 要删掉（删一个节点会连它后面的一起删）`);
+    }
+  }
+  ensureNumbering(store);
+  const usedNumbers = new Set;
+  for (const item of items) {
+    if (item.kind === "new" && typeof item.nodeNumber === "number")
+      usedNumbers.add(item.nodeNumber);
+  }
+  for (const item of items) {
+    if (item.kind !== "new" || typeof item.nodeNumber === "number")
+      continue;
+    store.numberSeq[directory] = (store.numberSeq[directory] ?? 0) + 1;
+    while (usedNumbers.has(store.numberSeq[directory]))
+      store.numberSeq[directory] += 1;
+    item.nodeNumber = store.numberSeq[directory];
+    usedNumbers.add(item.nodeNumber);
+  }
+  proposal.items = items;
+  saveStore(store);
+  sendJson(res, 200, { ok: true, proposal: publicProposal(store, proposal) });
+}
 function publicNote(store, note) {
   const fromNode = store.nodes.find((node) => node.id === note.fromNodeId);
   const toNode = store.nodes.find((node) => node.id === note.toNodeId);
@@ -3142,10 +3351,15 @@ async function route(req, res) {
     const proposalId = decodeURIComponent(proposalMatch[1]);
     const action = proposalMatch[2] ?? "";
     if (!action) {
-      if (method !== "GET")
-        return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);
-      handleProposalGet(res, proposalId);
-      return;
+      if (method === "GET") {
+        handleProposalGet(res, proposalId);
+        return;
+      }
+      if (method === "PATCH") {
+        await handleProposalPatch(req, res, proposalId);
+        return;
+      }
+      return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);
     }
     if (method !== "POST")
       return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);

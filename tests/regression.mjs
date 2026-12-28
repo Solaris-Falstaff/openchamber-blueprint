@@ -3216,6 +3216,139 @@ async function runStandalone() {
       return `validation x9 ok; F1 receipt lines + numbers N2/N3; replaced pending, F2 reserved N4; confirm created N4 (dir follows parent, not started, 分工表 ok); edit N4 + delete N5; reject kept number N7+`;
     });
 
+    await runCase('14b2', 'PATCH /proposals/:id: edit/remove/add items, keep reserved numbers, invalid 400, confirm applies patched items', async () => {
+      const dir = path.join(tmpRoot, 'propEditDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const parent = await createInDir('reg-方案编辑父', dir);
+      expect(parent.number === 1, `parent number=${parent.number}`);
+      const base = { sessionId: parent.sessionId };
+      const p1 = await invoke('POST', '/tools/propose-nodes', {
+        json: {
+          ...base,
+          nodes: [
+            { key: 'a', name: '甲', type: 'explorer', description: '原甲' },
+            { key: 'b', name: '乙', type: 'build', description: '原乙', after: 'a' },
+          ],
+        },
+      });
+      expectStatus(p1, 200, 'propose for patch');
+      const prop = (await invoke('GET', '/proposals')).json.proposals.find((p) => p.status === 'pending');
+      expect(prop && prop.items.length === 2, `prop=${truncate(JSON.stringify(prop))}`);
+      const aNum = prop.items.find((i) => i.key === 'a')?.nodeNumber;
+      const bNum = prop.items.find((i) => i.key === 'b')?.nodeNumber;
+      expect(aNum === 2 && bNum === 3, `reserved numbers a=${aNum} b=${bNum}`);
+
+      // Invalid patches -> 400 with the propose_nodes-style messages; the stored proposal stays unchanged.
+      const badPatches = [
+        ['items missing', {}, 'items 要是方案项的数组'],
+        ['items empty', { items: [] }, '至少要有一个节点'],
+        ['duplicate key', { items: [{ key: 'a', kind: 'new', name: '甲', type: 'explorer' }, { key: 'a', kind: 'new', name: '乙', type: 'explorer' }] }, '重复'],
+        ['missing name', { items: [{ key: 'a', kind: 'new', type: 'explorer' }] }, '没写名字'],
+        ['missing type', { items: [{ key: 'a', kind: 'new', name: '甲' }] }, '选择 Agent'],
+        ['unknown type', { items: [{ key: 'a', kind: 'new', name: '甲', type: 'no-such-agent' }] }, '开不了'],
+        ['internal type', { items: [{ key: 'a', kind: 'new', name: '甲', type: 'compaction' }] }, '内部 agent'],
+        ['description too long', { items: [{ key: 'a', kind: 'new', name: '甲', type: 'explorer', description: '一'.repeat(26) }] }, '简介不超过 25 个字'],
+        ['after nonexistent', { items: [{ key: 'a', kind: 'new', name: '甲', type: 'explorer', after: 'N99' }] }, '不是这份方案里的键'],
+        ['after cycle', { items: [{ key: 'a', kind: 'new', name: '甲', type: 'explorer', after: 'b' }, { key: 'b', kind: 'new', name: '乙', type: 'explorer', after: 'a' }] }, '接成了环'],
+        ['bad kind', { items: [{ key: 'a', kind: 'move', name: '甲' }] }, '只能是 new'],
+        ['edit target missing', { items: [{ key: 'e', kind: 'edit', nodeId: 'node-nope', name: 'x' }] }, '不是图上的节点'],
+      ];
+      for (const [label, payload, phrase] of badPatches) {
+        const res = await invoke('PATCH', `/proposals/${encodeURIComponent(prop.id)}`, { json: payload });
+        const text = `${res.json?.detail ?? ''} ${res.json?.error ?? ''}`;
+        expect(res.status === 400 && text.includes(phrase), `${label}: status=${res.status} body=${preview(res)} expected phrase ${phrase}`);
+      }
+      const unchanged = (await invoke('GET', '/proposals')).json.proposals.find((p) => p.status === 'pending');
+      expect(unchanged?.items?.length === 2 && unchanged.items.find((i) => i.key === 'a')?.name === '甲', `failed patches changed proposal: ${truncate(JSON.stringify(unchanged?.items))}`);
+
+      // Valid patch: edit a (name/description/type/after), drop b, add c (new key -> fresh number 4).
+      const patch1 = await invoke('PATCH', `/proposals/${encodeURIComponent(prop.id)}`, {
+        json: {
+          items: [
+            { key: 'a', kind: 'new', name: '甲改', type: 'plan', description: '新甲', after: 'N1' },
+            { key: 'c', kind: 'new', name: '丙', type: 'build', description: '做丙', after: 'a' },
+          ],
+        },
+      });
+      expectStatus(patch1, 200, 'patch proposal');
+      expect(patch1.json?.ok === true, `patch body=${preview(patch1)}`);
+      const items1 = patch1.json?.proposal?.items ?? [];
+      expect(items1.length === 2, `items after patch=${truncate(JSON.stringify(items1))}`);
+      const a1 = items1.find((i) => i.key === 'a');
+      const c1 = items1.find((i) => i.key === 'c');
+      expect(a1?.nodeNumber === aNum && a1?.name === '甲改' && a1?.type === 'plan' && a1?.description === '新甲' && a1?.after === 'N1', `patched a=${truncate(JSON.stringify(a1))}`);
+      expect(c1?.nodeNumber === 4 && c1?.after === 'a', `added c=${truncate(JSON.stringify(c1))}`);
+      expect(!items1.some((i) => i.key === 'b'), 'removed item b still present');
+      const pending1 = (await invoke('GET', '/proposals')).json.proposals.find((p) => p.status === 'pending');
+      expect(pending1?.id === prop.id && pending1.items.length === 2, `proposal list after patch=${truncate(JSON.stringify(pending1))}`);
+
+      // Add one more item (d): the dropped key b's reserved number 3 must NOT be reused -> N5, old numbers kept.
+      const roundTrip = items1.map((i) => ({ key: i.key, kind: i.kind, name: i.name, type: i.type, description: i.description, ...(i.after ? { after: i.after } : {}) }));
+      const patch2 = await invoke('PATCH', `/proposals/${encodeURIComponent(prop.id)}`, {
+        json: { items: [...roundTrip, { key: 'd', kind: 'new', name: '丁', type: 'explorer' }] },
+      });
+      expectStatus(patch2, 200, 'patch add d');
+      const items2 = patch2.json?.proposal?.items ?? [];
+      const a2 = items2.find((i) => i.key === 'a');
+      const c2 = items2.find((i) => i.key === 'c');
+      const d2 = items2.find((i) => i.key === 'd');
+      expect(a2?.nodeNumber === 2 && c2?.nodeNumber === 4 && d2?.nodeNumber === 5 && d2?.after === undefined, `patch2 items=${truncate(JSON.stringify(items2))}`);
+
+      // Confirm applies the patched items: N2 (a), N4 (c after a), N5 (d under proposer); N3 never reused.
+      const confirm = await invoke('POST', `/proposals/${encodeURIComponent(prop.id)}/confirm`);
+      expectStatus(confirm, 200, 'confirm patched proposal');
+      expect((confirm.json?.created ?? []).length === 3, `created=${truncate(JSON.stringify(confirm.json?.created))}`);
+      const stateC = await invoke('GET', '/state');
+      const nodesC = stateC.json?.nodes ?? [];
+      const nodeA = nodesC.find((n) => n.number === 2);
+      const nodeC = nodesC.find((n) => n.number === 4);
+      const nodeD = nodesC.find((n) => n.number === 5);
+      expect(nodeA?.title === '甲改' && nodeA?.agent === 'plan' && nodeA?.description === '新甲' && nodeA?.parentId === parent.id, `nodeA=${truncate(JSON.stringify(nodeA))}`);
+      expect(nodeC?.title === '丙' && nodeC?.agent === 'build' && nodeC?.parentId === nodeA?.id, `nodeC=${truncate(JSON.stringify(nodeC))}`);
+      expect(nodeD?.title === '丁' && nodeD?.agent === 'explorer' && nodeD?.parentId === parent.id, `nodeD=${truncate(JSON.stringify(nodeD))}`);
+      expect(!nodesC.some((n) => n.title === '乙'), 'dropped item b must not be created');
+
+      // Patching a decided proposal -> 400 proposal-not-pending.
+      const patchAfter = await invoke('PATCH', `/proposals/${encodeURIComponent(prop.id)}`, {
+        json: { items: [{ key: 'z', kind: 'new', name: '晚了', type: 'explorer' }] },
+      });
+      expect(patchAfter.status === 400 && patchAfter.json?.error === 'proposal-not-pending', `patch decided=${preview(patchAfter)}`);
+
+      // A manual node after all of this: dropped N3 is not reused, next number is N6.
+      const manual = await createInDir('reg-编辑后手动', dir);
+      expect(manual.number === 6, `manual number expected 6 (dropped N3 not reused), got ${manual.number}`);
+
+      // Edit item round-trip through PATCH (nodeId kept, fields replaced) and confirm applies it.
+      const pe = await invoke('POST', '/tools/propose-nodes', { json: { ...base, nodes: [{ key: 'e', node: 'N6', name: '手动改名', description: '改简介', type: 'build' }] } });
+      expectStatus(pe, 200, 'propose edit for patch');
+      const propE = (await invoke('GET', '/proposals')).json.proposals.find((p) => p.status === 'pending');
+      const eItem = propE?.items?.find((i) => i.key === 'e');
+      expect(eItem?.kind === 'edit' && eItem?.nodeId === manual.id && eItem?.nodeNumber === 6, `proposed edit item=${truncate(JSON.stringify(eItem))}`);
+      const patchE = await invoke('PATCH', `/proposals/${encodeURIComponent(propE.id)}`, {
+        json: { items: [{ key: 'e', kind: 'edit', nodeId: manual.id, name: '手动再改', description: '再改简介', type: 'plan', after: 'N1' }] },
+      });
+      expectStatus(patchE, 200, 'patch edit item');
+      const eAfter = patchE.json?.proposal?.items?.find((i) => i.key === 'e');
+      expect(
+        eAfter?.kind === 'edit' && eAfter?.nodeId === manual.id && eAfter?.nodeNumber === 6 && eAfter?.name === '手动再改' && eAfter?.type === 'plan' && eAfter?.description === '再改简介' && eAfter?.after === 'N1',
+        `patched edit=${truncate(JSON.stringify(eAfter))}`,
+      );
+      const confirmE = await invoke('POST', `/proposals/${encodeURIComponent(propE.id)}/confirm`);
+      expectStatus(confirmE, 200, 'confirm patched edit');
+      const stateE = await invoke('GET', '/state');
+      const mNode = (stateE.json?.nodes ?? []).find((n) => n.id === manual.id);
+      expect(
+        mNode?.title === '手动再改' && mNode?.agent === 'plan' && mNode?.description === '再改简介' && mNode?.parentId === parent.id,
+        `edited manual node=${truncate(JSON.stringify(mNode))}`,
+      );
+
+      // Cleanup
+      for (const node of [nodeA, nodeC, nodeD, mNode, parent]) {
+        if (node) await removeNodePermanently(node);
+      }
+      return 'invalid patches x12 -> 400 untouched; edit a + drop b + add c(N4) + add d(N5); confirm created N2/N4/N5 with patched fields; dropped N3 not reused (manual N6); edit item patched + confirmed';
+    });
+
     await runCase('14c', 'pass_note + 纸条回话 + receipts (答/定, reply/ack/say clear) + delivery steer when running', async () => {
       await waitSseClient();
       const dir = path.join(tmpRoot, 'noteDir');
