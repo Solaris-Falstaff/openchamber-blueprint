@@ -390,6 +390,7 @@ function publicNode(node, status) {
     parentId: node.parentId,
     sessionId: node.sessionId,
     createdAt: node.createdAt,
+    directory: node.directory ?? null,
     status,
     pendingCount: pend.length,
     waitingReason: waitingReasonFor(pend),
@@ -397,6 +398,27 @@ function publicNode(node, status) {
     agent: node.agent || DEFAULT_AGENT,
     error: errorFor(node.sessionId)
   };
+}
+function directoryBasename(dir) {
+  const norm = dir.replace(/[\\/]+$/, "");
+  if (!norm)
+    return dir;
+  const idx = Math.max(norm.lastIndexOf("\\"), norm.lastIndexOf("/"));
+  const name = idx >= 0 ? norm.slice(idx + 1) : norm;
+  return name || norm;
+}
+function handleProjects(res, url) {
+  const store = loadStore();
+  const counts = new Map;
+  for (const node of store.nodes) {
+    const dir = node.directory ?? DEFAULT_DIRECTORY;
+    counts.set(dir, (counts.get(dir) ?? 0) + 1);
+  }
+  const current = (url.searchParams.get("current") ?? "").trim();
+  if (current)
+    counts.set(current, counts.get(current) ?? 0);
+  const projects = [...counts.entries()].map(([directory, nodeCount]) => ({ directory, name: directoryBasename(directory), nodeCount })).sort((a, b) => b.nodeCount - a.nodeCount || (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0));
+  sendJson(res, 200, { projects });
 }
 function publicTrashNode(node) {
   return {
@@ -1702,6 +1724,12 @@ async function route(req, res) {
     if (method !== "GET")
       return sendError(res, 405, "method-not-allowed", `${method} /agents`);
     await handleAgents(res, url);
+    return;
+  }
+  if (pathname === "/projects") {
+    if (method !== "GET")
+      return sendError(res, 405, "method-not-allowed", `${method} /projects`);
+    handleProjects(res, url);
     return;
   }
   if (pathname === "/trash") {

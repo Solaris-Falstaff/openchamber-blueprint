@@ -165,6 +165,16 @@ html.bp-surface-panel #root { height: 100%; }
   border-color: color-mix(in srgb, var(--bp-success) 45%, var(--bp-border));
 }
 
+/* top-bar project filter */
+.bp-project-select {
+  width: auto;
+  max-width: 220px;
+  min-width: 0;
+  flex: 0 1 auto;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
 .bp-btn {
   appearance: none;
   -webkit-appearance: none;
@@ -332,6 +342,15 @@ html.bp-surface-panel #root { height: 100%; }
 }
 
 .bp-detail-prompt.bp-placeholder { font-style: italic; opacity: 0.75; }
+
+/* project line of the detail panel (small muted text) */
+.bp-detail-project {
+  font-size: 11px;
+  color: var(--bp-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 .bp-detail-error {
   display: flex;
@@ -977,6 +996,23 @@ select.bp-input { cursor: pointer; }
   color: var(--bp-muted);
   background: color-mix(in srgb, var(--bp-border) 28%, transparent);
   border: 1px solid color-mix(in srgb, var(--bp-border) 70%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* tiny project badge on the card status row (only with >1 project) */
+.bp-proj-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 72px;
+  font-size: 9.5px;
+  line-height: 1.5;
+  padding: 0 5px;
+  border-radius: 999px;
+  color: var(--bp-accent);
+  background: color-mix(in srgb, var(--bp-accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--bp-accent) 45%, transparent);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

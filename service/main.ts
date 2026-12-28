@@ -54,6 +54,7 @@ type StoredNode = {
   parentId: string | null;
   sessionId: string | null;
   createdAt: number;
+  /** Absent = created before multi-project support; reads as null below. */
   directory?: string;
   /** Absent/null = default model (also how legacy nodes without the field are read). */
   model?: NodeModel | null;
@@ -73,6 +74,8 @@ type PublicNode = {
   parentId: string | null;
   sessionId: string | null;
   createdAt: number;
+  /** Project directory of the node; null = legacy node created before the field was recorded. */
+  directory: string | null;
   status: NodeStatus;
   pendingCount: number;
   waitingReason: string | null;
@@ -539,6 +542,7 @@ function publicNode(node: StoredNode, status: NodeStatus): PublicNode {
     parentId: node.parentId,
     sessionId: node.sessionId,
     createdAt: node.createdAt,
+    directory: node.directory ?? null,
     status,
     pendingCount: pend.length,
     waitingReason: waitingReasonFor(pend),
@@ -546,6 +550,48 @@ function publicNode(node: StoredNode, status: NodeStatus): PublicNode {
     agent: node.agent || DEFAULT_AGENT,
     error: errorFor(node.sessionId),
   };
+}
+
+/** Last path segment of a directory (`C:\a\b` -> `b`); used as the project name. */
+function directoryBasename(dir: string): string {
+  const norm = dir.replace(/[\\/]+$/, '');
+  if (!norm) return dir;
+  const idx = Math.max(norm.lastIndexOf('\\'), norm.lastIndexOf('/'));
+  const name = idx >= 0 ? norm.slice(idx + 1) : norm;
+  return name || norm;
+}
+
+/** One entry of `GET /projects`. */
+type ProjectInfo = { directory: string; name: string; nodeCount: number };
+
+/**
+ * GET /projects[?current=<abs>]
+ *
+ * Aggregates the canvas nodes (`store.nodes`, never the recycle bin) by their
+ * stored `directory`: `{ projects: [{ directory, name, nodeCount }] }` with
+ * `name` = directory basename and `nodeCount` descending (ties broken by
+ * directory path for a stable order). Legacy nodes without a stored directory
+ * count under DEFAULT_DIRECTORY — the directory they were created in.
+ * The optional `?current=<abs>` query adds the caller's current project even
+ * when it has no nodes (nodeCount 0).
+ */
+function handleProjects(res: http.ServerResponse, url: URL): void {
+  const store = loadStore();
+  const counts = new Map<string, number>();
+  for (const node of store.nodes) {
+    const dir = node.directory ?? DEFAULT_DIRECTORY;
+    counts.set(dir, (counts.get(dir) ?? 0) + 1);
+  }
+  const current = (url.searchParams.get('current') ?? '').trim();
+  if (current) counts.set(current, counts.get(current) ?? 0);
+  const projects: ProjectInfo[] = [...counts.entries()]
+    .map(([directory, nodeCount]) => ({ directory, name: directoryBasename(directory), nodeCount }))
+    .sort(
+      (a, b) =>
+        b.nodeCount - a.nodeCount ||
+        (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0),
+    );
+  sendJson(res, 200, { projects });
 }
 
 /** Shape returned by `GET /trash`. */
@@ -2111,6 +2157,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
   if (pathname === '/agents') {
     if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /agents`);
     await handleAgents(res, url);
+    return;
+  }
+
+  if (pathname === '/projects') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /projects`);
+    handleProjects(res, url);
     return;
   }
 
