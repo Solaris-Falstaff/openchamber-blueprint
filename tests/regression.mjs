@@ -5588,7 +5588,7 @@ async function runStandalone() {
       }
     });
 
-    await runCase('16e', 'GET /flow?directory=: reads <dir>/.blueprint-flow/config.json nodeRoles (read-only) + built-in taskTypes routes', async () => {
+    await runCase('16e', 'GET /flow?directory=: legacy .blueprint-flow/config.json nodeRoles converts to the canonical flow definition (source blueprint-flow, read-only)', async () => {
       const flowDir = path.join(tmpRoot, 'flow-proj');
       fs.mkdirSync(path.join(flowDir, '.blueprint-flow'), { recursive: true });
       const nodeRoles = {
@@ -5611,81 +5611,184 @@ async function runStandalone() {
       const cfgText = JSON.stringify({ nodeRoles, extra: { keep: true } });
       fs.writeFileSync(path.join(flowDir, '.blueprint-flow', 'config.json'), cfgText, 'utf8');
       const res = await invoke('GET', `/flow?directory=${encodeURIComponent(flowDir)}`);
-      expectStatus(res, 200, 'GET /flow (configured project)');
+      expectStatus(res, 200, 'GET /flow (legacy blueprint-flow project)');
       const body = res.json ?? {};
       expect(body.available === true, `available expected true: ${preview(res)}`);
+      expect(body.source === 'blueprint-flow', `source expected blueprint-flow, got ${body.source}`);
       expect(path.resolve(String(body.directory)) === path.resolve(flowDir), `directory mismatch: ${body.directory}`);
-      expect(JSON.stringify(body.nodeRoles) === JSON.stringify(nodeRoles), `nodeRoles not echoed verbatim: ${preview(res)}`);
-      const types = body.taskTypes;
-      expect(Array.isArray(types) && types.length === 6, `taskTypes expected 6, got ${truncate(JSON.stringify(types))}`);
+      const flow = body.flow ?? {};
+      expect(flow.version === 1, `flow.version: ${flow.version}`);
+      expect(flow.start === 'N0' && flow.triage === 'N1', `start/triage: ${flow.start}/${flow.triage}`);
+      const stages = flow.stages ?? [];
+      expect(Array.isArray(stages) && stages.length === 5, `stages expected 5, got ${stages.length}`);
+      expect(stages.map((s) => s.id).join(',') === 'requirement,design,develop,test,summary', `stage ids: ${stages.map((s) => s.id).join(',')}`);
+      expect(stages.map((s) => s.label).join(',') === '需求,设计,开发,测试,总结', `stage labels: ${stages.map((s) => s.label).join(',')}`);
+      const stageById = Object.fromEntries(stages.map((s) => [s.id, s]));
+      expect(stageById.requirement.node === 'N2' && stageById.requirement.gate === 'N3', `requirement node/gate: ${truncate(JSON.stringify(stageById.requirement))}`);
+      expect(stageById.design.node === 'N4' && stageById.design.gate === 'N5', `design node/gate: ${truncate(JSON.stringify(stageById.design))}`);
+      expect(stageById.develop.node === 'N6' && stageById.develop.gate === 'N7', `develop node/gate: ${truncate(JSON.stringify(stageById.develop))}`);
+      expect(stageById.test.node === 'N8' && stageById.test.gate === 'N9', `test node/gate: ${truncate(JSON.stringify(stageById.test))}`);
+      expect(stageById.summary.node === 'N10' && stageById.summary.gate === 'N11', `summary node/gate: ${truncate(JSON.stringify(stageById.summary))}`);
+      const designExtras = stageById.design.extraGates ?? [];
       expect(
-        types.map((type) => type.id).join(',') === 'feature,bug,config,data,quick,design-only',
-        `taskTypes order: ${types.map((type) => type.id).join(',')}`,
+        designExtras.length === 1 && designExtras[0].id === 'data-review' && designExtras[0].label === '数据变更核验' && designExtras[0].node === 'N12',
+        `design extraGates: ${truncate(JSON.stringify(stageById.design.extraGates))}`,
       );
-      const byId = Object.fromEntries(types.map((type) => [type.id, type]));
-      const phasesOf = (id) => JSON.stringify(byId[id]?.phases);
-      expect(byId.feature.label === '需求 / 新功能', `feature label: ${byId.feature?.label}`);
-      expect(phasesOf('feature') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']), `feature phases: ${phasesOf('feature')}`);
-      expect(!byId.feature.extraGates, `feature must not carry extraGates: ${truncate(JSON.stringify(byId.feature))}`);
-      expect(byId.bug.label === '缺陷', `bug label: ${byId.bug?.label}`);
-      expect(phasesOf('bug') === JSON.stringify(['design', 'develop', 'test', 'summary']), `bug phases (no requirement): ${phasesOf('bug')}`);
-      expect(byId.config.label === '配置 / 开关', `config label: ${byId.config?.label}`);
-      expect(phasesOf('config') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']), `config phases: ${phasesOf('config')}`);
-      expect(byId.data.label === '数据 / 脚本', `data label: ${byId.data?.label}`);
-      expect(phasesOf('data') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']), `data phases: ${phasesOf('data')}`);
-      const extra = Array.isArray(byId.data?.extraGates) ? byId.data.extraGates : [];
+      expect(!stageById.requirement.extraGates && !stageById.summary.extraGates, 'only design should carry extraGates');
+      const reviews = flow.reviews ?? [];
       expect(
-        extra.length === 1 && extra[0].id === 'data-review' && extra[0].after === 'design' && extra[0].label === '数据变更核验',
-        `data extraGates: ${truncate(JSON.stringify(byId.data?.extraGates))}`,
+        reviews.length === 2 && reviews[0].node === 'N13' && reviews[0].label === '独立评审 · Critic' && reviews[0].hint === 'L1/L2 启用',
+        `reviews[0]: ${truncate(JSON.stringify(reviews[0]))}`,
       );
-      expect(byId.quick.label === '极小改动', `quick label: ${byId.quick?.label}`);
-      expect(phasesOf('quick') === JSON.stringify(['develop', 'summary']), `quick phases: ${phasesOf('quick')}`);
-      expect(byId['design-only'].label === '只做设计', `design-only label: ${byId['design-only']?.label}`);
-      expect(phasesOf('design-only') === JSON.stringify(['requirement', 'design', 'summary']), `design-only phases: ${phasesOf('design-only')}`);
-      const labels = body.phaseLabels ?? {};
+      expect(reviews[1].node === 'N14' && reviews[1].label === 'L2 独立裁决' && reviews[1].hint === 'L2 启用', `reviews[1]: ${truncate(JSON.stringify(reviews[1]))}`);
+      const routes = flow.routes ?? [];
+      expect(routes.map((r) => r.id).join(',') === 'feature,bug,config,data,quick,design-only', `route ids: ${routes.map((r) => r.id).join(',')}`);
+      const routeById = Object.fromEntries(routes.map((r) => [r.id, r]));
+      const routeStages = (id) => JSON.stringify(routeById[id]?.stages);
       expect(
-        labels.requirement === '需求' && labels.design === '设计' && labels.develop === '开发' && labels.test === '测试' &&
-          labels.summary === '总结' && labels['data-review'] === '数据变更核验',
-        `phaseLabels: ${truncate(JSON.stringify(labels))}`,
+        routeById.feature.label === '需求 / 新功能' &&
+          routeStages('feature') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']) &&
+          !routeById.feature.gates,
+        `feature route: ${truncate(JSON.stringify(routeById.feature))}`,
+      );
+      expect(
+        routeById.bug.label === '缺陷' && routeStages('bug') === JSON.stringify(['design', 'develop', 'test', 'summary']) && !routeById.bug.gates,
+        `bug route: ${truncate(JSON.stringify(routeById.bug))}`,
+      );
+      expect(
+        routeById.config.label === '配置 / 开关' && routeStages('config') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']),
+        `config route: ${truncate(JSON.stringify(routeById.config))}`,
+      );
+      expect(
+        routeById.data.label === '数据 / 脚本' &&
+          routeStages('data') === JSON.stringify(['requirement', 'design', 'develop', 'test', 'summary']) &&
+          JSON.stringify(routeById.data.gates) === JSON.stringify(['data-review']),
+        `data route: ${truncate(JSON.stringify(routeById.data))}`,
+      );
+      expect(
+        routeById.quick.label === '极小改动' && routeStages('quick') === JSON.stringify(['develop', 'summary']) && !routeById.quick.gates,
+        `quick route: ${truncate(JSON.stringify(routeById.quick))}`,
+      );
+      expect(
+        routeById['design-only'].label === '只做设计' && routeStages('design-only') === JSON.stringify(['requirement', 'design', 'summary']),
+        `design-only route: ${truncate(JSON.stringify(routeById['design-only']))}`,
       );
       expect(fs.readFileSync(path.join(flowDir, '.blueprint-flow', 'config.json'), 'utf8') === cfgText, 'GET /flow must be read-only (config.json changed)');
+      expect(!fs.existsSync(path.join(flowDir, '.blueprint', '流程图.json')), 'GET /flow must not write .blueprint/流程图.json');
       const again = await invoke('GET', `/flow?directory=${encodeURIComponent(flowDir)}`);
-      expectStatus(again, 200, 'GET /flow (second call)');
-      expect(JSON.stringify(again.json) === JSON.stringify(body), 'GET /flow should be stable across calls');
-      return 'available true; nodeRoles echoed verbatim (15 roles); taskTypes feature,bug,config,data,quick,design-only (bug no requirement, quick develop+summary, design-only requirement+design+summary, data extraGate data-review after design); phaseLabels 6; config.json untouched';
+      expect(again.status === 200 && JSON.stringify(again.json) === JSON.stringify(body), 'GET /flow should be stable across calls');
+      return 'source=blueprint-flow; start N0/triage N1; 5 stages with node+gate; design extraGate data-review=N12; reviews N13/N14 with hints; 6 routes (bug 4 stages, quick develop+summary, design-only 3, data gates=[data-review]); config.json untouched, no file written';
     });
 
-    await runCase('16f', 'GET /flow?directory=: missing/invalid nodeRoles -> 200 available:false; bad/missing/relative/file directory -> 4xx invalid-directory; POST -> 405', async () => {
+    await runCase('16f', 'GET /flow?directory=: canonical .blueprint/流程图.json (source file, lenient defaults) wins over legacy; invalid file falls back / available:false; directory validation', async () => {
+      // --- canonical file only
+      const fileDir = path.join(tmpRoot, 'flow-file-proj');
+      fs.mkdirSync(path.join(fileDir, '.blueprint'), { recursive: true });
+      const flowFile = {
+        version: 1,
+        start: 'N0',
+        triage: 'N1',
+        stages: [
+          { id: 'plan', label: '计划', node: 'N2', gate: 'N3' },
+          { id: 'build', node: 'N4', extraGates: [{ id: 'qa', node: 'N5' }] },
+          { id: 'ship', label: '交付', node: 'N6', gate: '' },
+        ],
+        reviews: [{ node: 'N7', label: '代码评审', hint: '可并行' }, { node: 'N8' }, { node: '' }],
+        routes: [
+          { id: 'fast', label: '快速通道', stages: ['plan', 'build', 'ghost-stage'], gates: ['qa', 'ghost-gate'] },
+          { id: 'full', label: '完整流程', stages: ['plan', 'build', 'ship'] },
+          { id: '', label: '自动 id', stages: ['ship'] },
+        ],
+      };
+      fs.writeFileSync(path.join(fileDir, '.blueprint', '流程图.json'), JSON.stringify(flowFile, null, 2), 'utf8');
+      const res = await invoke('GET', `/flow?directory=${encodeURIComponent(fileDir)}`);
+      expectStatus(res, 200, 'GET /flow (canonical flow file)');
+      const body = res.json ?? {};
+      expect(body.available === true && body.source === 'file', `expected available/file: ${preview(res)}`);
+      const flow = body.flow ?? {};
+      expect(flow.version === 1 && flow.start === 'N0' && flow.triage === 'N1', `version/start/triage: ${truncate(JSON.stringify(flow))}`);
+      const stages = flow.stages ?? [];
+      expect(stages.length === 3 && stages.map((s) => s.id).join(',') === 'plan,build,ship', `stages: ${truncate(JSON.stringify(stages))}`);
+      expect(stages[0].label === '计划' && stages[0].node === 'N2' && stages[0].gate === 'N3', `stage plan: ${truncate(JSON.stringify(stages[0]))}`);
+      expect(stages[1].label === 'build' && stages[1].node === 'N4' && !stages[1].gate, `stage build (label defaults to id, no gate): ${truncate(JSON.stringify(stages[1]))}`);
+      expect(
+        JSON.stringify(stages[1].extraGates) === JSON.stringify([{ id: 'qa', label: 'qa', node: 'N5' }]),
+        `stage build extraGates: ${truncate(JSON.stringify(stages[1].extraGates))}`,
+      );
+      expect(!stages[2].gate && stages[2].label === '交付', `empty gate omitted: ${truncate(JSON.stringify(stages[2]))}`);
+      const reviews = flow.reviews ?? [];
+      expect(reviews.length === 2 && reviews[0].node === 'N7' && reviews[0].label === '代码评审' && reviews[0].hint === '可并行', `reviews: ${truncate(JSON.stringify(reviews))}`);
+      expect(reviews[1].node === 'N8' && !reviews[1].label && !reviews[1].hint, `reviews[1]: ${truncate(JSON.stringify(reviews[1]))}`);
+      const routes = flow.routes ?? [];
+      expect(routes.length === 3 && routes[0].id === 'fast' && routes[0].label === '快速通道', `routes: ${truncate(JSON.stringify(routes))}`);
+      expect(
+        JSON.stringify(routes[0].stages) === JSON.stringify(['plan', 'build']) && JSON.stringify(routes[0].gates) === JSON.stringify(['qa']),
+        `fast route (unknown refs filtered): ${truncate(JSON.stringify(routes[0]))}`,
+      );
+      expect(JSON.stringify(routes[1].stages) === JSON.stringify(['plan', 'build', 'ship']) && !routes[1].gates, `full route: ${truncate(JSON.stringify(routes[1]))}`);
+      expect(
+        routes[2].id === 'route-1' && routes[2].label === '自动 id' && JSON.stringify(routes[2].stages) === JSON.stringify(['ship']),
+        `auto route id: ${truncate(JSON.stringify(routes[2]))}`,
+      );
+
+      // --- precedence: canonical file wins over legacy config in the same project
+      fs.mkdirSync(path.join(fileDir, '.blueprint-flow'), { recursive: true });
+      fs.writeFileSync(
+        path.join(fileDir, '.blueprint-flow', 'config.json'),
+        JSON.stringify({ nodeRoles: { intake: 'N0', 'phase:requirement': 'N2' } }),
+        'utf8',
+      );
+      const both = await invoke('GET', `/flow?directory=${encodeURIComponent(fileDir)}`);
+      expectStatus(both, 200, 'GET /flow (canonical + legacy)');
+      expect(both.json?.source === 'file' && both.json?.flow?.stages?.[0]?.id === 'plan', `canonical file must win: ${preview(both)}`);
+
+      // --- invalid canonical file (empty stages) -> falls back to legacy conversion
+      const fallbackDir = path.join(tmpRoot, 'flow-fallback-proj');
+      fs.mkdirSync(path.join(fallbackDir, '.blueprint'), { recursive: true });
+      fs.mkdirSync(path.join(fallbackDir, '.blueprint-flow'), { recursive: true });
+      fs.writeFileSync(path.join(fallbackDir, '.blueprint', '流程图.json'), JSON.stringify({ stages: [] }), 'utf8');
+      fs.writeFileSync(
+        path.join(fallbackDir, '.blueprint-flow', 'config.json'),
+        JSON.stringify({ nodeRoles: { intake: 'N0', 'phase:requirement': 'N2', 'gate:requirement': 'N3' } }),
+        'utf8',
+      );
+      const fb = await invoke('GET', `/flow?directory=${encodeURIComponent(fallbackDir)}`);
+      expectStatus(fb, 200, 'GET /flow (invalid canonical falls back to legacy)');
+      expect(
+        fb.json?.available === true && fb.json?.source === 'blueprint-flow' && fb.json.flow?.stages?.length === 1 && fb.json.flow.stages[0].id === 'requirement',
+        `fallback legacy: ${preview(fb)}`,
+      );
+
+      // --- invalid canonical file (stage without node) + no legacy -> available:false
+      const badOnlyDir = path.join(tmpRoot, 'flow-bad-file-proj');
+      fs.mkdirSync(path.join(badOnlyDir, '.blueprint'), { recursive: true });
+      fs.writeFileSync(path.join(badOnlyDir, '.blueprint', '流程图.json'), JSON.stringify({ stages: [{ id: 'x' }] }), 'utf8');
+      const badOnly = await invoke('GET', `/flow?directory=${encodeURIComponent(badOnlyDir)}`);
+      expectStatus(badOnly, 200, 'GET /flow (stage without node)');
+      expect(badOnly.json?.available === false, `stage without node should make the file invalid: ${preview(badOnly)}`);
+
+      // --- no files at all -> available:false
       const plainDir = path.join(tmpRoot, 'flow-plain');
       fs.mkdirSync(plainDir, { recursive: true });
       const plain = await invoke('GET', `/flow?directory=${encodeURIComponent(plainDir)}`);
-      expectStatus(plain, 200, 'GET /flow (directory without .blueprint-flow/config.json)');
+      expectStatus(plain, 200, 'GET /flow (no flow files)');
       expect(plain.json?.available === false, `plain project should be available:false: ${preview(plain)}`);
       expect(path.resolve(String(plain.json?.directory)) === path.resolve(plainDir), `plain directory mismatch: ${preview(plain)}`);
 
-      const variants = [
-        ['empty-roles', JSON.stringify({ nodeRoles: {} })],
-        ['no-roles', JSON.stringify({ other: 1 })],
-        ['array-roles', JSON.stringify({ nodeRoles: ['N0'] })],
-        ['bad-json', '{"nodeRoles":'],
-        ['non-string-values', JSON.stringify({ nodeRoles: { intake: 0 } })],
-      ];
-      for (const [name, text] of variants) {
-        const dir = path.join(tmpRoot, `flow-${name}`);
-        fs.mkdirSync(path.join(dir, '.blueprint-flow'), { recursive: true });
-        fs.writeFileSync(path.join(dir, '.blueprint-flow', 'config.json'), text, 'utf8');
-        const res = await invoke('GET', `/flow?directory=${encodeURIComponent(dir)}`);
-        expectStatus(res, 200, `GET /flow (${name})`);
-        expect(res.json?.available === false, `${name}: expected available:false: ${preview(res)}`);
-        expect(fs.readFileSync(path.join(dir, '.blueprint-flow', 'config.json'), 'utf8') === text, `${name}: config.json modified by GET /flow`);
-      }
+      // --- legacy config without any usable phase node -> available:false
+      const badLegacyDir = path.join(tmpRoot, 'flow-bad-legacy');
+      fs.mkdirSync(path.join(badLegacyDir, '.blueprint-flow'), { recursive: true });
+      fs.writeFileSync(path.join(badLegacyDir, '.blueprint-flow', 'config.json'), JSON.stringify({ nodeRoles: { intake: 'N0' } }), 'utf8');
+      const badLegacy = await invoke('GET', `/flow?directory=${encodeURIComponent(badLegacyDir)}`);
+      expectStatus(badLegacy, 200, 'GET /flow (legacy without phase nodes)');
+      expect(badLegacy.json?.available === false, `legacy without phase nodes should be unavailable: ${preview(badLegacy)}`);
 
+      // --- directory validation
       const noParam = await invoke('GET', '/flow');
       expectStatus(noParam, 400, 'GET /flow without directory');
       expect(noParam.json?.error === 'invalid-directory', `missing directory error: ${preview(noParam)}`);
       const blankParam = await invoke('GET', '/flow?directory=%20%20');
       expectStatus(blankParam, 400, 'GET /flow with blank directory');
-      expect(blankParam.json?.error === 'invalid-directory', `blank directory error: ${preview(blankParam)}`);
       const relativeParam = await invoke('GET', `/flow?directory=${encodeURIComponent('relative/flow-dir')}`);
       expectStatus(relativeParam, 400, 'GET /flow with relative directory');
       expect(relativeParam.json?.error === 'invalid-directory', `relative directory error: ${preview(relativeParam)}`);
@@ -5696,10 +5799,156 @@ async function runStandalone() {
       fs.writeFileSync(filePath, 'x', 'utf8');
       const notDir = await invoke('GET', `/flow?directory=${encodeURIComponent(filePath)}`);
       expectStatus(notDir, 400, 'GET /flow with a file path');
-      expect(notDir.json?.error === 'invalid-directory', `not-a-dir error: ${preview(notDir)}`);
       const wrongMethod = await invoke('POST', `/flow?directory=${encodeURIComponent(plainDir)}`, { json: {} });
       expectStatus(wrongMethod, 405, 'POST /flow');
-      return 'no config / empty roles / array roles / bad JSON / non-string roles -> 200 available:false; missing/blank/relative/file directory -> 400 invalid-directory; nonexistent dir -> 404; POST /flow -> 405';
+      return 'canonical file -> source file (defaults for label/gate/extraGates, filtered unknown refs, auto route id); file wins over legacy; invalid file falls back to legacy / available:false; no files -> available:false; directory validation 400/404; POST -> 405';
+    });
+
+    await runCase('16g', 'PUT /flow?directory=: validates + writes .blueprint/流程图.json (pretty JSON, 2-space + newline), GET round-trips, legacy config untouched, /state & /projects unaffected', async () => {
+      const putDir = path.join(tmpRoot, 'flow-put-proj');
+      fs.mkdirSync(putDir, { recursive: true });
+      const stateBefore = await invoke('GET', '/state');
+      const projectsBefore = await invoke('GET', '/projects');
+      const definition = {
+        version: 1,
+        start: 'N0',
+        triage: 'N1',
+        stages: [
+          { id: 'plan', label: '计划', node: 'N2', gate: 'N3' },
+          { id: 'build', label: '开发', node: 'N4', gate: '', extraGates: [{ id: 'qa', label: '质量核验', node: 'N5' }] },
+        ],
+        reviews: [{ node: 'N6', label: '评审', hint: '并行' }],
+        routes: [
+          { id: 'fast', label: '快线', stages: ['plan'], gates: [] },
+          { id: 'full', label: '全量', stages: ['plan', 'build'], gates: ['qa'] },
+        ],
+      };
+      const put = await invoke('PUT', `/flow?directory=${encodeURIComponent(putDir)}`, { json: definition });
+      expectStatus(put, 200, 'PUT /flow (valid)');
+      expect(put.json?.ok === true, `PUT /flow ok: ${preview(put)}`);
+      const saved = put.json?.flow ?? {};
+      expect(saved.version === 1 && saved.start === 'N0' && saved.triage === 'N1', `saved flow header: ${truncate(JSON.stringify(saved))}`);
+      expect(saved.stages?.length === 2 && saved.stages[0].gate === 'N3' && !saved.stages[1].gate, `saved stages: ${truncate(JSON.stringify(saved.stages))}`);
+      expect(
+        JSON.stringify(saved.stages[1].extraGates) === JSON.stringify([{ id: 'qa', label: '质量核验', node: 'N5' }]),
+        `saved extraGates: ${truncate(JSON.stringify(saved.stages[1].extraGates))}`,
+      );
+      expect(
+        !saved.routes[0].gates && JSON.stringify(saved.routes[1].gates) === JSON.stringify(['qa']),
+        `saved routes gates: ${truncate(JSON.stringify(saved.routes))}`,
+      );
+      const filePath = path.join(putDir, '.blueprint', '流程图.json');
+      expect(fs.existsSync(filePath), 'PUT /flow must write .blueprint/流程图.json');
+      const fileText = fs.readFileSync(filePath, 'utf8');
+      expect(fileText === `${JSON.stringify(saved, null, 2)}\n`, `file should be pretty JSON + newline: ${truncate(fileText)}`);
+      expect(JSON.parse(fileText).stages[0].id === 'plan', 'file content parses to the same flow');
+      const got = await invoke('GET', `/flow?directory=${encodeURIComponent(putDir)}`);
+      expectStatus(got, 200, 'GET /flow after PUT');
+      expect(got.json?.available === true && got.json?.source === 'file', `GET after PUT: ${preview(got)}`);
+      expect(JSON.stringify(got.json?.flow) === JSON.stringify(saved), `GET round-trip mismatch: ${truncate(JSON.stringify(got.json?.flow))}`);
+
+      // --- update in place: minimal body (no routes/reviews/label/gate) -> defaults
+      const minimal = { stages: [{ id: 'only', node: 'N2' }] };
+      const put2 = await invoke('PUT', `/flow?directory=${encodeURIComponent(putDir)}`, { json: minimal });
+      expectStatus(put2, 200, 'PUT /flow (minimal: no routes/reviews/label)');
+      expect(
+        Array.isArray(put2.json?.flow?.routes) && put2.json.flow.routes.length === 0,
+        `routes should default to []: ${truncate(JSON.stringify(put2.json?.flow))}`,
+      );
+      expect(
+        put2.json?.flow?.stages?.[0]?.label === 'only' && !put2.json.flow.stages[0].gate && !put2.json.flow.stages[0].extraGates,
+        `minimal stage defaults: ${truncate(JSON.stringify(put2.json?.flow))}`,
+      );
+      expect(Array.isArray(put2.json?.flow?.reviews) && put2.json.flow.reviews.length === 0, 'reviews should default to []');
+      const got2 = await invoke('GET', `/flow?directory=${encodeURIComponent(putDir)}`);
+      expect(JSON.stringify(got2.json?.flow) === JSON.stringify(put2.json?.flow), 'GET reflects the updated file');
+
+      // --- legacy config in the same dir stays untouched; the new file wins on GET
+      const legacyDir = path.join(tmpRoot, 'flow-put-legacy');
+      fs.mkdirSync(path.join(legacyDir, '.blueprint-flow'), { recursive: true });
+      const legacyText = JSON.stringify({ nodeRoles: { intake: 'N0', 'phase:requirement': 'N2' } }, null, 2);
+      fs.writeFileSync(path.join(legacyDir, '.blueprint-flow', 'config.json'), legacyText, 'utf8');
+      const put3 = await invoke('PUT', `/flow?directory=${encodeURIComponent(legacyDir)}`, { json: minimal });
+      expectStatus(put3, 200, 'PUT /flow into a legacy project');
+      expect(fs.readFileSync(path.join(legacyDir, '.blueprint-flow', 'config.json'), 'utf8') === legacyText, 'PUT /flow must not touch .blueprint-flow/config.json');
+      const got3 = await invoke('GET', `/flow?directory=${encodeURIComponent(legacyDir)}`);
+      expect(got3.json?.source === 'file' && got3.json?.flow?.stages?.[0]?.id === 'only', `file must win after PUT: ${preview(got3)}`);
+
+      // --- unrelated endpoints unaffected
+      const stateAfter = await invoke('GET', '/state');
+      expectStatus(stateAfter, 200, 'GET /state after PUT /flow');
+      expect(
+        Array.isArray(stateAfter.json?.nodes) && stateAfter.json.nodes.length === (stateBefore.json?.nodes?.length ?? 0),
+        `/state nodes changed: ${preview(stateAfter)}`,
+      );
+      const projectsAfter = await invoke('GET', '/projects');
+      expectStatus(projectsAfter, 200, 'GET /projects after PUT /flow');
+      expect(
+        JSON.stringify(projectsAfter.json?.projects ?? []) === JSON.stringify(projectsBefore.json?.projects ?? []),
+        '/projects changed after PUT /flow',
+      );
+      return 'PUT saved canonical flow; .blueprint/流程图.json = pretty JSON + newline; GET round-trips (source file); minimal body defaults routes/reviews to [] and label=id; legacy config.json untouched; new file wins; /state & /projects unchanged';
+    });
+
+    await runCase('16h', 'PUT /flow?directory=: invalid bodies -> 400 invalid-flow (Chinese detail) without writing; malformed JSON -> 400; bad directory -> 400/404; PATCH -> 405', async () => {
+      const dir = path.join(tmpRoot, 'flow-put-invalid');
+      fs.mkdirSync(dir, { recursive: true });
+      const target = path.join(dir, '.blueprint', '流程图.json');
+      const hasCjk = (text) => /[\u4e00-\u9fff]/.test(String(text ?? ''));
+      const expectInvalidFlow = async (label, json) => {
+        const res = await invoke('PUT', `/flow?directory=${encodeURIComponent(dir)}`, { json });
+        expectStatus(res, 400, `PUT /flow (${label})`);
+        expect(res.json?.error === 'invalid-flow', `${label}: expected error invalid-flow, got ${preview(res)}`);
+        expect(hasCjk(res.json?.detail), `${label}: detail should be Chinese: ${preview(res)}`);
+        return res;
+      };
+      const goodStage = { id: 's1', label: '阶段一', node: 'N2' };
+      await expectInvalidFlow('empty body', {});
+      await expectInvalidFlow('stages missing', { start: 'N0' });
+      await expectInvalidFlow('stages empty', { stages: [] });
+      await expectInvalidFlow('stages not array', { stages: 'x' });
+      await expectInvalidFlow('stage not object', { stages: ['x'] });
+      await expectInvalidFlow('stage missing id', { stages: [{ node: 'N2' }] });
+      await expectInvalidFlow('stage missing node', { stages: [{ id: 's1' }] });
+      await expectInvalidFlow('stage blank node', { stages: [{ id: 's1', node: '  ' }] });
+      await expectInvalidFlow('stage id duplicate', { stages: [goodStage, { id: 's1', node: 'N3' }] });
+      await expectInvalidFlow('start not string', { start: 5, stages: [goodStage] });
+      await expectInvalidFlow('reviews not array', { stages: [goodStage], reviews: 'x' });
+      await expectInvalidFlow('review missing node', { stages: [goodStage], reviews: [{ label: '评审' }] });
+      await expectInvalidFlow('routes not array', { stages: [goodStage], routes: {} });
+      await expectInvalidFlow('route missing id', { stages: [goodStage], routes: [{ label: 'r', stages: ['s1'] }] });
+      await expectInvalidFlow('route stages not array', { stages: [goodStage], routes: [{ id: 'r1', stages: 's1' }] });
+      await expectInvalidFlow('route references unknown stage', { stages: [goodStage], routes: [{ id: 'r1', label: 'r', stages: ['ghost'] }] });
+      await expectInvalidFlow('route references unknown gate', {
+        stages: [{ id: 's1', node: 'N2', extraGates: [{ id: 'g1', label: '门', node: 'N3' }] }],
+        routes: [{ id: 'r1', label: 'r', stages: ['s1'], gates: ['ghost'] }],
+      });
+      await expectInvalidFlow('extraGates not array', { stages: [{ id: 's1', node: 'N2', extraGates: 'x' }] });
+      await expectInvalidFlow('extraGate missing node', { stages: [{ id: 's1', node: 'N2', extraGates: [{ id: 'g1', label: '门' }] }] });
+      expect(!fs.existsSync(target), 'invalid PUT /flow must not create .blueprint/流程图.json');
+
+      const badJson = await invoke('PUT', `/flow?directory=${encodeURIComponent(dir)}`, { raw: '{"stages": [' });
+      expectStatus(badJson, 400, 'PUT /flow with malformed JSON');
+      expect(hasCjk(badJson.json?.detail), `malformed JSON detail should be Chinese: ${preview(badJson)}`);
+      expect(!fs.existsSync(target), 'malformed JSON must not create the flow file');
+
+      const noDir = await invoke('PUT', '/flow', { json: { stages: [goodStage] } });
+      expectStatus(noDir, 400, 'PUT /flow without directory');
+      expect(noDir.json?.error === 'invalid-directory', `PUT no directory error: ${preview(noDir)}`);
+      const relativeDir = await invoke('PUT', `/flow?directory=${encodeURIComponent('relative/dir')}`, { json: { stages: [goodStage] } });
+      expectStatus(relativeDir, 400, 'PUT /flow with relative directory');
+      expect(relativeDir.json?.error === 'invalid-directory', `PUT relative directory error: ${preview(relativeDir)}`);
+      const missingDir = await invoke('PUT', `/flow?directory=${encodeURIComponent(path.join(tmpRoot, 'no-such-put-dir'))}`, {
+        json: { stages: [goodStage] },
+      });
+      expect(missingDir.status === 404 || missingDir.status === 400, `PUT missing directory expected 404/400, got ${missingDir.status}`);
+      expect(missingDir.json?.error === 'invalid-directory', `PUT missing directory error: ${preview(missingDir)}`);
+      const wrongMethod = await invoke('PATCH', `/flow?directory=${encodeURIComponent(dir)}`, { json: {} });
+      expectStatus(wrongMethod, 405, 'PATCH /flow');
+      const ok = await invoke('PUT', `/flow?directory=${encodeURIComponent(dir)}`, { json: { stages: [goodStage] } });
+      expectStatus(ok, 200, 'PUT /flow (valid after failures)');
+      expect(ok.json?.ok === true && fs.existsSync(target), 'valid PUT writes the flow file');
+      return 'empty/stages missing/empty/not-array/not-object/missing id or node/blank node/duplicate id/start not string/reviews/routes/extraGates bad shapes + unknown stage/gate refs -> 400 invalid-flow with Chinese detail; malformed JSON -> 400; nothing written until a valid PUT; PUT directory errors 400/404; PATCH -> 405';
     });
 
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');

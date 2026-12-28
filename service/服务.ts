@@ -3838,24 +3838,46 @@ async function handleOpenProject(req: http.IncomingMessage, res: http.ServerResp
 }
 
 /**
- * Flow view metadata (GET /flow?directory=<abs>, read-only).
+ * Flow definition (GET / PUT /flow?directory=<abs>).
  *
- * A Blueprint Flow project keeps its role map in
- * `<directory>/.blueprint-flow/config.json` → `nodeRoles` (e.g. `{ intake: "N0",
- * "phase:requirement": "N2", ... }`). The task-type routes below mirror
- * `v2/flow-engine.mjs` TASK_TYPES / PHASE_LABELS (built in on purpose: the
- * extension never imports the external flow engine). This endpoint never writes.
+ * Canonical file: `<directory>/.blueprint/流程图.json` (public format):
+ *   { version:1, start?, triage?,
+ *     stages:[{ id, label, node, gate?, extraGates?:[{ id, label, node }] }],
+ *     reviews?:[{ node, label?, hint? }],
+ *     routes?:[{ id, label, stages:[stageId], gates?:[extraGateId] }] }
+ * Node refs are node number labels (`N2`), matched by the panel against `/state`
+ * `numberLabel`. Legacy fallback (read-only): `<directory>/.blueprint-flow/config.json`
+ * `nodeRoles` (Blueprint Flow V2 / NOMAD role map) converted into the same
+ * canonical shape with the built-in 6 task-type routes (mirrors
+ * `v2/flow-engine.mjs` TASK_TYPES / PHASE_LABELS; never imported). GET never
+ * writes; PUT writes only `.blueprint/流程图.json`.
  */
-const FLOW_PHASE_LABELS: Record<string, string> = {
-  requirement: '需求',
-  design: '设计',
-  'data-review': '数据变更核验',
-  develop: '开发',
-  test: '测试',
-  summary: '总结',
+type FlowExtraGateOut = { id: string; label: string; node: string };
+type FlowStageOut = { id: string; label: string; node: string; gate?: string; extraGates?: FlowExtraGateOut[] };
+type FlowReviewOut = { node: string; label?: string; hint?: string };
+type FlowRouteOut = { id: string; label: string; stages: string[]; gates?: string[] };
+type FlowDefinitionOut = {
+  version: number;
+  start?: string;
+  triage?: string;
+  stages: FlowStageOut[];
+  reviews: FlowReviewOut[];
+  routes: FlowRouteOut[];
 };
 
-const FLOW_TASK_TYPES = [
+const FLOW_FILE_REL = ['.blueprint', '流程图.json'];
+const FLOW_LEGACY_FILE_REL = ['.blueprint-flow', 'config.json'];
+const FLOW_LIMITS = { stages: 40, extraGatesPerStage: 20, reviews: 20, routes: 40, text: 200 };
+
+// Built-in Blueprint Flow V2 stages / routes (legacy conversion only).
+const FLOW_LEGACY_STAGES: Array<{ id: string; label: string }> = [
+  { id: 'requirement', label: '需求' },
+  { id: 'design', label: '设计' },
+  { id: 'develop', label: '开发' },
+  { id: 'test', label: '测试' },
+  { id: 'summary', label: '总结' },
+];
+const FLOW_LEGACY_ROUTES: Array<{ id: string; label: string; phases: string[]; gates?: string[] }> = [
   { id: 'feature', label: '需求 / 新功能', phases: ['requirement', 'design', 'develop', 'test', 'summary'] },
   // Deliberate Blueprint policy: a bug has no separate requirement stage.
   { id: 'bug', label: '缺陷', phases: ['design', 'develop', 'test', 'summary'] },
@@ -3864,13 +3886,35 @@ const FLOW_TASK_TYPES = [
     id: 'data',
     label: '数据 / 脚本',
     phases: ['requirement', 'design', 'develop', 'test', 'summary'],
-    extraGates: [{ id: 'data-review', after: 'design', label: '数据变更核验' }],
+    gates: ['data-review'],
   },
   { id: 'quick', label: '极小改动', phases: ['develop', 'summary'] },
   { id: 'design-only', label: '只做设计', phases: ['requirement', 'design', 'summary'] },
 ];
 
-function handleFlow(res: http.ServerResponse, url: URL): void {
+function flowStr(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function flowOrdered(
+  start: string,
+  triage: string,
+  stages: FlowStageOut[],
+  reviews: FlowReviewOut[],
+  routes: FlowRouteOut[],
+): FlowDefinitionOut {
+  return {
+    version: 1,
+    ...(start ? { start } : {}),
+    ...(triage ? { triage } : {}),
+    stages,
+    reviews,
+    routes,
+  };
+}
+
+/** Shared directory validation for GET/PUT /flow (same rules as POST /projects/open). */
+function resolveFlowDirectory(url: URL): string {
   const input = (url.searchParams.get('directory') ?? '').trim();
   if (!input) throw new HttpError(400, 'invalid-directory', '缺少 directory');
   if (/[\x00-\x1f]/.test(input)) throw new HttpError(400, 'invalid-directory', 'directory 含有非法控制字符');
@@ -3885,33 +3929,343 @@ function handleFlow(res: http.ServerResponse, url: URL): void {
   if (!stat.isDirectory()) {
     throw new HttpError(400, 'invalid-directory', `不是文件夹目录: ${resolved}`);
   }
-  let config: any = null;
+  return resolved;
+}
+
+/**
+ * Lenient normalization of the public flow file (also used for PUT after the
+ * strict validation). Returns null when `stages` is unusable (not an array, empty,
+ * or an item without a non-empty `id`/`node` or with a duplicate id).
+ */
+function normalizeFlowInput(input: unknown): FlowDefinitionOut | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const raw = input as Record<string, unknown>;
+  if (!Array.isArray(raw.stages) || raw.stages.length === 0) return null;
+  const stages: FlowStageOut[] = [];
+  const stageIds = new Set<string>();
+  const allExtraGateIds = new Set<string>();
+  for (const item of raw.stages) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const entry = item as Record<string, unknown>;
+    const id = flowStr(entry.id);
+    const node = flowStr(entry.node);
+    if (!id || !node || stageIds.has(id)) return null;
+    stageIds.add(id);
+    const stage: FlowStageOut = { id, label: flowStr(entry.label) || id, node };
+    const gate = flowStr(entry.gate);
+    if (gate) stage.gate = gate;
+    if (Array.isArray(entry.extraGates)) {
+      const extras: FlowExtraGateOut[] = [];
+      const localIds = new Set<string>();
+      for (const gateItem of entry.extraGates) {
+        if (!gateItem || typeof gateItem !== 'object' || Array.isArray(gateItem)) continue;
+        const g = gateItem as Record<string, unknown>;
+        const gid = flowStr(g.id);
+        const gnode = flowStr(g.node);
+        if (!gid || !gnode || localIds.has(gid) || allExtraGateIds.has(gid)) continue;
+        localIds.add(gid);
+        allExtraGateIds.add(gid);
+        extras.push({ id: gid, label: flowStr(g.label) || gid, node: gnode });
+      }
+      if (extras.length > 0) stage.extraGates = extras;
+    }
+    stages.push(stage);
+  }
+  const reviews: FlowReviewOut[] = [];
+  if (Array.isArray(raw.reviews)) {
+    for (const item of raw.reviews) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      const node = flowStr(entry.node);
+      if (!node) continue;
+      const review: FlowReviewOut = { node };
+      const label = flowStr(entry.label);
+      const hint = flowStr(entry.hint);
+      if (label) review.label = label;
+      if (hint) review.hint = hint;
+      reviews.push(review);
+    }
+  }
+  const routes: FlowRouteOut[] = [];
+  if (Array.isArray(raw.routes)) {
+    const routeIds = new Set<string>();
+    let routeCounter = 0;
+    for (const item of raw.routes) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const entry = item as Record<string, unknown>;
+      let id = flowStr(entry.id);
+      if (!id) {
+        do {
+          routeCounter += 1;
+          id = `route-${routeCounter}`;
+        } while (routeIds.has(id));
+      }
+      if (routeIds.has(id)) continue;
+      routeIds.add(id);
+      const routeStages: string[] = [];
+      for (const s of Array.isArray(entry.stages) ? entry.stages : []) {
+        const sid = flowStr(s);
+        if (sid && stageIds.has(sid) && !routeStages.includes(sid)) routeStages.push(sid);
+      }
+      const route: FlowRouteOut = { id, label: flowStr(entry.label) || id, stages: routeStages };
+      if (Array.isArray(entry.gates)) {
+        const gates: string[] = [];
+        for (const g of entry.gates) {
+          const gid = flowStr(g);
+          if (gid && allExtraGateIds.has(gid) && !gates.includes(gid)) gates.push(gid);
+        }
+        if (gates.length > 0) route.gates = gates;
+      }
+      routes.push(route);
+    }
+  }
+  return flowOrdered(flowStr(raw.start), flowStr(raw.triage), stages, reviews, routes);
+}
+
+/**
+ * Legacy conversion: Blueprint Flow V2 `<dir>/.blueprint-flow/config.json`
+ * `nodeRoles` → canonical flow definition (5 stages, design's data-review extra
+ * gate, reviews critic/judge, the built-in 6 routes).
+ */
+function flowFromBlueprintFlow(config: unknown): FlowDefinitionOut | null {
+  if (!config || typeof config !== 'object' || Array.isArray(config)) return null;
+  const rawRoles = (config as Record<string, unknown>).nodeRoles;
+  if (!rawRoles || typeof rawRoles !== 'object' || Array.isArray(rawRoles)) return null;
+  const role = (key: string): string => flowStr((rawRoles as Record<string, unknown>)[key]);
+  const stages: FlowStageOut[] = [];
+  for (const def of FLOW_LEGACY_STAGES) {
+    const node = role(`phase:${def.id}`);
+    if (!node) continue;
+    const stage: FlowStageOut = { id: def.id, label: def.label, node };
+    const gate = role(`gate:${def.id}`);
+    if (gate) stage.gate = gate;
+    if (def.id === 'design') {
+      const dataReview = role('gate:data-review');
+      if (dataReview) stage.extraGates = [{ id: 'data-review', label: '数据变更核验', node: dataReview }];
+    }
+    stages.push(stage);
+  }
+  if (stages.length === 0) return null;
+  const stageIds = new Set(stages.map((stage) => stage.id));
+  const extraGateIds = new Set<string>();
+  for (const stage of stages) for (const gate of stage.extraGates ?? []) extraGateIds.add(gate.id);
+  const reviews: FlowReviewOut[] = [];
+  const critic = role('review:critic');
+  if (critic) reviews.push({ node: critic, label: '独立评审 · Critic', hint: 'L1/L2 启用' });
+  const judge = role('review:judge');
+  if (judge) reviews.push({ node: judge, label: 'L2 独立裁决', hint: 'L2 启用' });
+  const routes: FlowRouteOut[] = [];
+  for (const def of FLOW_LEGACY_ROUTES) {
+    const routeStages = def.phases.filter((id) => stageIds.has(id));
+    if (routeStages.length === 0) continue;
+    const route: FlowRouteOut = { id: def.id, label: def.label, stages: routeStages };
+    const gates = (def.gates ?? []).filter((id) => extraGateIds.has(id));
+    if (gates.length > 0) route.gates = gates;
+    routes.push(route);
+  }
+  return flowOrdered(role('intake'), role('triage'), stages, reviews, routes);
+}
+
+/** Reads the canonical file first, then the legacy config (read-only). */
+function readFlowForDirectory(resolved: string): { source: 'file' | 'blueprint-flow'; flow: FlowDefinitionOut } | null {
+  let parsedFile: unknown = null;
   try {
-    config = JSON.parse(fs.readFileSync(path.join(resolved, '.blueprint-flow', 'config.json'), 'utf8'));
+    parsedFile = JSON.parse(fs.readFileSync(path.join(resolved, ...FLOW_FILE_REL), 'utf8'));
   } catch {
-    config = null;
+    parsedFile = null;
   }
-  const rawRoles =
-    config && typeof config === 'object' && !Array.isArray(config) ? (config as Record<string, unknown>).nodeRoles : null;
-  if (!rawRoles || typeof rawRoles !== 'object' || Array.isArray(rawRoles)) {
+  const fromFile = parsedFile !== null ? normalizeFlowInput(parsedFile) : null;
+  if (fromFile) return { source: 'file', flow: fromFile };
+  let parsedLegacy: unknown = null;
+  try {
+    parsedLegacy = JSON.parse(fs.readFileSync(path.join(resolved, ...FLOW_LEGACY_FILE_REL), 'utf8'));
+  } catch {
+    parsedLegacy = null;
+  }
+  const fromLegacy = parsedLegacy !== null ? flowFromBlueprintFlow(parsedLegacy) : null;
+  if (fromLegacy) return { source: 'blueprint-flow', flow: fromLegacy };
+  return null;
+}
+
+function handleFlowGet(res: http.ServerResponse, url: URL): void {
+  const resolved = resolveFlowDirectory(url);
+  const found = readFlowForDirectory(resolved);
+  if (!found) {
     sendJson(res, 200, { available: false, directory: resolved });
     return;
   }
-  const nodeRoles: Record<string, string> = {};
-  for (const [role, value] of Object.entries(rawRoles as Record<string, unknown>)) {
-    if (typeof value === 'string' && value.trim()) nodeRoles[role] = value;
+  sendJson(res, 200, { available: true, directory: resolved, source: found.source, flow: found.flow });
+}
+
+/** Strict text field reader for PUT /flow (400 invalid-flow with Chinese detail). */
+function flowWriteText(value: unknown, label: string, opts: { required?: boolean } = {}): string {
+  if (value === undefined || value === null) {
+    if (opts.required) throw new HttpError(400, 'invalid-flow', `${label} 必填`);
+    return '';
   }
-  if (Object.keys(nodeRoles).length === 0) {
-    sendJson(res, 200, { available: false, directory: resolved });
-    return;
+  if (typeof value !== 'string') throw new HttpError(400, 'invalid-flow', `${label} 必须是字符串`);
+  const text = value.trim();
+  if (opts.required && !text) throw new HttpError(400, 'invalid-flow', `${label} 不能为空`);
+  if (text.length > FLOW_LIMITS.text) {
+    throw new HttpError(400, 'invalid-flow', `${label} 不能超过 ${FLOW_LIMITS.text} 个字符`);
   }
-  sendJson(res, 200, {
-    available: true,
-    directory: resolved,
-    nodeRoles,
-    phaseLabels: FLOW_PHASE_LABELS,
-    taskTypes: FLOW_TASK_TYPES,
+  return text;
+}
+
+/** Strict validation + normalization of PUT /flow body (throws 400 invalid-flow). */
+function normalizeFlowForWrite(body: Record<string, unknown>): FlowDefinitionOut {
+  const start = flowWriteText(body.start, '开始节点');
+  const triage = flowWriteText(body.triage, '分诊节点');
+  if (!Array.isArray(body.stages) || body.stages.length === 0) {
+    throw new HttpError(400, 'invalid-flow', 'stages 必须是非空数组（至少 1 个阶段）');
+  }
+  if (body.stages.length > FLOW_LIMITS.stages) {
+    throw new HttpError(400, 'invalid-flow', `stages 不能超过 ${FLOW_LIMITS.stages} 个阶段`);
+  }
+  const stages: FlowStageOut[] = [];
+  const stageIds = new Set<string>();
+  const allExtraGateIds = new Set<string>();
+  body.stages.forEach((item, index) => {
+    const nth = `第 ${index + 1} 个阶段`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new HttpError(400, 'invalid-flow', `${nth} 必须是对象`);
+    }
+    const entry = item as Record<string, unknown>;
+    const id = flowWriteText(entry.id, `${nth} 的 id`, { required: true });
+    if (stageIds.has(id)) throw new HttpError(400, 'invalid-flow', `阶段 id 重复：${id}`);
+    stageIds.add(id);
+    const node = flowWriteText(entry.node, `${nth}（${id}）的节点`, { required: true });
+    const stage: FlowStageOut = { id, label: flowWriteText(entry.label, `${nth}（${id}）的名称`) || id, node };
+    const gate = flowWriteText(entry.gate, `${nth}（${id}）的核验台`);
+    if (gate) stage.gate = gate;
+    if (entry.extraGates !== undefined && entry.extraGates !== null) {
+      if (!Array.isArray(entry.extraGates)) {
+        throw new HttpError(400, 'invalid-flow', `${nth}（${id}）的 extraGates 必须是数组`);
+      }
+      if (entry.extraGates.length > FLOW_LIMITS.extraGatesPerStage) {
+        throw new HttpError(400, 'invalid-flow', `额外门禁不能超过 ${FLOW_LIMITS.extraGatesPerStage} 个`);
+      }
+      const extras: FlowExtraGateOut[] = [];
+      const localIds = new Set<string>();
+      entry.extraGates.forEach((gateItem, gateIndex) => {
+        const gnth = `${nth}（${id}）第 ${gateIndex + 1} 个额外门禁`;
+        if (!gateItem || typeof gateItem !== 'object' || Array.isArray(gateItem)) {
+          throw new HttpError(400, 'invalid-flow', `${gnth} 必须是对象`);
+        }
+        const g = gateItem as Record<string, unknown>;
+        const gid = flowWriteText(g.id, `${gnth} 的 id`, { required: true });
+        if (localIds.has(gid) || allExtraGateIds.has(gid)) {
+          throw new HttpError(400, 'invalid-flow', `额外门禁 id 重复：${gid}`);
+        }
+        localIds.add(gid);
+        allExtraGateIds.add(gid);
+        extras.push({
+          id: gid,
+          label: flowWriteText(g.label, `${gnth}（${gid}）的名称`) || gid,
+          node: flowWriteText(g.node, `${gnth}（${gid}）的节点`, { required: true }),
+        });
+      });
+      if (extras.length > 0) stage.extraGates = extras;
+    }
+    stages.push(stage);
   });
+
+  const reviews: FlowReviewOut[] = [];
+  if (body.reviews !== undefined && body.reviews !== null) {
+    if (!Array.isArray(body.reviews)) throw new HttpError(400, 'invalid-flow', 'reviews 必须是数组');
+    if (body.reviews.length > FLOW_LIMITS.reviews) {
+      throw new HttpError(400, 'invalid-flow', `reviews 不能超过 ${FLOW_LIMITS.reviews} 个`);
+    }
+    body.reviews.forEach((item, index) => {
+      const nth = `第 ${index + 1} 个横切评审`;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new HttpError(400, 'invalid-flow', `${nth} 必须是对象`);
+      }
+      const entry = item as Record<string, unknown>;
+      const review: FlowReviewOut = { node: flowWriteText(entry.node, `${nth} 的节点`, { required: true }) };
+      const label = flowWriteText(entry.label, `${nth} 的名称`);
+      const hint = flowWriteText(entry.hint, `${nth} 的提示`);
+      if (label) review.label = label;
+      if (hint) review.hint = hint;
+      reviews.push(review);
+    });
+  }
+
+  const routes: FlowRouteOut[] = [];
+  if (body.routes !== undefined && body.routes !== null) {
+    if (!Array.isArray(body.routes)) throw new HttpError(400, 'invalid-flow', 'routes 必须是数组');
+    if (body.routes.length > FLOW_LIMITS.routes) {
+      throw new HttpError(400, 'invalid-flow', `routes 不能超过 ${FLOW_LIMITS.routes} 条`);
+    }
+    const routeIds = new Set<string>();
+    body.routes.forEach((item, index) => {
+      const nth = `第 ${index + 1} 条路线`;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new HttpError(400, 'invalid-flow', `${nth} 必须是对象`);
+      }
+      const entry = item as Record<string, unknown>;
+      const id = flowWriteText(entry.id, `${nth} 的 id`, { required: true });
+      if (routeIds.has(id)) throw new HttpError(400, 'invalid-flow', `路线 id 重复：${id}`);
+      routeIds.add(id);
+      if (!Array.isArray(entry.stages)) {
+        throw new HttpError(400, 'invalid-flow', `${nth}（${id}）的 stages 必须是数组`);
+      }
+      const routeStages: string[] = [];
+      for (const s of entry.stages) {
+        if (typeof s !== 'string') {
+          throw new HttpError(400, 'invalid-flow', `${nth}（${id}）的 stages 只能包含阶段 id 字符串`);
+        }
+        const sid = s.trim();
+        if (!sid) throw new HttpError(400, 'invalid-flow', `${nth}（${id}）的 stages 含有空 id`);
+        if (!stageIds.has(sid)) {
+          throw new HttpError(400, 'invalid-flow', `${nth}（${id}）引用了不存在的阶段：${sid}`);
+        }
+        if (!routeStages.includes(sid)) routeStages.push(sid);
+      }
+      const route: FlowRouteOut = {
+        id,
+        label: flowWriteText(entry.label, `${nth}（${id}）的名称`) || id,
+        stages: routeStages,
+      };
+      if (entry.gates !== undefined && entry.gates !== null) {
+        if (!Array.isArray(entry.gates)) {
+          throw new HttpError(400, 'invalid-flow', `${nth}（${id}）的 gates 必须是数组`);
+        }
+        const gates: string[] = [];
+        for (const g of entry.gates) {
+          if (typeof g !== 'string') {
+            throw new HttpError(400, 'invalid-flow', `${nth}（${id}）的 gates 只能包含额外门禁 id 字符串`);
+          }
+          const gid = g.trim();
+          if (!gid) throw new HttpError(400, 'invalid-flow', `${nth}（${id}）的 gates 含有空 id`);
+          if (!allExtraGateIds.has(gid)) {
+            throw new HttpError(400, 'invalid-flow', `${nth}（${id}）引用了不存在的额外门禁：${gid}`);
+          }
+          if (!gates.includes(gid)) gates.push(gid);
+        }
+        if (gates.length > 0) route.gates = gates;
+      }
+      routes.push(route);
+    });
+  }
+
+  return flowOrdered(start, triage, stages, reviews, routes);
+}
+
+/** PUT /flow?directory= — validates the public flow JSON and writes `.blueprint/流程图.json`. */
+async function handleFlowPut(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
+  const resolved = resolveFlowDirectory(url);
+  const body = await readJsonBody(req);
+  const flow = normalizeFlowForWrite(body);
+  const blueprintDir = path.join(resolved, '.blueprint');
+  const target = path.join(resolved, ...FLOW_FILE_REL);
+  try {
+    fs.mkdirSync(blueprintDir, { recursive: true });
+    fs.writeFileSync(target, `${JSON.stringify(flow, null, 2)}\n`, 'utf8');
+  } catch (error) {
+    throw new HttpError(500, 'flow-write-failed', `写入 .blueprint/流程图.json 失败：${messageOf(error)}`);
+  }
+  sendJson(res, 200, { ok: true, directory: resolved, flow });
 }
 
 // Optional discovery: read ~/.dsh/blueprint/项目存储.json (roots + defaultRoot)
@@ -5538,9 +5892,15 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
   }
 
   if (pathname === '/flow') {
-    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /flow`);
-    handleFlow(res, url);
-    return;
+    if (method === 'GET') {
+      handleFlowGet(res, url);
+      return;
+    }
+    if (method === 'PUT') {
+      await handleFlowPut(req, res, url);
+      return;
+    }
+    return sendError(res, 405, 'method-not-allowed', `${method} /flow`);
   }
 
   if (pathname === '/projects/delete') {

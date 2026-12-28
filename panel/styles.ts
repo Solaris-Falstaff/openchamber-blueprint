@@ -2468,8 +2468,7 @@ select.bp-input { cursor: pointer; }
   border-color: #dadada;
   font-weight: 700;
 }
-/* Flow view is view-only: no drag handle on cards. */
-.bp-flow-mode .bp-node-drag { display: none; }
+/* Flow view cards can be dragged (in-memory offsets only, never saved as position). */
 
 /* Route switcher bar (bottom-left, mirroring the zoom controls' paper style). */
 .bp-flow-bar {
@@ -2576,6 +2575,116 @@ select.bp-input { cursor: pointer; }
   stroke-dasharray: 4 4;
   stroke: color-mix(in srgb, var(--bp-line, #a6a6a6) 65%, transparent);
   opacity: 0.6;
+}
+
+/* --------------------------------------------- flow config modal (配置流程图) */
+.bp-modal.bp-flow-config-modal {
+  width: min(760px, 100%);
+  max-width: 100%;
+}
+.bp-flow-config-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: 64vh;
+  overflow-y: auto;
+  padding-right: 4px;
+  min-width: 0;
+}
+.bp-flow-config-loading { color: var(--bp-muted); font-size: 12.5px; padding: 18px 0; text-align: center; }
+.bp-flow-config-note {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 7px 9px;
+  border: 1px dashed var(--line-strong, #cfcfcf);
+  border-radius: 2px;
+  background: var(--bp-elevated, #fafafa);
+  color: var(--ink-2, #626262);
+}
+.bp-flow-config-section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.bp-flow-config-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bp-flow-config-section-title { font-size: 12.5px; font-weight: 700; color: var(--ink, #171717); }
+.bp-flow-config-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-2, #626262);
+}
+.bp-flow-config-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.bp-flow-config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--ink-2, #626262);
+  min-width: 0;
+}
+.bp-flow-config-field .bp-input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 12px;
+}
+.bp-flow-config-select { overflow: hidden; text-overflow: ellipsis; }
+.bp-flow-config-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--hairline, #e6e6e6);
+  border-radius: 2px;
+  background: var(--bp-panel, #fff);
+  min-width: 0;
+}
+.bp-flow-config-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bp-flow-config-item-order { font-size: 11.5px; font-weight: 700; color: var(--ink-2, #626262); }
+.bp-flow-config-item-ops { display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto; }
+.bp-flow-config-mini {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong, #cfcfcf);
+  border-radius: 2px;
+  background: #fff;
+  color: var(--ink, #171717);
+  font: 500 11px/1 var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bp-flow-config-mini:hover { background: var(--chip, #f5f5f5); border-color: var(--ink, #171717); }
+.bp-flow-config-mini:focus-visible { outline: 1px solid var(--ink, #171717); outline-offset: 1px; }
+.bp-flow-config-mini.is-danger:hover { color: var(--bp-danger, #d64535); border-color: var(--bp-danger, #d64535); }
+.bp-flow-config-extras { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
+.bp-flow-config-extra-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+.bp-flow-config-extra-row.bp-flow-config-review-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr) minmax(0, 1.3fr) auto;
+}
+.bp-flow-config-checks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }
+.bp-flow-config-checks-title { font-size: 11.5px; font-weight: 600; color: var(--ink-2, #626262); flex: 0 0 auto; }
+.bp-flow-config-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink, #171717);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.bp-flow-config-empty { font-size: 12px; color: var(--bp-muted); }
+@media (max-width: 560px) {
+  .bp-flow-config-extra-row,
+  .bp-flow-config-extra-row.bp-flow-config-review-row { grid-template-columns: minmax(0, 1fr); }
+  .bp-modal.bp-flow-config-modal { width: 100%; }
 }
 ${ORIGINAL_STYLES}
 `;

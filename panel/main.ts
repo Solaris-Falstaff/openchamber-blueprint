@@ -400,36 +400,41 @@ function rememberLayoutDirection(dir: LayoutDirection): void {
 let layoutDirection: LayoutDirection = readLayoutDirection();
 
 // ---------------------------------------------------------------------------
-// Flow view (GET /flow?directory=): a left-to-right role chain built from the
-// project's `.blueprint-flow/config.json` nodeRoles + built-in task-type routes.
-// View-only: switching routes never writes data, and flow positions are never
-// dragged/saved (dragging is disabled while the flow view is active).
+// Flow view (GET/PUT /flow?directory=): a left-to-right stage chain driven by the
+// project's flow definition. Canonical file: `<dir>/.blueprint/流程图.json`
+// (public format); legacy fallback: `<dir>/.blueprint-flow/config.json` nodeRoles
+// (Blueprint Flow V2), converted server-side into the same canonical shape.
+// View-only for project data: switching routes writes nothing; drag positions
+// live only in `flowLocalPositions` (never sent as PATCH position).
 // ---------------------------------------------------------------------------
-type FlowExtraGate = { id: string; after: string; label?: string };
-type FlowTaskType = { id: string; label: string; phases: string[]; extraGates?: FlowExtraGate[] };
+type FlowExtraGateDef = { id: string; label: string; node: string };
+type FlowStageDef = { id: string; label: string; node: string; gate?: string; extraGates?: FlowExtraGateDef[] };
+type FlowReviewDef = { node: string; label?: string; hint?: string };
+type FlowRouteDef = { id: string; label: string; stages: string[]; gates?: string[] };
+type FlowDefinition = {
+  version: number;
+  start?: string;
+  triage?: string;
+  stages: FlowStageDef[];
+  reviews: FlowReviewDef[];
+  routes: FlowRouteDef[];
+};
 type FlowInfo = {
   available: boolean;
   directory: string;
-  nodeRoles: Record<string, string>;
-  phaseLabels?: Record<string, string>;
-  taskTypes: FlowTaskType[];
+  source?: 'file' | 'blueprint-flow';
+  flow?: FlowDefinition;
 };
 let flowInfo: FlowInfo | null = null;
 /** projectFilter that `flowInfo` was requested for (dedupe + stale-response guard). */
 let flowRequestDir = '';
 let flowLoading = false;
 let flowViewActive = false;
-let flowTaskType = 'feature';
+/** Active route id; '' = no routes (single implicit route: every stage/gate active). */
+let flowTaskType = '';
 let flowBarSig = '';
-const FLOW_PHASE_ORDER = ['requirement', 'design', 'develop', 'test', 'summary'] as const;
-const FLOW_PHASE_LABELS_FALLBACK: Record<string, string> = {
-  requirement: '需求',
-  design: '设计',
-  develop: '开发',
-  test: '测试',
-  summary: '总结',
-  'data-review': '数据变更核验',
-};
+/** In-memory flow-view-only card offsets (never PATCHed as `position`). */
+const flowLocalPositions = new Map<string, { x: number; y: number }>();
 const FLOW_GAP_Y = 36;
 
 // Pending confirmation rail (left floating card on the canvas).
@@ -696,6 +701,30 @@ let confirmTextEl!: HTMLDivElement;
 let confirmErrEl!: HTMLDivElement;
 let confirmOkBtn!: HTMLButtonElement;
 let confirmCancelBtn!: HTMLButtonElement;
+
+// Flow config modal (sidebar per-project 「配置流程图」 button).
+let flowConfigModalEl!: HTMLDivElement;
+let flowConfigTitleEl!: HTMLDivElement;
+let flowConfigBodyEl!: HTMLDivElement;
+let flowConfigErrEl!: HTMLDivElement;
+let flowConfigSaveBtn!: HTMLButtonElement;
+let flowConfigCancelBtn!: HTMLButtonElement;
+type FlowConfigExtraGate = { id: string; label: string; node: string };
+type FlowConfigStage = { id: string; label: string; node: string; gate: string; extraGates: FlowConfigExtraGate[] };
+type FlowConfigRoute = { id: string; label: string; stages: Set<string>; gates: Set<string> };
+type FlowConfigDraft = {
+  start: string;
+  triage: string;
+  stages: FlowConfigStage[];
+  reviews: Array<{ node: string; label: string; hint: string }>;
+  routes: FlowConfigRoute[];
+};
+let flowConfigDir = '';
+let flowConfigSource: 'file' | 'blueprint-flow' | '' = '';
+let flowConfigDraft: FlowConfigDraft | null = null;
+let flowConfigBusy = false;
+let flowConfigError: string | null = null;
+let flowConfigSeq = 0;
 let detailEl!: HTMLElement;
 let dDot!: HTMLSpanElement;
 let dNum!: HTMLSpanElement;
@@ -1647,7 +1676,40 @@ function buildShell(): void {
   confirmModal.append(cfHead, confirmTextEl, confirmErrEl, cfActions);
   confirmModalEl.append(confirmModal);
 
-  shellEl.append(bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl, briefModalEl, projectEditModalEl, openProjectModalEl, templateModalEl, confirmModalEl);
+  // --- flow config modal (sidebar per-project 「配置流程图」 button)
+  flowConfigModalEl = div('bp-modal-backdrop');
+  flowConfigModalEl.hidden = true;
+  const flowConfigModal = div('bp-modal bp-flow-config-modal');
+  flowConfigModal.setAttribute('role', 'dialog');
+  flowConfigModal.setAttribute('aria-modal', 'true');
+  const fcHead = div('bp-trash-head');
+  flowConfigTitleEl = div('bp-modal-title', '配置流程图');
+  flowConfigCancelBtn = iconButton('bp-icon-btn', ICON_CLOSE, '关闭', '关闭流程图配置');
+  fcHead.append(flowConfigTitleEl, flowConfigCancelBtn);
+  flowConfigBodyEl = div('bp-flow-config-body');
+  flowConfigErrEl = div('bp-modal-error');
+  flowConfigErrEl.hidden = true;
+  const fcActions = div('bp-modal-actions');
+  flowConfigSaveBtn = button('保存', 'bp-btn bp-btn-primary');
+  fcActions.append(flowConfigSaveBtn);
+  flowConfigModal.append(fcHead, flowConfigBodyEl, flowConfigErrEl, fcActions);
+  flowConfigModalEl.append(flowConfigModal);
+
+  shellEl.append(
+    bannerEl,
+    body,
+    modalEl,
+    trashModalEl,
+    inboxModalEl,
+    proposalsModalEl,
+    settingsModalEl,
+    briefModalEl,
+    projectEditModalEl,
+    openProjectModalEl,
+    templateModalEl,
+    confirmModalEl,
+    flowConfigModalEl,
+  );
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
@@ -1731,6 +1793,13 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
       event.preventDefault();
       closeTemplateModal();
     }
+  });
+
+  // flow config modal (per-project flow definition editor)
+  flowConfigCancelBtn.addEventListener('click', closeFlowConfig);
+  flowConfigSaveBtn.addEventListener('click', () => void saveFlowConfig());
+  flowConfigModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === flowConfigModalEl && !flowConfigBusy) closeFlowConfig();
   });
 
   // shared confirm dialog
@@ -1966,6 +2035,9 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape' && !confirmModalEl.hidden) {
       event.preventDefault();
       if (!confirmBusy) closeConfirm();
+    } else if (event.key === 'Escape' && !flowConfigModalEl.hidden) {
+      event.preventDefault();
+      if (!flowConfigBusy) closeFlowConfig();
     }
   });
 }
@@ -2254,7 +2326,12 @@ function renderSidebar(): void {
       event.stopPropagation();
       askDeleteProject(project);
     });
-    ops.append(editBtn, starBtn, delBtn);
+    const flowCfgBtn = iconButton('bp-side-op', ICON_FLOW, `配置流程图「${display}」`, `配置流程图 ${display}`);
+    flowCfgBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      void openFlowConfig(project.directory);
+    });
+    ops.append(flowCfgBtn, editBtn, starBtn, delBtn);
     row.append(main, ops);
     sidebarListEl.append(row);
   }
@@ -2731,10 +2808,6 @@ function computeHorizontalLayout(
 // Flow view: request/sync, layout (left-to-right role chain), rendering
 // ---------------------------------------------------------------------------
 
-function flowPhaseLabel(id: string): string {
-  return flowInfo?.phaseLabels?.[id] ?? FLOW_PHASE_LABELS_FALLBACK[id] ?? id;
-}
-
 /** True when the current project filter has a usable flow definition. */
 function curFlowAvailable(): boolean {
   return (
@@ -2742,9 +2815,14 @@ function curFlowAvailable(): boolean {
     !!flowInfo &&
     flowInfo.available === true &&
     flowRequestDir === projectFilter &&
-    Array.isArray(flowInfo.taskTypes) &&
-    flowInfo.taskTypes.length > 0
+    !!flowInfo.flow &&
+    Array.isArray(flowInfo.flow.stages) &&
+    flowInfo.flow.stages.length > 0
   );
+}
+
+function curFlow(): FlowDefinition | null {
+  return curFlowAvailable() ? flowInfo!.flow! : null;
 }
 
 /** Flow view rendering is active (view toggled on + definition still valid). */
@@ -2752,9 +2830,30 @@ function flowMode(): boolean {
   return flowViewActive && curFlowAvailable();
 }
 
-function flowTaskDef(): FlowTaskType | null {
-  const types = flowInfo?.taskTypes ?? [];
-  return types.find((type) => type.id === flowTaskType) ?? types[0] ?? null;
+function flowRoutesOf(flow: FlowDefinition | null): FlowRouteDef[] {
+  return flow && Array.isArray(flow.routes) ? flow.routes : [];
+}
+
+/** Current route, or null when the flow has no routes (implicit route = every stage/gate active). */
+function flowRouteDef(): FlowRouteDef | null {
+  const routes = flowRoutesOf(curFlow());
+  if (routes.length === 0) return null;
+  return routes.find((route) => route.id === flowTaskType) ?? routes[0] ?? null;
+}
+
+/** Keeps flowTaskType valid for the current definition (falls back to the first route). */
+function ensureFlowTaskType(): void {
+  const routes = flowRoutesOf(curFlow());
+  if (routes.length === 0) {
+    flowTaskType = '';
+    return;
+  }
+  if (!routes.some((route) => route.id === flowTaskType)) flowTaskType = routes[0].id;
+}
+
+function flowStageLabel(flow: FlowDefinition | null, id: string): string {
+  const stage = flow?.stages.find((item) => item.id === id);
+  return stage?.label || id;
 }
 
 /** Updates the toolbar 「流程图」 button + hides canvas-only controls in flow view. */
@@ -2767,7 +2866,7 @@ function updateFlowButton(): void {
   flowBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
   flowBtn.title = active
     ? '流程图视图（点击回到画布视图：树 / 横竖排布局）'
-    : '流程图视图：按任务类型与阶段路线查看项目节点（项目有 .blueprint-flow/config.json 流程定义时可用）';
+    : '流程图视图：按任务类型与阶段路线查看项目节点（项目有 .blueprint/流程图.json 或 .blueprint-flow/config.json 流程定义时可用）';
   syncFlowChrome();
   renderFlowBar();
 }
@@ -2780,31 +2879,36 @@ function syncFlowChrome(): void {
   if (canvasWrap) canvasWrap.classList.toggle('bp-flow-mode', on);
 }
 
-/** Route switcher bar (bottom-left): one button per task type from /flow. */
+/** Route switcher bar (bottom-left): one button per route from the flow definition. */
 function renderFlowBar(): void {
   if (!flowBarEl) return;
   // Route switcher shows only inside the flow view (not on the canvas view).
-  const usable = flowMode();
-  flowBarEl.hidden = !usable;
-  if (!usable) {
+  const flow = curFlow();
+  const routes = flowRoutesOf(flow);
+  if (!flowMode() || routes.length === 0) {
+    // Canvas view, or a single implicit route (no routes defined): hide the bar.
+    flowBarEl.hidden = true;
     flowBarSig = '';
     return;
   }
-  const types = flowInfo!.taskTypes;
-  if (!types.some((type) => type.id === flowTaskType)) {
-    flowTaskType = types.find((type) => type.id === 'feature')?.id ?? types[0].id;
-  }
-  const sig = JSON.stringify([flowRequestDir, flowTaskType, types.map((type) => [type.id, type.label, type.phases])]);
+  flowBarEl.hidden = false;
+  ensureFlowTaskType();
+  const sig = JSON.stringify([
+    flowRequestDir,
+    flowTaskType,
+    routes.map((route) => [route.id, route.label, route.stages, route.gates ?? []]),
+    flow?.stages.map((stage) => [stage.id, stage.label]),
+  ]);
   if (sig === flowBarSig) return;
   flowBarSig = sig;
   flowBarEl.replaceChildren();
   flowBarEl.append(span('bp-flow-bar-title', '任务类型'));
-  for (const type of types) {
-    const btn = button(type.label, 'bp-flow-type' + (type.id === flowTaskType ? ' is-active' : ''));
-    btn.dataset.flowType = type.id;
-    btn.title = `${type.label} 路线阶段：${type.phases.map((phase) => flowPhaseLabel(phase)).join(' → ')}`;
-    btn.setAttribute('aria-pressed', type.id === flowTaskType ? 'true' : 'false');
-    btn.addEventListener('click', () => selectFlowTaskType(type.id));
+  for (const route of routes) {
+    const btn = button(route.label || route.id, 'bp-flow-type' + (route.id === flowTaskType ? ' is-active' : ''));
+    btn.dataset.flowType = route.id;
+    btn.title = `${route.label || route.id} 路线阶段：${route.stages.map((id) => flowStageLabel(flow, id)).join(' → ') || '（无）'}`;
+    btn.setAttribute('aria-pressed', route.id === flowTaskType ? 'true' : 'false');
+    btn.addEventListener('click', () => selectFlowTaskType(route.id));
     flowBarEl.append(btn);
   }
   flowBarEl.append(span('bp-flow-bar-hint', '灰显 = 本路线跳过'));
@@ -2812,9 +2916,12 @@ function renderFlowBar(): void {
 
 /** Switching the route only changes the view (never writes project data). */
 function selectFlowTaskType(id: string): void {
-  if (!curFlowAvailable() || flowTaskType === id) return;
-  if (!(flowInfo?.taskTypes ?? []).some((type) => type.id === id)) return;
+  const routes = flowRoutesOf(curFlow());
+  if (!flowMode() || flowTaskType === id) return;
+  if (!routes.some((route) => route.id === id)) return;
   flowTaskType = id;
+  // Route switch = auto layout: drop in-memory drag offsets.
+  flowLocalPositions.clear();
   nodesSignature = '';
   renderFlowBar();
   if (currentState) applyState(currentState);
@@ -2836,12 +2943,9 @@ function setFlowView(active: boolean): void {
   }
   const changed = flowViewActive !== next;
   flowViewActive = next;
-  if (next) {
-    const types = flowInfo?.taskTypes ?? [];
-    if (!types.some((type) => type.id === flowTaskType)) {
-      flowTaskType = types.find((type) => type.id === 'feature')?.id ?? types[0]?.id ?? 'feature';
-    }
-  }
+  // Entering/leaving always re-runs the flow auto layout (drag offsets dropped).
+  flowLocalPositions.clear();
+  if (next) ensureFlowTaskType();
   if (changed) nodesSignature = '';
   updateFlowButton();
   if (changed) {
@@ -2856,53 +2960,117 @@ function toggleFlowView(): void {
   else if (curFlowAvailable()) setFlowView(true);
 }
 
+/** Lenient client-side parse of the canonical flow definition returned by GET /flow. */
+function normalizeFlowFromServer(raw: unknown): FlowDefinition | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const input = raw as Record<string, any>;
+  if (!Array.isArray(input.stages) || input.stages.length === 0) return null;
+  const stages: FlowStageDef[] = [];
+  for (const item of input.stages) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const node = typeof item.node === 'string' ? item.node.trim() : '';
+    if (!id || !node) continue;
+    const stage: FlowStageDef = {
+      id,
+      label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : id,
+      node,
+    };
+    if (typeof item.gate === 'string' && item.gate.trim()) stage.gate = item.gate.trim();
+    if (Array.isArray(item.extraGates)) {
+      const extras: FlowExtraGateDef[] = [];
+      for (const gate of item.extraGates) {
+        if (!gate || typeof gate !== 'object') continue;
+        const gid = typeof gate.id === 'string' ? gate.id.trim() : '';
+        const gnode = typeof gate.node === 'string' ? gate.node.trim() : '';
+        if (!gid || !gnode) continue;
+        extras.push({
+          id: gid,
+          label: typeof gate.label === 'string' && gate.label.trim() ? gate.label.trim() : gid,
+          node: gnode,
+        });
+      }
+      if (extras.length > 0) stage.extraGates = extras;
+    }
+    stages.push(stage);
+  }
+  if (stages.length === 0) return null;
+  const reviews: FlowReviewDef[] = [];
+  if (Array.isArray(input.reviews)) {
+    for (const item of input.reviews) {
+      if (!item || typeof item !== 'object') continue;
+      const node = typeof item.node === 'string' ? item.node.trim() : '';
+      if (!node) continue;
+      const review: FlowReviewDef = { node };
+      if (typeof item.label === 'string' && item.label.trim()) review.label = item.label.trim();
+      if (typeof item.hint === 'string' && item.hint.trim()) review.hint = item.hint.trim();
+      reviews.push(review);
+    }
+  }
+  const stageIds = new Set(stages.map((stage) => stage.id));
+  const routes: FlowRouteDef[] = [];
+  if (Array.isArray(input.routes)) {
+    for (const item of input.routes) {
+      if (!item || typeof item !== 'object') continue;
+      const id = typeof item.id === 'string' ? item.id.trim() : '';
+      if (!id) continue;
+      const route: FlowRouteDef = {
+        id,
+        label: typeof item.label === 'string' && item.label.trim() ? item.label.trim() : id,
+        stages: Array.isArray(item.stages)
+          ? item.stages.filter((s: unknown): s is string => typeof s === 'string' && stageIds.has(s))
+          : [],
+      };
+      if (Array.isArray(item.gates)) {
+        const gates = item.gates.filter((g: unknown): g is string => typeof g === 'string');
+        if (gates.length > 0) route.gates = gates;
+      }
+      routes.push(route);
+    }
+  }
+  const flow: FlowDefinition = { version: 1, stages, reviews, routes };
+  const start = typeof input.start === 'string' ? input.start.trim() : '';
+  const triage = typeof input.triage === 'string' ? input.triage.trim() : '';
+  if (start) flow.start = start;
+  if (triage) flow.triage = triage;
+  return flow;
+}
+
 async function requestFlow(dir: string): Promise<void> {
+  const prevFlowJson = JSON.stringify(flowInfo?.flow ?? null);
   let next: FlowInfo;
   try {
     const res = await call('GET', `/flow?directory=${encodeURIComponent(dir)}`);
     if (flowRequestDir !== dir || projectFilter !== dir) return;
     const body = res.json as any;
-    if (
-      res.status >= 200 &&
-      res.status < 300 &&
-      body &&
-      typeof body === 'object' &&
-      body.available === true &&
-      body.nodeRoles &&
-      typeof body.nodeRoles === 'object' &&
-      !Array.isArray(body.nodeRoles) &&
-      Array.isArray(body.taskTypes)
-    ) {
-      const taskTypes = (body.taskTypes as FlowTaskType[]).filter(
-        (type) =>
-          type && typeof type === 'object' && typeof type.id === 'string' && typeof type.label === 'string' && Array.isArray(type.phases),
-      );
-      const nodeRoles: Record<string, string> = {};
-      for (const [role, value] of Object.entries(body.nodeRoles as Record<string, unknown>)) {
-        if (typeof value === 'string' && value.trim()) nodeRoles[role] = value;
-      }
-      next = {
-        available: taskTypes.length > 0 && Object.keys(nodeRoles).length > 0,
-        directory: typeof body.directory === 'string' ? body.directory : dir,
-        nodeRoles,
-        ...(body.phaseLabels && typeof body.phaseLabels === 'object'
-          ? { phaseLabels: body.phaseLabels as Record<string, string> }
-          : {}),
-        taskTypes,
-      };
+    const directory = body && typeof body.directory === 'string' ? body.directory : dir;
+    if (res.status >= 200 && res.status < 300 && body && typeof body === 'object' && body.available === true) {
+      const flow = normalizeFlowFromServer(body.flow);
+      next = flow
+        ? {
+            available: true,
+            directory,
+            source: body.source === 'blueprint-flow' ? 'blueprint-flow' : 'file',
+            flow,
+          }
+        : { available: false, directory };
     } else {
-      next = { available: false, directory: dir, nodeRoles: {}, taskTypes: [] };
+      next = { available: false, directory };
     }
   } catch {
     if (flowRequestDir !== dir || projectFilter !== dir) return;
-    next = { available: false, directory: dir, nodeRoles: {}, taskTypes: [] };
+    next = { available: false, directory: dir };
   }
   if (flowRequestDir !== dir || projectFilter !== dir) return;
   flowInfo = next;
   flowLoading = false;
-  if (flowInfo.available && !flowInfo.taskTypes.some((type) => type.id === flowTaskType)) {
-    flowTaskType = flowInfo.taskTypes.find((type) => type.id === 'feature')?.id ?? flowInfo.taskTypes[0].id;
+  const flowChanged = prevFlowJson !== JSON.stringify(flowInfo.flow ?? null);
+  if (flowChanged) {
+    // New/changed definition: drop drag offsets so the view re-runs auto layout.
+    flowLocalPositions.clear();
+    nodesSignature = '';
   }
+  ensureFlowTaskType();
   let leftFlow = false;
   if (flowViewActive && !curFlowAvailable()) {
     // No flow definition for this project: fall back to the canvas view.
@@ -2913,7 +3081,16 @@ async function requestFlow(dir: string): Promise<void> {
   updateFlowButton();
   if (currentState) applyState(currentState);
   else renderCanvas(visibleNodes());
-  if (leftFlow) fitView();
+  if (leftFlow || (flowViewActive && flowChanged)) fitView();
+}
+
+/** Re-reads the current project's flow definition without leaving the flow view. */
+function refreshFlowForProject(): void {
+  const dir = projectFilter;
+  if (!dir) return;
+  flowRequestDir = dir;
+  flowLoading = true;
+  void requestFlow(dir);
 }
 
 /**
@@ -2930,6 +3107,7 @@ function syncFlowForProject(): boolean {
     flowLoading = false;
     flowInfo = null;
     flowViewActive = false;
+    flowLocalPositions.clear();
     if (leftFlow) nodesSignature = '';
     updateFlowButton();
     return leftFlow;
@@ -2938,6 +3116,7 @@ function syncFlowForProject(): boolean {
     flowRequestDir = dir;
     flowInfo = null;
     flowLoading = true;
+    flowLocalPositions.clear();
     if (flowViewActive) {
       flowViewActive = false;
       nodesSignature = '';
@@ -2949,10 +3128,544 @@ function syncFlowForProject(): boolean {
   return leftFlow;
 }
 
+// --- flow config modal (per-project flow definition editor) -----------------
+
+const FLOW_CONFIG_TEXT_MAX = 60;
+
+/** Nodes of the edited project, sorted by node number (never the global filtered list). */
+function flowConfigNodes(dir: string): BpNode[] {
+  return (currentState?.nodes ?? [])
+    .filter((node) => (node.directory ?? DEFAULT_DIR_FALLBACK) === dir)
+    .sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || (a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
+}
+
+/** Next free auto id for stages / extra gates / routes (`prefix-N`). */
+function flowConfigNextId(prefix: string, used: Set<string>): string {
+  let index = used.size + 1;
+  let id = `${prefix}-${index}`;
+  while (used.has(id)) {
+    index += 1;
+    id = `${prefix}-${index}`;
+  }
+  used.add(id);
+  return id;
+}
+
+function flowConfigDraftFromFlow(flow: FlowDefinition | null): FlowConfigDraft {
+  if (!flow) return { start: '', triage: '', stages: [], reviews: [], routes: [] };
+  return {
+    start: flow.start ?? '',
+    triage: flow.triage ?? '',
+    stages: flow.stages.map((stage) => ({
+      id: stage.id,
+      label: stage.label || stage.id,
+      node: stage.node ?? '',
+      gate: stage.gate ?? '',
+      extraGates: (stage.extraGates ?? []).map((gate) => ({
+        id: gate.id,
+        label: gate.label || gate.id,
+        node: gate.node ?? '',
+      })),
+    })),
+    reviews: (flow.reviews ?? []).map((review) => ({
+      node: review.node ?? '',
+      label: review.label ?? '',
+      hint: review.hint ?? '',
+    })),
+    routes: (flow.routes ?? []).map((route) => ({
+      id: route.id,
+      label: route.label || route.id,
+      stages: new Set(route.stages),
+      gates: new Set(route.gates ?? []),
+    })),
+  };
+}
+
+async function openFlowConfig(dir: string): Promise<void> {
+  if (!dir) return;
+  const seq = ++flowConfigSeq;
+  flowConfigDir = dir;
+  flowConfigSource = '';
+  flowConfigDraft = null;
+  flowConfigError = null;
+  flowConfigBusy = false;
+  flowConfigTitleEl.textContent = `配置流程图 · ${directoryBasename(dir)}`;
+  flowConfigErrEl.hidden = true;
+  flowConfigErrEl.textContent = '';
+  flowConfigBodyEl.replaceChildren(div('bp-flow-config-loading', '加载中…'));
+  flowConfigSaveBtn.disabled = true;
+  flowConfigSaveBtn.textContent = '保存';
+  flowConfigModalEl.hidden = false;
+  let flow: FlowDefinition | null = null;
+  let source: 'file' | 'blueprint-flow' | '' = '';
+  try {
+    const res = await call('GET', `/flow?directory=${encodeURIComponent(dir)}`);
+    if (seq !== flowConfigSeq) return;
+    if (res.status >= 200 && res.status < 300 && res.json && res.json.available === true) {
+      flow = normalizeFlowFromServer(res.json.flow);
+      source = res.json.source === 'blueprint-flow' ? 'blueprint-flow' : 'file';
+    }
+  } catch {
+    /* empty form: the user can still define a flow from scratch */
+  }
+  if (seq !== flowConfigSeq) return;
+  flowConfigSource = source;
+  flowConfigDraft = flowConfigDraftFromFlow(flow);
+  flowConfigSaveBtn.disabled = false;
+  renderFlowConfigBody();
+}
+
+function closeFlowConfig(): void {
+  if (flowConfigBusy) return;
+  flowConfigSeq += 1;
+  flowConfigModalEl.hidden = true;
+  flowConfigDraft = null;
+  flowConfigError = null;
+  flowConfigErrEl.hidden = true;
+  flowConfigErrEl.textContent = '';
+}
+
+function flowConfigSetError(text: string | null): void {
+  flowConfigError = text;
+  flowConfigErrEl.textContent = text ?? '';
+  flowConfigErrEl.hidden = !text;
+}
+
+/** Rebuilds the modal body after a structural change (add / remove / move). */
+function rerenderFlowConfig(): void {
+  flowConfigSetError(null);
+  renderFlowConfigBody();
+}
+
+function flowConfigNodeSelect(value: string, placeholder: string, onChange: (next: string) => void): HTMLSelectElement {
+  const select = document.createElement('select');
+  select.className = 'bp-input bp-flow-config-select';
+  const empty = document.createElement('option');
+  empty.value = '';
+  empty.textContent = placeholder;
+  select.append(empty);
+  const labels = new Set<string>();
+  for (const node of flowConfigNodes(flowConfigDir)) {
+    const label = nodeNumberLabel(node);
+    if (!label || labels.has(label)) continue;
+    labels.add(label);
+    const option = document.createElement('option');
+    option.value = label;
+    option.textContent = `${label}「${node.title}」`;
+    select.append(option);
+  }
+  if (value && !labels.has(value)) {
+    const missing = document.createElement('option');
+    missing.value = value;
+    missing.textContent = `${value}（节点不存在）`;
+    select.append(missing);
+  }
+  select.value = value || '';
+  select.addEventListener('change', () => onChange(select.value));
+  return select;
+}
+
+function flowConfigInput(value: string, placeholder: string, onInput: (next: string) => void): HTMLInputElement {
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'bp-input bp-flow-config-input';
+  input.value = value;
+  input.placeholder = placeholder;
+  input.maxLength = FLOW_CONFIG_TEXT_MAX;
+  input.autocomplete = 'off';
+  input.addEventListener('input', () => onInput(input.value));
+  return input;
+}
+
+function flowConfigMiniButton(label: string, title: string, onClick: () => void, danger = false): HTMLButtonElement {
+  const btn = button(label, 'bp-flow-config-mini' + (danger ? ' is-danger' : ''));
+  btn.title = title;
+  btn.setAttribute('aria-label', title);
+  btn.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    onClick();
+  });
+  return btn;
+}
+
+function flowConfigField(label: string, control: HTMLElement): HTMLLabelElement {
+  const field = document.createElement('label');
+  field.className = 'bp-flow-config-field';
+  field.append(span('', label), control);
+  return field;
+}
+
+function renderFlowConfigBody(): void {
+  const draft = flowConfigDraft;
+  if (!draft) return;
+  flowConfigBodyEl.replaceChildren();
+
+  if (flowConfigSource === 'blueprint-flow') {
+    flowConfigBodyEl.append(
+      div(
+        'bp-flow-config-note',
+        '当前读取的是 .blueprint-flow\\config.json（Blueprint Flow 旧格式，只读）。下面是它的转换结果；保存后会写入 .blueprint\\流程图.json，以后以新文件为准。',
+      ),
+    );
+  }
+
+  // --- start / triage
+  const startSec = div('bp-flow-config-section');
+  startSec.append(div('bp-flow-config-section-title', '起点与分诊'));
+  const startRow = div('bp-flow-config-grid');
+  startRow.append(
+    flowConfigField('开始节点', flowConfigNodeSelect(draft.start, '（无）', (v) => { draft.start = v; })),
+    flowConfigField('分诊节点', flowConfigNodeSelect(draft.triage, '（无）', (v) => { draft.triage = v; })),
+  );
+  startSec.append(startRow);
+  flowConfigBodyEl.append(startSec);
+
+  // --- stages
+  const stagesSec = div('bp-flow-config-section');
+  const stagesHead = div('bp-flow-config-section-head');
+  stagesHead.append(div('bp-flow-config-section-title', '阶段（按列从左到右）'));
+  stagesHead.append(
+    flowConfigMiniButton('＋ 添加阶段', '在末尾添加一个阶段', () => {
+      const used = new Set(draft.stages.map((stage) => stage.id));
+      draft.stages.push({ id: flowConfigNextId('stage', used), label: '', node: '', gate: '', extraGates: [] });
+      rerenderFlowConfig();
+    }),
+  );
+  stagesSec.append(stagesHead);
+  if (draft.stages.length === 0) {
+    stagesSec.append(div('bp-flow-config-empty', '还没有阶段；至少添加 1 个阶段才能保存。'));
+  }
+  draft.stages.forEach((stage, index) => {
+    const card = div('bp-flow-config-item');
+    const head = div('bp-flow-config-item-head');
+    head.append(span('bp-flow-config-item-order', `阶段 ${index + 1}`));
+    const ops = span('bp-flow-config-item-ops');
+    ops.append(
+      flowConfigMiniButton('↑', '上移', () => {
+        if (index === 0) return;
+        const list = draft.stages;
+        [list[index - 1], list[index]] = [list[index], list[index - 1]];
+        rerenderFlowConfig();
+      }),
+      flowConfigMiniButton('↓', '下移', () => {
+        if (index === draft.stages.length - 1) return;
+        const list = draft.stages;
+        [list[index + 1], list[index]] = [list[index], list[index + 1]];
+        rerenderFlowConfig();
+      }),
+      flowConfigMiniButton(
+        '✕',
+        '删除阶段',
+        () => {
+          const removed = draft.stages.splice(index, 1)[0];
+          if (removed) {
+            for (const route of draft.routes) {
+              route.stages.delete(removed.id);
+              for (const gate of removed.extraGates) route.gates.delete(gate.id);
+            }
+          }
+          rerenderFlowConfig();
+        },
+        true,
+      ),
+    );
+    head.append(ops);
+    const row = div('bp-flow-config-grid');
+    row.append(
+      flowConfigField('阶段名称', flowConfigInput(stage.label, '例如：需求', (v) => { stage.label = v; })),
+      flowConfigField('工程师节点（必填）', flowConfigNodeSelect(stage.node, '（未选）', (v) => { stage.node = v; })),
+      flowConfigField('核验台节点（可选）', flowConfigNodeSelect(stage.gate, '（无）', (v) => { stage.gate = v; })),
+    );
+    card.append(head, row);
+
+    const extras = div('bp-flow-config-extras');
+    const extrasHead = div('bp-flow-config-subhead');
+    extrasHead.append(span('', '额外门禁'));
+    extrasHead.append(
+      flowConfigMiniButton('＋ 添加额外门禁', '在此阶段下添加一个额外门禁', () => {
+        const used = new Set<string>();
+        for (const item of draft.stages) for (const gate of item.extraGates) used.add(gate.id);
+        stage.extraGates.push({ id: flowConfigNextId('extra', used), label: '', node: '' });
+        rerenderFlowConfig();
+      }),
+    );
+    extras.append(extrasHead);
+    stage.extraGates.forEach((gate, gateIndex) => {
+      const gateRow = div('bp-flow-config-extra-row');
+      gateRow.append(
+        flowConfigField('门禁名称', flowConfigInput(gate.label, '例如：数据变更核验', (v) => { gate.label = v; })),
+        flowConfigField('门禁节点（必填）', flowConfigNodeSelect(gate.node, '（未选）', (v) => { gate.node = v; })),
+        flowConfigMiniButton(
+          '✕',
+          '删除额外门禁',
+          () => {
+            stage.extraGates.splice(gateIndex, 1);
+            for (const route of draft.routes) route.gates.delete(gate.id);
+            rerenderFlowConfig();
+          },
+          true,
+        ),
+      );
+      extras.append(gateRow);
+    });
+    card.append(extras);
+    stagesSec.append(card);
+  });
+  flowConfigBodyEl.append(stagesSec);
+
+  // --- routes
+  const routesSec = div('bp-flow-config-section');
+  const routesHead = div('bp-flow-config-section-head');
+  routesHead.append(div('bp-flow-config-section-title', '任务类型路线（可选；不添加则走全部阶段）'));
+  routesHead.append(
+    flowConfigMiniButton('＋ 添加路线', '添加一条任务类型路线', () => {
+      const used = new Set(draft.routes.map((route) => route.id));
+      draft.routes.push({
+        id: flowConfigNextId('route', used),
+        label: '',
+        stages: new Set(draft.stages.map((stage) => stage.id)),
+        gates: new Set<string>(),
+      });
+      rerenderFlowConfig();
+    }),
+  );
+  routesSec.append(routesHead);
+  if (draft.routes.length === 0) {
+    routesSec.append(
+      div(
+        'bp-flow-config-empty',
+        '没有路线：只有一条默认路线，全部阶段和额外门禁都激活（流程图视图不显示任务类型切换条）。',
+      ),
+    );
+  }
+  const allGates: Array<{ gate: FlowConfigExtraGate; display: string }> = [];
+  for (const stage of draft.stages) {
+    for (const gate of stage.extraGates) {
+      allGates.push({ gate, display: `${stage.label || stage.id} · ${gate.label || gate.id}` });
+    }
+  }
+  draft.routes.forEach((route, index) => {
+    const card = div('bp-flow-config-item');
+    const head = div('bp-flow-config-item-head');
+    head.append(span('bp-flow-config-item-order', `路线 ${index + 1}`));
+    const ops = span('bp-flow-config-item-ops');
+    ops.append(
+      flowConfigMiniButton('↑', '上移', () => {
+        if (index === 0) return;
+        const list = draft.routes;
+        [list[index - 1], list[index]] = [list[index], list[index - 1]];
+        rerenderFlowConfig();
+      }),
+      flowConfigMiniButton('↓', '下移', () => {
+        if (index === draft.routes.length - 1) return;
+        const list = draft.routes;
+        [list[index + 1], list[index]] = [list[index], list[index + 1]];
+        rerenderFlowConfig();
+      }),
+      flowConfigMiniButton(
+        '✕',
+        '删除路线',
+        () => {
+          draft.routes.splice(index, 1);
+          rerenderFlowConfig();
+        },
+        true,
+      ),
+    );
+    head.append(ops);
+    card.append(head, flowConfigField('路线名称', flowConfigInput(route.label, '例如：需求 / 新功能', (v) => { route.label = v; })));
+
+    const stagesRow = div('bp-flow-config-checks');
+    stagesRow.append(span('bp-flow-config-checks-title', '包含阶段'));
+    if (draft.stages.length === 0) stagesRow.append(span('bp-flow-config-empty', '（先添加阶段）'));
+    for (const stage of draft.stages) {
+      const check = document.createElement('label');
+      check.className = 'bp-flow-config-check';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = route.stages.has(stage.id);
+      input.addEventListener('change', () => {
+        if (input.checked) route.stages.add(stage.id);
+        else route.stages.delete(stage.id);
+      });
+      check.append(input, document.createTextNode(stage.label || stage.id));
+      stagesRow.append(check);
+    }
+    card.append(stagesRow);
+
+    if (allGates.length > 0) {
+      const gatesRow = div('bp-flow-config-checks');
+      gatesRow.append(span('bp-flow-config-checks-title', '启用额外门禁'));
+      for (const { gate, display } of allGates) {
+        const check = document.createElement('label');
+        check.className = 'bp-flow-config-check';
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = route.gates.has(gate.id);
+        input.addEventListener('change', () => {
+          if (input.checked) route.gates.add(gate.id);
+          else route.gates.delete(gate.id);
+        });
+        check.append(input, document.createTextNode(display));
+        gatesRow.append(check);
+      }
+      card.append(gatesRow);
+    }
+    routesSec.append(card);
+  });
+  flowConfigBodyEl.append(routesSec);
+
+  // --- cross-cutting reviews
+  const reviewsSec = div('bp-flow-config-section');
+  const reviewsHead = div('bp-flow-config-section-head');
+  reviewsHead.append(div('bp-flow-config-section-title', '横切评审（底部一行，不连主链）'));
+  reviewsHead.append(
+    flowConfigMiniButton('＋ 添加评审', '添加一个横切评审节点', () => {
+      draft.reviews.push({ node: '', label: '', hint: '' });
+      rerenderFlowConfig();
+    }),
+  );
+  reviewsSec.append(reviewsHead);
+  if (draft.reviews.length === 0) reviewsSec.append(div('bp-flow-config-empty', '没有横切评审。'));
+  draft.reviews.forEach((review, index) => {
+    const row = div('bp-flow-config-extra-row bp-flow-config-review-row');
+    row.append(
+      flowConfigField('评审名称', flowConfigInput(review.label, '例如：独立评审 · Critic', (v) => { review.label = v; })),
+      flowConfigField('提示（可空）', flowConfigInput(review.hint, '例如：L1/L2 启用', (v) => { review.hint = v; })),
+      flowConfigField('节点（必填）', flowConfigNodeSelect(review.node, '（未选）', (v) => { review.node = v; })),
+      flowConfigMiniButton(
+        '✕',
+        '删除评审',
+        () => {
+          draft.reviews.splice(index, 1);
+          rerenderFlowConfig();
+        },
+        true,
+      ),
+    );
+    reviewsSec.append(row);
+  });
+  flowConfigBodyEl.append(reviewsSec);
+}
+
+async function saveFlowConfig(): Promise<void> {
+  if (flowConfigBusy || !flowConfigDraft || !flowConfigDir) return;
+  const draft = flowConfigDraft;
+  if (draft.stages.length === 0) {
+    flowConfigSetError('至少需要 1 个阶段');
+    return;
+  }
+  for (let i = 0; i < draft.stages.length; i += 1) {
+    const stage = draft.stages[i];
+    const label = stage.label.trim();
+    if (!label) {
+      flowConfigSetError(`阶段 ${i + 1} 还没填名称`);
+      return;
+    }
+    if (!stage.node) {
+      flowConfigSetError(`阶段「${label}」还没选工程师节点`);
+      return;
+    }
+    if (stage.extraGates.some((gate) => !gate.node)) {
+      flowConfigSetError(`阶段「${label}」的额外门禁还没选节点（或删掉它）`);
+      return;
+    }
+  }
+  for (let i = 0; i < draft.routes.length; i += 1) {
+    if (!draft.routes[i].label.trim()) {
+      flowConfigSetError(`路线 ${i + 1} 还没填名称`);
+      return;
+    }
+  }
+  if (draft.reviews.some((review) => !review.node)) {
+    flowConfigSetError('横切评审里有一项还没选节点（或删掉它）');
+    return;
+  }
+  const allGateIds = new Set<string>();
+  for (const stage of draft.stages) for (const gate of stage.extraGates) allGateIds.add(gate.id);
+  const body: Record<string, unknown> = {
+    version: 1,
+    stages: draft.stages.map((stage) => {
+      const out: Record<string, unknown> = { id: stage.id, label: stage.label.trim(), node: stage.node };
+      if (stage.gate) out.gate = stage.gate;
+      if (stage.extraGates.length > 0) {
+        out.extraGates = stage.extraGates.map((gate) => ({
+          id: gate.id,
+          label: gate.label.trim() || gate.id,
+          node: gate.node,
+        }));
+      }
+      return out;
+    }),
+    reviews: draft.reviews.map((review) => {
+      const out: Record<string, unknown> = { node: review.node };
+      if (review.label.trim()) out.label = review.label.trim();
+      if (review.hint.trim()) out.hint = review.hint.trim();
+      return out;
+    }),
+    routes: draft.routes.map((route) => {
+      const out: Record<string, unknown> = {
+        id: route.id,
+        label: route.label.trim() || route.id,
+        stages: draft.stages.filter((stage) => route.stages.has(stage.id)).map((stage) => stage.id),
+      };
+      const gates = Array.from(route.gates).filter((id) => allGateIds.has(id));
+      if (gates.length > 0) out.gates = gates;
+      return out;
+    }),
+  };
+  if (draft.start) body.start = draft.start;
+  if (draft.triage) body.triage = draft.triage;
+
+  const dir = flowConfigDir;
+  flowConfigBusy = true;
+  flowConfigSaveBtn.disabled = true;
+  flowConfigSaveBtn.textContent = '保存中…';
+  flowConfigSetError(null);
+  try {
+    const res = await call('PUT', `/flow?directory=${encodeURIComponent(dir)}`, body);
+    if (res.status >= 200 && res.status < 300 && res.json?.ok === true) {
+      flowConfigBusy = false;
+      flowConfigModalEl.hidden = true;
+      flowConfigDraft = null;
+      flowConfigError = null;
+      flowConfigErrEl.hidden = true;
+      flowConfigErrEl.textContent = '';
+      showNotice('流程图配置已保存（.blueprint\\流程图.json）', 'ok', 4000);
+      if (projectFilter === dir) refreshFlowForProject();
+      return;
+    }
+    flowConfigSetError(`保存失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+  } catch (error) {
+    flowConfigSetError(`保存失败：${describeError(error)}`);
+  } finally {
+    flowConfigBusy = false;
+    flowConfigSaveBtn.disabled = false;
+    flowConfigSaveBtn.textContent = '保存';
+  }
+}
+
 // --- flow layout ------------------------------------------------------------
 
-type FlowEdgeSpec = { d: string; fromId?: string; toId?: string; skipped?: boolean };
-type FlowNodeItem = { kind: 'node'; node: BpNode; x: number; y: number; role: string; skipped: boolean };
+type FlowEdgeSpec = {
+  /** 'h' horizontal bezier (right edge → left edge), 'v' vertical bezier (bottom → top). */
+  kind: 'h' | 'v';
+  fromId?: string;
+  toId?: string;
+  fromPos: { x: number; y: number };
+  toPos: { x: number; y: number };
+  skipped?: boolean;
+};
+type FlowNodeItem = {
+  kind: 'node';
+  node: BpNode;
+  /** Auto layout position (before `flowLocalPositions` offsets are applied). */
+  x: number;
+  y: number;
+  role: string;
+  skipped: boolean;
+};
 type FlowVirtualItem = {
   kind: 'virtual';
   variant: 'end' | 'col-title' | 'cross-title' | 'cross-label';
@@ -2966,62 +3679,64 @@ type FlowVirtualItem = {
 type FlowItem = FlowNodeItem | FlowVirtualItem;
 type FlowLayout = {
   items: FlowItem[];
+  /** Auto positions of real node cards (node id → {x,y}). */
   placed: Map<string, { x: number; y: number }>;
   edges: FlowEdgeSpec[];
   bounds: { minX: number; minY: number; maxX: number; maxY: number };
 };
 
 /**
- * Left-to-right flow layout (columns × rows):
- *   col 0 intake, col 1 triage,
- *   col 2..6 requirement/design/develop/test/summary
- *     (phase:<id> top, gate:<id> below; design adds gate:data-review below),
- *   col 7 virtual 「结束 · 归档」 card,
- *   cross-cutting review:critic / review:judge on a row under the phase columns.
- * Skipped phases keep their column but render grayed-out cards; the main chain
- * connects only active columns. Missing nodes (deleted) are simply not drawn.
+ * Left-to-right flow layout (columns × rows), driven by the canonical flow
+ * definition (`flow` from GET /flow):
+ *   col 0 start, col 1 triage,
+ *   cols 2..2+N-1 stages in order (stage.node top, stage.gate below, then each
+ *     extraGate on its own row),
+ *   last col virtual 「结束 · 归档」 card,
+ *   reviews (cross-cutting) on a bottom row, not connected to the main chain.
+ * Route-active stages/gates render normally; others keep their column/row but
+ * render grayed-out (`skipped`). Missing nodes (deleted) are simply not drawn.
+ * `flowLocalPositions` is NOT applied here: it is overlaid at render time.
  */
 function computeFlowLayout(nodes: BpNode[]): FlowLayout {
   const items: FlowItem[] = [];
   const edges: FlowEdgeSpec[] = [];
   const placed = new Map<string, { x: number; y: number }>();
   const emptyBounds = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
-  const info = flowInfo;
-  const def = flowTaskDef();
-  if (!info || !info.available || !def) return { items, placed, edges, bounds: emptyBounds };
+  const flow = curFlow();
+  if (!flow || flow.stages.length === 0) return { items, placed, edges, bounds: emptyBounds };
 
-  const activePhases = new Set<string>(Array.isArray(def.phases) ? def.phases : []);
-  const activeExtraGateIds = new Set<string>(
-    (Array.isArray(def.extraGates) ? def.extraGates : [])
-      .filter((gate) => gate && typeof gate.id === 'string')
-      .map((gate) => gate.id),
-  );
-  // Every extra gate known across all task types (so data-review still shows
-  // grayed-out on routes that skip it).
-  const allExtraGates: FlowExtraGate[] = [];
-  for (const type of info.taskTypes ?? []) {
-    for (const gate of type.extraGates ?? []) {
-      if (!gate || typeof gate.id !== 'string' || typeof gate.after !== 'string') continue;
-      if (!allExtraGates.some((known) => known.id === gate.id)) allExtraGates.push(gate);
+  const route = flowRouteDef();
+  const stageIds = flow.stages.map((stage) => stage.id);
+  const allExtraGateIds: string[] = [];
+  for (const stage of flow.stages) {
+    for (const gate of stage.extraGates ?? []) {
+      if (!allExtraGateIds.includes(gate.id)) allExtraGateIds.push(gate.id);
     }
   }
-  // role → numberLabel (e.g. 'N2') → node (current project visible nodes only).
+  // route === null → single implicit route: every stage/extra gate is active.
+  const activeStageIds = new Set<string>(route ? route.stages.filter((id) => stageIds.includes(id)) : stageIds);
+  const activeGateIds = new Set<string>(
+    route ? (route.gates ?? []).filter((id) => allExtraGateIds.includes(id)) : allExtraGateIds,
+  );
+
+  // numberLabel ('N2') -> node (current project visible nodes only)
   const byLabel = new Map<string, BpNode>();
   for (const node of nodes) {
     const label = nodeNumberLabel(node).trim();
     if (label && !byLabel.has(label)) byLabel.set(label, node);
   }
-  const roles = info.nodeRoles ?? {};
-  const nodeForRole = (role: string): BpNode | undefined => {
-    const ref = roles[role];
+  const resolve = (ref: string | undefined): BpNode | undefined => {
     if (typeof ref !== 'string') return undefined;
-    return byLabel.get(ref.trim());
+    const key = ref.trim();
+    return key ? byLabel.get(key) : undefined;
   };
 
   const colX = (col: number): number => PAD + col * COL_STEP;
   const mainY = PAD;
   const gateY = mainY + CARD_H + FLOW_GAP_Y;
-  const dataY = gateY + CARD_H + FLOW_GAP_Y;
+  const extraY = (row: number): number => gateY + (row + 1) * (CARD_H + FLOW_GAP_Y);
+  let extraRowCount = 0;
+  for (const stage of flow.stages) extraRowCount = Math.max(extraRowCount, (stage.extraGates ?? []).length);
 
   const addNode = (node: BpNode | undefined, role: string, col: number, y: number, skipped: boolean): FlowNodeItem | null => {
     if (!node) return null;
@@ -3030,79 +3745,64 @@ function computeFlowLayout(nodes: BpNode[]): FlowLayout {
     items.push(item);
     return item;
   };
-  const vEdge = (from: { x: number; y: number } | null, to: { x: number; y: number } | null): string | null => {
-    if (!from || !to) return null;
-    const x1 = from.x + CARD_W / 2;
-    const y1 = from.y + CARD_H;
-    const x2 = to.x + CARD_W / 2;
-    const y2 = to.y;
-    const midY = (y1 + y2) / 2;
-    return `M ${x1} ${y1} C ${x1} ${midY} ${x2} ${midY} ${x2} ${y2}`;
-  };
-  const hEdge = (from: { x: number; y: number } | null, to: { x: number; y: number } | null): string | null => {
-    if (!from || !to) return null;
-    const x1 = from.x + CARD_W;
-    const y1 = from.y + CARD_H / 2;
-    const x2 = to.x;
-    const y2 = to.y + CARD_H / 2;
-    const dx = Math.max(40, Math.abs(x2 - x1));
-    return `M ${x1} ${y1} C ${x1 + dx * 0.5} ${y1} ${x2 - dx * 0.5} ${y2} ${x2} ${y2}`;
+  const posOf = (item: FlowNodeItem | FlowVirtualItem): { x: number; y: number } => ({ x: item.x, y: item.y });
+  const addEdge = (
+    kind: 'h' | 'v',
+    from: { item?: FlowNodeItem | FlowVirtualItem | null; pos?: { x: number; y: number }; id?: string },
+    to: { item?: FlowNodeItem | FlowVirtualItem | null; pos?: { x: number; y: number }; id?: string },
+    skipped?: boolean,
+  ): void => {
+    const fromPos = from.item ? posOf(from.item) : from.pos;
+    const toPos = to.item ? posOf(to.item) : to.pos;
+    if (!fromPos || !toPos) return;
+    const edge: FlowEdgeSpec = { kind, fromPos, toPos };
+    if (from.id) edge.fromId = from.id;
+    if (to.id) edge.toId = to.id;
+    if (skipped === true) edge.skipped = true;
+    edges.push(edge);
   };
 
-  // --- start: intake (col 0) → triage (col 1)
-  const intakeItem = addNode(nodeForRole('intake'), 'intake', 0, mainY, false);
-  const triageItem = addNode(nodeForRole('triage'), 'triage', 1, mainY, false);
-  if (intakeItem && triageItem) {
-    const d = hEdge(intakeItem, triageItem);
-    if (d) edges.push({ d, fromId: intakeItem.node.id, toId: triageItem.node.id });
+  // --- start (col 0) → triage (col 1)
+  const startItem = addNode(resolve(flow.start), 'start', 0, mainY, false);
+  const triageItem = addNode(resolve(flow.triage), 'triage', 1, mainY, false);
+  if (startItem && triageItem) {
+    addEdge('h', { item: startItem, id: startItem.node.id }, { item: triageItem, id: triageItem.node.id });
   }
-  const chainStart: FlowNodeItem | null = triageItem ?? intakeItem;
+  const chainStart: FlowNodeItem | null = triageItem ?? startItem;
 
-  // --- phase columns (cols 2..6, fixed order)
-  type FlowColumn = { phase: string; active: boolean; entry: FlowNodeItem | null; exit: FlowNodeItem | null };
+  // --- stage columns (cols 2 .. 2+N-1)
+  type FlowColumn = { active: boolean; entry: FlowNodeItem | null; exit: FlowNodeItem | null };
   const columns: FlowColumn[] = [];
-  FLOW_PHASE_ORDER.forEach((phase, index) => {
+  flow.stages.forEach((stage, index) => {
     const col = 2 + index;
-    const active = activePhases.has(phase);
-    const phaseItem = addNode(nodeForRole(`phase:${phase}`), `phase:${phase}`, col, mainY, !active);
-    const gateItem = addNode(nodeForRole(`gate:${phase}`), `gate:${phase}`, col, gateY, !active);
-    if (phaseItem && gateItem) {
-      const d = vEdge(phaseItem, gateItem);
-      if (d) edges.push({ d, fromId: phaseItem.node.id, toId: gateItem.node.id, skipped: !active });
+    const active = activeStageIds.has(stage.id);
+    const nodeItem = addNode(resolve(stage.node), `stage:${stage.id}`, col, mainY, !active);
+    const gateItem = addNode(stage.gate ? resolve(stage.gate) : undefined, `gate:${stage.id}`, col, gateY, !active);
+    if (nodeItem && gateItem) {
+      addEdge('v', { item: nodeItem, id: nodeItem.node.id }, { item: gateItem, id: gateItem.node.id }, !active);
     }
-    let prev: FlowNodeItem | null = gateItem ?? phaseItem;
-    let entry: FlowNodeItem | null = phaseItem ?? gateItem;
-    let exit: FlowNodeItem | null = gateItem ?? phaseItem;
-    allExtraGates
-      .filter((gate) => gate.after === phase)
-      .forEach((gate, extraIndex) => {
-        const extraActive = active && activeExtraGateIds.has(gate.id);
-        const extraItem = addNode(
-          nodeForRole(`gate:${gate.id}`),
-          `gate:${gate.id}`,
-          col,
-          dataY + extraIndex * (CARD_H + FLOW_GAP_Y),
-          !extraActive,
-        );
-        if (!extraItem) return;
-        if (!entry && extraActive) entry = extraItem;
-        if (prev) {
-          const d = vEdge(prev, extraItem);
-          if (d) edges.push({ d, fromId: prev.node.id, toId: extraItem.node.id, skipped: !extraActive });
-        }
-        prev = extraItem;
-        if (extraActive) exit = extraItem;
-      });
-    columns.push({ phase, active, entry, exit });
+    let prev: FlowNodeItem | null = gateItem ?? nodeItem;
+    let entry: FlowNodeItem | null = nodeItem ?? gateItem;
+    let exit: FlowNodeItem | null = gateItem ?? nodeItem;
+    (stage.extraGates ?? []).forEach((gate, extraIndex) => {
+      const extraActive = active && activeGateIds.has(gate.id);
+      const extraItem = addNode(resolve(gate.node), `gate:${gate.id}`, col, extraY(extraIndex), !extraActive);
+      if (!extraItem) return;
+      if (!entry && extraActive) entry = extraItem;
+      if (prev) addEdge('v', { item: prev, id: prev.node.id }, { item: extraItem, id: extraItem.node.id }, !extraActive);
+      prev = extraItem;
+      if (extraActive) exit = extraItem;
+    });
+    columns.push({ active, entry, exit });
   });
 
-  // --- phase column titles (skipped columns are labeled)
-  FLOW_PHASE_ORDER.forEach((phase, index) => {
-    const active = activePhases.has(phase);
+  // --- stage column titles (skipped columns are labeled)
+  flow.stages.forEach((stage, index) => {
+    const active = activeStageIds.has(stage.id);
     items.push({
       kind: 'virtual',
       variant: 'col-title',
-      text: `${flowPhaseLabel(phase)}${active ? '' : ' · 本路线跳过'}`,
+      text: `${stage.label || stage.id}${active ? '' : ' · 本路线跳过'}`,
       x: colX(2 + index),
       y: 6,
       w: CARD_W,
@@ -3111,38 +3811,35 @@ function computeFlowLayout(nodes: BpNode[]): FlowLayout {
     });
   });
 
-  // --- end card (virtual, col 7) + main chain across active columns
+  // --- end card (virtual, last col) + main chain across active columns
+  const endCol = 2 + flow.stages.length;
   const endItem: FlowVirtualItem = {
     kind: 'virtual',
     variant: 'end',
     text: '结束 · 归档',
-    x: colX(2 + FLOW_PHASE_ORDER.length),
+    x: colX(endCol),
     y: mainY,
     w: CARD_W,
     h: CARD_H,
   };
   items.push(endItem);
-  let prevPos: { x: number; y: number; id: string } | null = chainStart
-    ? { x: chainStart.x, y: chainStart.y, id: chainStart.node.id }
-    : null;
+  let prevExit: FlowNodeItem | null = chainStart;
   for (const column of columns) {
     if (!column.active || !column.entry || !column.exit) continue;
-    if (prevPos) {
-      const d = hEdge(prevPos, { x: column.entry.x, y: column.entry.y });
-      if (d) edges.push({ d, fromId: prevPos.id, toId: column.entry.node.id });
-    }
-    prevPos = { x: column.exit.x, y: column.exit.y, id: column.exit.node.id };
+    if (prevExit) addEdge('h', { item: prevExit, id: prevExit.node.id }, { item: column.entry, id: column.entry.node.id });
+    prevExit = column.exit;
   }
-  if (prevPos) {
-    const d = hEdge(prevPos, { x: endItem.x, y: endItem.y });
-    if (d) edges.push({ d, fromId: prevPos.id });
-  }
+  if (prevExit) addEdge('h', { item: prevExit, id: prevExit.node.id }, { pos: { x: endItem.x, y: endItem.y } });
 
-  // --- cross-cutting reviewers: bottom row, not part of the main chain
-  const crossY = dataY + CARD_H + 56;
-  const criticItem = addNode(nodeForRole('review:critic'), 'review:critic', 2, crossY, false);
-  const judgeItem = addNode(nodeForRole('review:judge'), 'review:judge', 3, crossY, false);
-  if (criticItem || judgeItem) {
+  // --- cross-cutting reviews: bottom row, not part of the main chain
+  const lastMainRowY = extraRowCount > 0 ? extraY(extraRowCount - 1) : gateY;
+  const crossY = lastMainRowY + CARD_H + 56;
+  const reviewItems: Array<{ review: FlowReviewDef; item: FlowNodeItem }> = [];
+  (flow.reviews ?? []).forEach((review, index) => {
+    const item = addNode(resolve(review.node), `review:${index}`, 2 + index, crossY, false);
+    if (item) reviewItems.push({ review, item });
+  });
+  if (reviewItems.length > 0) {
     items.push({
       kind: 'virtual',
       variant: 'cross-title',
@@ -3152,28 +3849,21 @@ function computeFlowLayout(nodes: BpNode[]): FlowLayout {
       w: CARD_W,
       h: 16,
     });
-  }
-  if (criticItem) {
-    items.push({
-      kind: 'virtual',
-      variant: 'cross-label',
-      text: '独立评审 · Critic（L1/L2 启用）',
-      x: criticItem.x,
-      y: crossY + CARD_H + 6,
-      w: CARD_W,
-      h: 16,
-    });
-  }
-  if (judgeItem) {
-    items.push({
-      kind: 'virtual',
-      variant: 'cross-label',
-      text: 'L2 独立裁决（L2 启用）',
-      x: judgeItem.x,
-      y: crossY + CARD_H + 6,
-      w: CARD_W,
-      h: 16,
-    });
+    for (const { review, item } of reviewItems) {
+      const label = (review.label ?? '').trim();
+      const hint = (review.hint ?? '').trim();
+      const text = label && hint ? `${label}（${hint}）` : label || hint;
+      if (!text) continue;
+      items.push({
+        kind: 'virtual',
+        variant: 'cross-label',
+        text,
+        x: item.x,
+        y: crossY + CARD_H + 6,
+        w: CARD_W,
+        h: 16,
+      });
+    }
   }
 
   if (items.length === 0) return { items, placed, edges, bounds: emptyBounds };
@@ -3190,6 +3880,36 @@ function computeFlowLayout(nodes: BpNode[]): FlowLayout {
     maxY = Math.max(maxY, item.y + h);
   }
   return { items, placed, edges, bounds: { minX, minY, maxX, maxY } };
+}
+
+/** Flow-view coordinates: in-memory drag offsets win over the auto layout. */
+function flowRenderPositions(layout: FlowLayout): Map<string, { x: number; y: number }> {
+  const positions = new Map<string, { x: number; y: number }>();
+  for (const [id, auto] of layout.placed) {
+    const local = flowLocalPositions.get(id);
+    positions.set(id, local ? { x: local.x, y: local.y } : auto);
+  }
+  return positions;
+}
+
+/** Bezier path for a flow edge using the current render coordinates of both endpoints. */
+function flowEdgePath(edge: FlowEdgeSpec, positions: Map<string, { x: number; y: number }>): string {
+  const from = (edge.fromId ? positions.get(edge.fromId) : null) ?? edge.fromPos;
+  const to = (edge.toId ? positions.get(edge.toId) : null) ?? edge.toPos;
+  if (edge.kind === 'v') {
+    const x1 = from.x + CARD_W / 2;
+    const y1 = from.y + CARD_H;
+    const x2 = to.x + CARD_W / 2;
+    const y2 = to.y;
+    const midY = (y1 + y2) / 2;
+    return `M ${x1} ${y1} C ${x1} ${midY} ${x2} ${midY} ${x2} ${y2}`;
+  }
+  const x1 = from.x + CARD_W;
+  const y1 = from.y + CARD_H / 2;
+  const x2 = to.x;
+  const y2 = to.y + CARD_H / 2;
+  const dx = Math.max(40, Math.abs(x2 - x1));
+  return `M ${x1} ${y1} C ${x1 + dx * 0.5} ${y1} ${x2 - dx * 0.5} ${y2} ${x2} ${y2}`;
 }
 
 function buildFlowVirtual(item: FlowVirtualItem): HTMLElement {
@@ -3213,14 +3933,15 @@ function buildFlowVirtual(item: FlowVirtualItem): HTMLElement {
   return el;
 }
 
-/** Flow edges: role-chain connections (never parentId). */
+/** Flow edges: chain connections (never parentId). Endpoints follow dragged cards. */
 function renderFlowEdges(layout: FlowLayout, nodes: BpNode[]): void {
   const svgNs = 'http://www.w3.org/2000/svg';
   const byId = new Map(nodes.map((node) => [node.id, node]));
+  const positions = renderedPositions;
   const parts: SVGPathElement[] = [];
   for (const edge of layout.edges) {
     const path = document.createElementNS(svgNs, 'path');
-    path.setAttribute('d', edge.d);
+    path.setAttribute('d', flowEdgePath(edge, positions));
     const live =
       (edge.fromId ? byId.get(edge.fromId)?.status === 'running' : false) ||
       (edge.toId ? byId.get(edge.toId)?.status === 'running' : false);
@@ -3235,19 +3956,30 @@ function renderFlowEdges(layout: FlowLayout, nodes: BpNode[]): void {
 
 function renderFlowCanvas(nodes: BpNode[], showProjectBadges: boolean): void {
   const layout = computeFlowLayout(nodes);
-  renderedPositions = new Map(layout.placed);
+  renderedPositions = flowRenderPositions(layout);
   const signature = JSON.stringify([
     'flow',
     flowTaskType,
     showProjectBadges,
     Array.isArray(agents) ? agents.map((agent) => [agent.id, agent.name]) : null,
     nodeSignatureEntries(nodes, renderedPositions),
-    layout.items.map((item) =>
-      item.kind === 'node'
-        ? ['n', item.node.id, item.role, item.skipped, Math.round(item.x), Math.round(item.y)]
-        : ['v', item.variant, item.text, item.skipped === true, Math.round(item.x), Math.round(item.y)],
-    ),
-    layout.edges.map((edge) => [edge.d, edge.skipped === true]),
+    layout.items.map((item) => {
+      if (item.kind === 'node') {
+        const pos = renderedPositions.get(item.node.id) ?? { x: item.x, y: item.y };
+        return ['n', item.node.id, item.role, item.skipped, Math.round(pos.x), Math.round(pos.y)];
+      }
+      return ['v', item.variant, item.text, item.skipped === true, Math.round(item.x), Math.round(item.y)];
+    }),
+    layout.edges.map((edge) => [
+      edge.kind,
+      edge.fromId ?? '',
+      edge.toId ?? '',
+      Math.round(edge.fromPos.x),
+      Math.round(edge.fromPos.y),
+      Math.round(edge.toPos.x),
+      Math.round(edge.toPos.y),
+      edge.skipped === true,
+    ]),
   ]);
   if (signature === nodesSignature) return;
   nodesSignature = signature;
@@ -3267,7 +3999,8 @@ function renderFlowCanvas(nodes: BpNode[], showProjectBadges: boolean): void {
   nodesEl.replaceChildren();
   for (const item of layout.items) {
     if (item.kind === 'node') {
-      const card = buildCard(item.node, item.x, item.y, showProjectBadges);
+      const pos = renderedPositions.get(item.node.id) ?? { x: item.x, y: item.y };
+      const card = buildCard(item.node, pos.x, pos.y, showProjectBadges);
       card.classList.add('bp-flow-card');
       card.dataset.flowRole = item.role;
       card.dataset.flowSkipped = item.skipped ? 'true' : 'false';
@@ -3733,9 +4466,9 @@ function bindCanvasInteractions(): void {
     if (card) {
       // Only the six-dot handle outside the card's top-left starts a drag;
       // presses elsewhere on the card fall through to the click-to-select path.
-      // Flow view positions are view-only: dragging is disabled there.
+      // In the flow view the drag only updates the in-memory `flowLocalPositions`
+      // (view-only offset, never saved as the canvas `position`).
       if (target.closest('.bp-node-drag') && card.dataset.nodeId) {
-        if (flowMode()) return;
         event.preventDefault();
         startNodeDrag(card, card.dataset.nodeId, event);
       }
@@ -3766,7 +4499,8 @@ function bindCanvasInteractions(): void {
       const nx = Math.round(nodeDrag.originX + dx);
       const ny = Math.round(nodeDrag.originY + dy);
       const pos = { x: nx, y: ny };
-      localPositions.set(nodeDrag.id, pos);
+      if (flowMode()) flowLocalPositions.set(nodeDrag.id, pos);
+      else localPositions.set(nodeDrag.id, pos);
       renderedPositions.set(nodeDrag.id, pos);
       nodeDrag.card.style.left = `${nx}px`;
       nodeDrag.card.style.top = `${ny}px`;
@@ -3794,10 +4528,15 @@ function bindCanvasInteractions(): void {
       if (drag.moved) {
         // The click browsers fire after pointerup must not re-select/clear.
         suppressNextCanvasClick = true;
-        const pos = localPositions.get(drag.id);
-        if (pos && currentState) {
-          renderEdges(currentState.nodes, renderedPositions);
-          void saveNodePosition(drag.id, pos);
+        if (flowMode()) {
+          // Flow view drag is local to the view: re-draw edges, never PATCH position.
+          if (currentState) renderEdges(currentState.nodes, renderedPositions);
+        } else {
+          const pos = localPositions.get(drag.id);
+          if (pos && currentState) {
+            renderEdges(currentState.nodes, renderedPositions);
+            void saveNodePosition(drag.id, pos);
+          }
         }
       }
       return;
@@ -3817,7 +4556,6 @@ function bindCanvasInteractions(): void {
 }
 
 function startNodeDrag(card: HTMLElement, id: string, event: PointerEvent): void {
-  if (flowMode()) return;
   const origin = renderedPositions.get(id);
   if (!origin) return;
   nodeDrag = {
