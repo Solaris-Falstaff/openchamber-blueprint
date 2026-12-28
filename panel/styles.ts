@@ -1623,6 +1623,73 @@ select.bp-input { cursor: pointer; }
 
 .bp-receipt-actions .bp-btn { flex: 0 0 auto; }
 
+/* 「答」 receipt as a question card: left accent bar + bubble, full text shown */
+.bp-receipt-item[data-kind="answer"] {
+  border-left: 3px solid color-mix(in srgb, var(--bp-info) 70%, var(--bp-border));
+}
+
+.bp-receipt-question {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bp-info) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--bp-info) 30%, var(--bp-border));
+  font-size: 13px;
+  line-height: 1.5;
+  max-height: none;
+  overflow: visible;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.bp-receipt-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.bp-receipt-quick-btn {
+  padding: 3px 9px;
+  font-size: 12px;
+  line-height: 1.35;
+  border-radius: 999px;
+  color: var(--bp-info);
+  border-color: color-mix(in srgb, var(--bp-info) 45%, var(--bp-border));
+}
+
+.bp-receipt-quick-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--bp-info) 16%, transparent);
+}
+
+/* ------------------------------------------------------- project brief modal */
+
+.bp-modal.bp-brief-modal {
+  width: min(620px, 100%);
+}
+
+.bp-brief-textarea {
+  min-height: 180px;
+  max-height: 48vh;
+  resize: vertical;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.bp-brief-status {
+  font-size: 12px;
+  color: var(--bp-muted);
+  word-break: break-word;
+}
+
+.bp-brief-status[data-kind="ok"] { color: var(--bp-success); }
+.bp-brief-status[data-kind="error"] { color: var(--bp-error); }
+
+.bp-new-brief {
+  min-height: 44px;
+  max-height: 160px;
+  resize: vertical;
+  font-size: 12.5px;
+}
+
 /* ---------------------------------------------------- proposals modal */
 
 .bp-modal.bp-proposals-modal {

@@ -225,6 +225,10 @@ type ApiResult = { status: number; json: any };
 
 const POLL_MS = 1500;
 const LIVE_POLL_MS = 800;
+/** Max characters accepted by the project brief (`PUT /project-memory`). */
+const BRIEF_MAX = 20000;
+/** Quick-reply phrases for a 「答」 receipt card: fill the reply box, never send directly. */
+const RECEIPT_QUICK_REPLIES = ['可以，继续', '先别做', '收到'];
 const CARD_W = 240;
 const CARD_H = 110;
 const COL_STEP = 280; // 240 card + 40 gap
@@ -400,6 +404,16 @@ let agentsLoading = false;
 let agentsError: string | null = null;
 let detailAgentSig = '';
 
+// Project brief (`.blueprint/项目记忆.md`): top-bar 「项目 brief」 modal.
+let briefBusy = false;
+let briefDirectory = '';
+/**
+ * Unsaved brief draft (null = clean). The 1.5s tick never rebuilds this modal,
+ * and an in-flight GET /project-memory never overwrites the textarea once
+ * `briefDraft` is non-null, so typing is never wiped.
+ */
+let briefDraft: string | null = null;
+
 // Settings (`GET/PATCH /settings`): default agent/model + prompt templates.
 let settings: BpSettings | null = null;
 /** In-flight GET /settings, shared so concurrent callers await the same request. */
@@ -523,6 +537,17 @@ let sErrorEl!: HTMLDivElement;
 
 // Create-modal prompt template picker.
 let templateSelect!: HTMLSelectElement;
+/** Optional project brief field of the create modal (written only when the directory has no memory yet). */
+let newBriefInput!: HTMLTextAreaElement;
+
+// Project brief modal (top-bar 「项目 brief」 button).
+let briefBtn!: HTMLButtonElement;
+let briefModalEl!: HTMLDivElement;
+let briefDirSelect!: HTMLSelectElement;
+let briefInput!: HTMLTextAreaElement;
+let briefStatusEl!: HTMLDivElement;
+let briefSaveBtn!: HTMLButtonElement;
+let briefCloseBtn!: HTMLButtonElement;
 
 // ---------------------------------------------------------------------------
 // Tiny DOM helpers
@@ -597,7 +622,7 @@ function boot(): void {
   });
 }
 
-async function call(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult> {
+async function call(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult> {
   const result = await host.serviceRequest({
     method,
     path,
@@ -654,6 +679,9 @@ function buildShell(): void {
   projectSelect.setAttribute('aria-label', '按项目筛选画布');
   projectSelect.title = '按项目筛选画布节点';
   newBtn = button('+ 新建独立节点', 'bp-btn bp-btn-primary');
+  briefBtn = button('项目 brief', 'bp-btn');
+  briefBtn.title = '编辑项目的目标、成果和规则（写入 .blueprint/项目记忆.md，节点开场会自动带上）';
+  briefBtn.setAttribute('aria-label', '项目 brief');
   startAllBtn = button('全部启动', 'bp-btn');
   stopAllBtn = button('全部停止', 'bp-btn');
   trashBtn = button('回收站 (0)', 'bp-btn');
@@ -671,7 +699,7 @@ function buildShell(): void {
   liveDot.dataset.status = 'idle';
   liveCountEl = span('bp-live-count', '0');
   liveEl.append(liveDot, span('bp-live-label', 'LIVE'), liveCountEl);
-  actions.append(projectSelect, newBtn, startAllBtn, stopAllBtn, proposalsBtn, trashBtn, inboxBtn, settingsBtn, liveEl);
+  actions.append(projectSelect, newBtn, briefBtn, startAllBtn, stopAllBtn, proposalsBtn, trashBtn, inboxBtn, settingsBtn, liveEl);
   top.append(brand, actions);
 
   bannerEl = div('bp-banner');
@@ -875,6 +903,13 @@ function buildShell(): void {
   dirSelect.setAttribute('aria-label', '项目目录');
   dirSelect.title = '节点所属的项目目录（OpenCode 会话将在此目录打开）';
 
+  newBriefInput = document.createElement('textarea');
+  newBriefInput.className = 'bp-textarea bp-new-brief';
+  newBriefInput.rows = 2;
+  newBriefInput.maxLength = BRIEF_MAX;
+  newBriefInput.placeholder = '可选：项目的目标、要交付的成果和规则。仅当所选目录还没有项目记忆时写入，已有内容不会被覆盖。';
+  newBriefInput.setAttribute('aria-label', '项目目标 / 规则（brief，可选）');
+
   parentSelect = document.createElement('select');
   parentSelect.className = 'bp-input';
 
@@ -909,6 +944,7 @@ function buildShell(): void {
     labeledField('模板', templateSelect),
     labeledField('任务描述', promptInput),
     labeledField('项目目录', dirSelect),
+    labeledField('项目目标 / 规则（brief，可选）', newBriefInput),
     labeledField('父节点', parentSelect),
     labeledField('节点类型', agentSelect),
     labeledField('模型', modelSelect),
@@ -1044,7 +1080,43 @@ function buildShell(): void {
   );
   settingsModalEl.append(settingsModal);
 
-  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl);
+  // --- project brief modal ('.blueprint/项目记忆.md' editor)
+  briefModalEl = div('bp-modal-backdrop');
+  briefModalEl.hidden = true;
+  const briefModal = div('bp-modal bp-brief-modal');
+  briefModal.setAttribute('role', 'dialog');
+  briefModal.setAttribute('aria-modal', 'true');
+  const briefHead = div('bp-trash-head');
+  briefHead.append(div('bp-modal-title', '项目 brief（项目记忆）'));
+  briefCloseBtn = button('×', 'bp-icon-btn');
+  briefCloseBtn.title = '关闭项目 brief';
+  briefCloseBtn.setAttribute('aria-label', '关闭项目 brief');
+  briefHead.append(briefCloseBtn);
+  briefDirSelect = document.createElement('select');
+  briefDirSelect.className = 'bp-input';
+  briefDirSelect.setAttribute('aria-label', '选择项目');
+  briefInput = document.createElement('textarea');
+  briefInput.className = 'bp-textarea bp-brief-textarea';
+  briefInput.rows = 10;
+  briefInput.maxLength = BRIEF_MAX;
+  briefInput.placeholder = '写这个项目的目标、要交付的成果、必须遵守的规则…\n每个节点第一次启动的【开场】会自动带上这份内容。';
+  briefInput.setAttribute('aria-label', '项目 brief 内容');
+  briefStatusEl = div('bp-brief-status');
+  briefStatusEl.hidden = true;
+  const briefActions = div('bp-modal-actions');
+  briefSaveBtn = button('保存', 'bp-btn bp-btn-primary');
+  briefActions.append(briefSaveBtn);
+  briefModal.append(
+    briefHead,
+    labeledField('项目', briefDirSelect),
+    div('bp-delete-confirm-hint', '每个节点第一次启动的【开场】会自动带上这份目标、成果和规则；内容保存在所选目录的 .blueprint/项目记忆.md。'),
+    labeledField('项目 brief 内容', briefInput),
+    briefStatusEl,
+    briefActions,
+  );
+  briefModalEl.append(briefModal);
+
+  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl, proposalsModalEl, settingsModalEl, briefModalEl);
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
@@ -1225,6 +1297,18 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
   settingsModalEl.addEventListener('mousedown', (event) => {
     if (event.target === settingsModalEl) closeSettings();
   });
+  // --- project brief modal
+  briefBtn.addEventListener('click', () => void openBrief());
+  briefCloseBtn.addEventListener('click', closeBrief);
+  briefSaveBtn.addEventListener('click', () => void saveBrief());
+  briefDirSelect.addEventListener('change', () => void selectBriefDirectory(briefDirSelect.value));
+  briefInput.addEventListener('input', () => {
+    briefDraft = briefInput.value;
+    setBriefStatus(null);
+  });
+  briefModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === briefModalEl) closeBrief();
+  });
   titleInput.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -1253,6 +1337,9 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape' && !settingsModalEl.hidden) {
       event.preventDefault();
       closeSettings();
+    } else if (event.key === 'Escape' && !briefModalEl.hidden) {
+      event.preventDefault();
+      closeBrief();
     }
   });
 }
@@ -3824,6 +3911,7 @@ function buildReceiptItem(receipt: BpReceipt): HTMLElement {
   title.title = label;
   head.append(tag, title);
   const text = div('bp-receipt-text', receipt.text || '（没有文本）');
+  if (receipt.kind === 'answer') text.classList.add('bp-receipt-question');
   text.title = receipt.text || '';
   row.append(head, text);
   const busy = pending.has(`receipt:${receipt.id}`);
@@ -3854,9 +3942,30 @@ function buildReceiptItem(receipt: BpReceipt): HTMLElement {
         submit();
       }
     });
+    // Quick replies only fill the input (and the draft map) — never send; the
+    // user can edit then press 回复. Stored in receiptDrafts so a tick rebuild
+    // keeps the filled text.
+    const quickRow = div('bp-receipt-quick');
+    for (const phrase of RECEIPT_QUICK_REPLIES) {
+      const quick = button(phrase, 'bp-btn bp-sm bp-receipt-quick-btn');
+      quick.title = `把「${phrase}」填入回复框，可修改后再点「回复」`;
+      quick.addEventListener('click', () => {
+        input.value = phrase;
+        receiptDrafts.set(receipt.id, phrase);
+        input.focus();
+        const end = input.value.length;
+        try {
+          input.setSelectionRange(end, end);
+        } catch {
+          /* ignore */
+        }
+        sync();
+      });
+      quickRow.append(quick);
+    }
     sync();
     actions.append(input, replyBtn);
-    row.append(actions);
+    row.append(quickRow, actions);
   } else {
     const actions = div('bp-receipt-actions');
     const ackBtn = button('知道了', 'bp-btn bp-sm');
@@ -4654,6 +4763,170 @@ async function saveSettings(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// Project brief ('.blueprint/项目记忆.md'): top-bar modal + create-modal field
+// ---------------------------------------------------------------------------
+
+/** Directories offered by the brief modal: known projects + node directories + host/current directory. */
+function briefProjectDirs(): string[] {
+  const dirs: string[] = [];
+  for (const project of Array.isArray(projects) ? projects : []) {
+    if (project.directory && !dirs.includes(project.directory)) dirs.push(project.directory);
+  }
+  for (const node of currentState?.nodes ?? []) {
+    const dir = node.directory ?? DEFAULT_DIR_FALLBACK;
+    if (dir && !dirs.includes(dir)) dirs.push(dir);
+  }
+  const current = directory || DEFAULT_DIR_FALLBACK;
+  if (!dirs.includes(current)) dirs.push(current);
+  if (projectFilter && !dirs.includes(projectFilter)) dirs.push(projectFilter);
+  return dirs;
+}
+
+function populateBriefDirs(): void {
+  const dirs = briefProjectDirs();
+  briefDirSelect.replaceChildren();
+  for (const dir of dirs) {
+    const option = document.createElement('option');
+    option.value = dir;
+    option.textContent = `${directoryBasename(dir)} — ${dir}`;
+    option.title = dir;
+    briefDirSelect.append(option);
+  }
+  const wanted = defaultModalDir(dirs);
+  briefDirSelect.value = wanted;
+  if (briefDirSelect.value !== wanted) briefDirSelect.value = dirs[0] ?? '';
+  briefDirectory = briefDirSelect.value;
+}
+
+function setBriefStatus(text: string | null, kind: 'ok' | 'error' = 'ok'): void {
+  if (!briefStatusEl) return;
+  briefStatusEl.hidden = !text;
+  briefStatusEl.textContent = text ?? '';
+  if (text) briefStatusEl.dataset.kind = kind;
+  else delete briefStatusEl.dataset.kind;
+}
+
+function setBriefBusy(busy: boolean): void {
+  briefBusy = busy;
+  briefDirSelect.disabled = busy;
+  briefInput.disabled = busy;
+  briefSaveBtn.disabled = busy;
+  briefCloseBtn.disabled = busy;
+  briefSaveBtn.textContent = busy ? '保存中…' : '保存';
+}
+
+/**
+ * Loads `<dir>/.blueprint/项目记忆.md` into the textarea. Clears the draft and
+ * the textarea first; if the user starts typing while the GET is in flight
+ * (`briefDraft !== null`) the response never overwrites their text.
+ */
+async function loadBriefContent(dir: string): Promise<void> {
+  briefDirectory = dir;
+  briefDraft = null;
+  briefInput.value = '';
+  setBriefStatus(null);
+  let res: ApiResult;
+  try {
+    res = await call('GET', `/project-memory?directory=${encodeURIComponent(dir)}`);
+  } catch (error) {
+    if (briefDirectory === dir) setBriefStatus(`读取失败：${describeError(error)}`, 'error');
+    return;
+  }
+  if (briefModalEl.hidden || briefDirectory !== dir || briefDraft !== null) return;
+  if (res.status >= 200 && res.status < 300 && res.json && typeof res.json.content === 'string') {
+    briefInput.value = res.json.content as string;
+    if (res.json.exists !== true) {
+      setBriefStatus('该项目还没有项目记忆；写好内容后点「保存」即可创建。', 'ok');
+    }
+  } else {
+    setBriefStatus(`读取失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
+  }
+}
+
+async function openBrief(): Promise<void> {
+  if (briefModalEl.hidden === false) return;
+  briefModalEl.hidden = false;
+  briefDirectory = '';
+  populateBriefDirs();
+  setBriefBusy(true);
+  await loadBriefContent(briefDirSelect.value);
+  if (!briefModalEl.hidden) {
+    setBriefBusy(false);
+    window.setTimeout(() => briefInput.focus(), 0);
+  }
+  void loadProjects(true);
+}
+
+async function selectBriefDirectory(dir: string): Promise<void> {
+  if (!dir || dir === briefDirectory || briefBusy) return;
+  setBriefBusy(true);
+  try {
+    await loadBriefContent(dir);
+  } finally {
+    if (!briefModalEl.hidden) setBriefBusy(false);
+  }
+}
+
+async function saveBrief(): Promise<void> {
+  if (briefBusy) return;
+  const dir = briefDirSelect.value || briefDirectory;
+  if (!dir) {
+    setBriefStatus('没有可保存的项目目录', 'error');
+    return;
+  }
+  const content = briefInput.value;
+  setBriefBusy(true);
+  setBriefStatus(null);
+  try {
+    const res = await call('PUT', '/project-memory', { directory: dir, content });
+    if (res.status >= 200 && res.status < 300 && res.json?.ok === true) {
+      briefDraft = null;
+      briefDirectory = dir;
+      setBriefStatus('已保存（节点下次开场会自动带上）', 'ok');
+    } else {
+      setBriefStatus(`保存失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
+    }
+  } catch (error) {
+    setBriefStatus(`保存失败：${describeError(error)}`, 'error');
+  } finally {
+    setBriefBusy(false);
+  }
+}
+
+function closeBrief(): void {
+  if (briefBusy) return;
+  briefModalEl.hidden = true;
+  briefDraft = null;
+}
+
+/**
+ * Create-modal brief: written to `dir` only when that directory has no project
+ * memory yet (missing or blank). Existing content is never overwritten; the
+ * node is already created either way, so failures only show a notice.
+ */
+async function writeBriefAfterCreate(dir: string, brief: string): Promise<void> {
+  try {
+    const check = await call('GET', `/project-memory?directory=${encodeURIComponent(dir)}`);
+    if (check.status < 200 || check.status >= 300 || !check.json || typeof check.json.content !== 'string') {
+      showNotice(`节点已创建；项目 brief 读取失败：${errText((check.json ?? {}) as ErrBody, check.status)}`, 'warn', 6000);
+      return;
+    }
+    if (check.json.exists === true && String(check.json.content).trim() !== '') {
+      showNotice('节点已创建；该项目已有项目记忆，brief 未覆盖（可在「项目 brief」里编辑）', 'warn', 6000);
+      return;
+    }
+    const put = await call('PUT', '/project-memory', { directory: dir, content: brief });
+    if (put.status >= 200 && put.status < 300 && put.json?.ok === true) {
+      showNotice('节点已创建，项目 brief 已写入', 'ok', 4000);
+    } else {
+      showNotice(`节点已创建；项目 brief 写入失败：${errText((put.json ?? {}) as ErrBody, put.status)}`, 'warn', 6000);
+    }
+  } catch (error) {
+    showNotice(`节点已创建；项目 brief 写入失败：${describeError(error)}`, 'warn', 6000);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Create-node modal
 // ---------------------------------------------------------------------------
 
@@ -4687,6 +4960,7 @@ function openModal(): void {
   resetModalError();
   titleInput.value = '';
   promptInput.value = '';
+  newBriefInput.value = '';
   modalTitleEl.textContent = '新建节点';
   populateModalDirs();
   populateParentSelect();
@@ -4770,6 +5044,7 @@ async function submitModal(): Promise<void> {
     if (chosenModel) payload.model = chosenModel;
     const res = await call('POST', '/nodes', payload);
     const nodeId = res.json && res.json.node && typeof res.json.node.id === 'string' ? (res.json.node.id as string) : null;
+    const brief = newBriefInput.value.trim();
     if (res.status >= 200 && res.status < 300 && nodeId) {
       closeModal();
       // Show the new node right away, then select it; the next tick reconciles.
@@ -4781,6 +5056,7 @@ async function submitModal(): Promise<void> {
       applyState({ nodes, liveCount: currentState?.liveCount ?? 0 });
       selectNode(nodeId);
       void tick();
+      if (brief) void writeBriefAfterCreate(String(payload.directory ?? ''), brief);
     } else {
       showModalError(`创建失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
     }

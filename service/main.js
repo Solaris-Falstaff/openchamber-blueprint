@@ -841,15 +841,119 @@ function readNodeFile(directory, number) {
   } catch {}
   return "";
 }
+function projectMemoryFile(directory) {
+  return path.join(path.resolve(directory || DEFAULT_DIRECTORY), ".blueprint", "项目记忆.md");
+}
 function readProjectMemory(directory) {
   try {
-    const file = path.join(directory, ".blueprint", "项目记忆.md");
+    const file = projectMemoryFile(directory);
     const stat = fs.statSync(file);
     const content = fs.readFileSync(file, "utf8").trim();
     return content ? { content, at: stat.mtimeMs } : null;
   } catch {
     return null;
   }
+}
+var PROJECT_MEMORY_MAX = 20000;
+function localTimeString(ms = Date.now()) {
+  const d = new Date(ms);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+async function appendDecisionRecord(directory, entryLines) {
+  try {
+    const dir = path.resolve(directory || DEFAULT_DIRECTORY);
+    const file = path.join(dir, ".blueprint", "决策记录.md");
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    let head = "";
+    let gap = "";
+    try {
+      const stat = await fs.promises.stat(file);
+      if (stat.size === 0) {
+        head = `# 决策记录
+
+`;
+      } else {
+        const existing = await fs.promises.readFile(file, "utf8");
+        if (existing && !existing.endsWith(`
+
+`))
+          gap = existing.endsWith(`
+`) ? `
+` : `
+
+`;
+      }
+    } catch {
+      head = `# 决策记录
+
+`;
+    }
+    const title = String(entryLines[0] ?? "");
+    const lines = [`## ${localTimeString()} ${title}`];
+    for (const line of entryLines.slice(1)) {
+      lines.push(`- ${String(line).replace(/\r?\n/g, `
+  `)}`);
+    }
+    const block = `${lines.join(`
+`)}
+
+`;
+    await fs.promises.appendFile(file, `${head}${gap}${block}`, "utf8");
+  } catch (error) {
+    console.warn(`[blueprint] 决策记录写入失败 (${directory}): ${messageOf(error)}`);
+  }
+}
+function readDecisionLog(directory) {
+  try {
+    const file = path.join(path.resolve(directory || DEFAULT_DIRECTORY), ".blueprint", "决策记录.md");
+    return fs.readFileSync(file, "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+var DECISION_LOG_PROMPT_MAX = 4000;
+function decisionLogForPrompt(text) {
+  const chars = Array.from(text);
+  if (chars.length <= DECISION_LOG_PROMPT_MAX)
+    return text;
+  return `（记录较长，仅保留末尾约 ${DECISION_LOG_PROMPT_MAX} 字）
+${chars.slice(-DECISION_LOG_PROMPT_MAX).join("")}`;
+}
+async function handleGetProjectMemory(res, url) {
+  const dirRaw = (url.searchParams.get("directory") ?? "").trim();
+  const directory = dirRaw || DEFAULT_DIRECTORY;
+  try {
+    const content = await fs.promises.readFile(projectMemoryFile(directory), "utf8");
+    sendJson(res, 200, { ok: true, directory, content, exists: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") {
+      sendJson(res, 200, { ok: true, directory, content: "", exists: false });
+      return;
+    }
+    throw new HttpError(500, "project-memory-unreadable", `读取项目记忆失败: ${messageOf(error)}`);
+  }
+}
+async function handlePutProjectMemory(req, res) {
+  const body = await readJsonBody(req);
+  const dirRaw = (textField(body, "directory") ?? "").trim();
+  const directory = dirRaw || DEFAULT_DIRECTORY;
+  const content = body.content;
+  if (typeof content !== "string") {
+    throw new HttpError(400, "invalid-content", "content 必须是字符串");
+  }
+  const length = Array.from(content).length;
+  if (length > PROJECT_MEMORY_MAX) {
+    throw new HttpError(400, "content-too-long", `项目记忆不超过 ${PROJECT_MEMORY_MAX} 个字，收到 ${length} 个字`);
+  }
+  try {
+    const file = projectMemoryFile(directory);
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(file, content, "utf8");
+  } catch (error) {
+    throw new HttpError(500, "project-memory-write-failed", `写入项目记忆失败: ${messageOf(error)}`);
+  }
+  sendJson(res, 200, { ok: true, directory });
 }
 function formatMemoryTime(ms) {
   const d = new Date(ms);
@@ -909,8 +1013,13 @@ ${positionOf(store, node)}`,
 
 【分工表】
 ${table}` : "";
+  const decisionLog = readDecisionLog(directory);
+  const decisionBlock = decisionLog ? `
+
+【决策记录】
+${decisionLogForPrompt(decisionLog)}` : "";
   return `【开场】
-${body}${tableBlock}`;
+${body}${decisionBlock}${tableBlock}`;
 }
 function buildRelationChangedText(store, node) {
   const position = positionOf(store, node);
@@ -1498,6 +1607,21 @@ async function handleProposalConfirm(res, id) {
     if (trashed)
       dirs.add(nodeDirectory(trashed));
   }
+  const decisionLines = [];
+  const parentSuffix = (nodeId) => {
+    const node = nodeId ? store.nodes.find((candidate) => candidate.id === nodeId) : undefined;
+    const parent = node && node.parentId ? store.nodes.find((candidate) => candidate.id === node.parentId) : undefined;
+    return parent ? `（接在 N${parent.number ?? 0}「${parent.title}」后面）` : "";
+  };
+  for (const item of createdSummary)
+    decisionLines.push(`新建 N${item.number}「${item.title}」${parentSuffix(item.nodeId)}`);
+  for (const item of updatedSummary)
+    decisionLines.push(`修改 N${item.number}「${item.title}」${parentSuffix(item.nodeId)}`);
+  for (const item of deletedSummary)
+    decisionLines.push(`删除 N${item.number}「${item.title}」`);
+  if (decisionLines.length === 0)
+    decisionLines.push("（无节点变更）");
+  await appendDecisionRecord(directory, [`方案 ${proposalLabel(proposal)} 已确认`, ...decisionLines]);
   for (const dir of dirs)
     await refreshDivisionTable(dir);
   sendJson(res, 200, {
@@ -1508,7 +1632,7 @@ async function handleProposalConfirm(res, id) {
     deleted: deletedSummary
   });
 }
-function handleProposalReject(res, id) {
+async function handleProposalReject(res, id) {
   const store = loadStore();
   const proposal = store.proposals.find((item) => item.id === id);
   if (!proposal)
@@ -1520,6 +1644,13 @@ function handleProposalReject(res, id) {
   proposal.status = "rejected";
   proposal.decidedAt = Date.now();
   saveStore(store);
+  const kindText = { new: "新建", edit: "修改", delete: "删除" };
+  const itemLines = (proposal.items ?? []).map((item) => {
+    const num = item.nodeNumber !== undefined ? ` N${item.nodeNumber}` : "";
+    const name = item.name ? `「${item.name}」` : "";
+    return `${kindText[item.kind] ?? item.kind}${num}${name}（key=${item.key}）`;
+  });
+  await appendDecisionRecord(proposal.directory, [`方案 ${proposalLabel(proposal)} 已拒绝`, ...itemLines.length ? itemLines : ["（无方案项）"]]);
   sendJson(res, 200, { ok: true, proposal: publicProposal(store, proposal) });
 }
 function handleProposalGet(res, id) {
@@ -1879,6 +2010,11 @@ async function handleReceiptReply(req, res, nodeId) {
   const question = pending[pending.length - 1].text ?? "";
   settleReceipts(store, node.id, "answered", text);
   saveStore(store);
+  await appendDecisionRecord(nodeDirectory(node), [
+    `回复 N${node.number ?? 0}「${node.title}」的问题`,
+    `问：${question || "（空）"}`,
+    `回：${text}`
+  ]);
   const bodyText = fillTemplate(RECEIPT_REPLY_BODY, { 问: question, 回: text });
   const message = `【用户回了】
 ${bodyText}`;
@@ -3358,6 +3494,17 @@ async function route(req, res) {
     handleProjects(res, url);
     return;
   }
+  if (pathname === "/project-memory") {
+    if (method === "GET") {
+      await handleGetProjectMemory(res, url);
+      return;
+    }
+    if (method === "PUT") {
+      await handlePutProjectMemory(req, res);
+      return;
+    }
+    return sendError(res, 405, "method-not-allowed", `${method} /project-memory`);
+  }
   if (pathname === "/settings") {
     if (method === "GET") {
       handleGetSettings(res);
@@ -3408,7 +3555,7 @@ async function route(req, res) {
       await handleProposalConfirm(res, proposalId);
       return;
     }
-    handleProposalReject(res, proposalId);
+    await handleProposalReject(res, proposalId);
     return;
   }
   if (pathname === "/receipts") {

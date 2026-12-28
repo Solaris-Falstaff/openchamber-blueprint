@@ -3695,6 +3695,143 @@ async function runStandalone() {
       }
     });
 
+    await runCase('14h', 'project brief: GET/PUT /project-memory round-trip, size limit 400, opening embeds 项目记忆 content', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'memDir');
+      fs.mkdirSync(dir, { recursive: true });
+
+      const empty = await invoke('GET', `/project-memory?directory=${encodeURIComponent(dir)}`);
+      expectStatus(empty, 200, 'GET /project-memory (missing)');
+      expect(empty.json?.ok === true && empty.json?.exists === false && empty.json?.content === '', `missing memory=${preview(empty)}`);
+      expect(empty.json?.directory === dir, `directory echo=${empty.json?.directory}`);
+
+      const text = '项目目标：做一个回归测试用的示例。\n规则：先回复 pong。';
+      const put = await invoke('PUT', '/project-memory', { json: { directory: dir, content: text } });
+      expectStatus(put, 200, 'PUT /project-memory');
+      expect(put.json?.ok === true, `put body=${preview(put)}`);
+      const file = path.join(dir, '.blueprint', '项目记忆.md');
+      expect(fs.existsSync(file), `项目记忆.md missing: ${file}`);
+      expect(fs.readFileSync(file, 'utf8') === text, 'project memory file content mismatch');
+
+      const round = await invoke('GET', `/project-memory?directory=${encodeURIComponent(dir)}`);
+      expectStatus(round, 200, 'GET /project-memory (written)');
+      expect(round.json?.exists === true && round.json?.content === text, `round trip=${preview(round)}`);
+
+      const tooLong = await invoke('PUT', '/project-memory', { json: { directory: dir, content: '字'.repeat(20001) } });
+      expectStatus(tooLong, 400, 'PUT /project-memory over limit');
+      const unchanged = await invoke('GET', `/project-memory?directory=${encodeURIComponent(dir)}`);
+      expect(unchanged.json?.content === text, 'over-limit PUT must not change the saved memory');
+
+      const bad = await invoke('PUT', '/project-memory', { json: { directory: dir } });
+      expectStatus(bad, 400, 'PUT /project-memory without content');
+
+      // New node in this directory: its first-start opening embeds 【项目记忆】.
+      const node = await createInDir('reg-记忆节点', dir, '任务：回复 pong');
+      const before = fakeOc.counters.prompts.length;
+      const start = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+      expectStatus(start, 200, 'start node with project memory');
+      const prompt = fakeOc.counters.prompts.slice(before).find((p) => p.sessionId === node.sessionId)?.text ?? '';
+      expect(
+        prompt.includes('这个项目到现在的样子') &&
+          prompt.includes('项目目标：做一个回归测试用的示例。') &&
+          prompt.includes('规则：先回复 pong。'),
+        `opening memory=${truncate(prompt, 700)}`,
+      );
+      await removeNodePermanently(node);
+      return 'missing -> {exists:false,content:""}; PUT wrote .blueprint/项目记忆.md; GET round-trips; 20001 chars -> 400 unchanged; opening carries the 项目记忆 content';
+    });
+
+    await runCase('14i', 'decision log: confirm/reject/receipts-reply append to .blueprint/决策记录.md without overwriting; opening injects 【决策记录】', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'decisionDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const logFile = path.join(dir, '.blueprint', '决策记录.md');
+      const parent = await createInDir('reg-决策父', dir);
+      const target = await createInDir('reg-决策子', dir);
+      expect(parent.number === 1 && target.number === 2, `numbers parent=${parent.number} target=${target.number}`);
+      const beforePropose = (await invoke('GET', '/proposals?all=1')).json?.proposals ?? [];
+      const maxProposalNum = beforePropose.reduce((max, p) => Math.max(max, p.number ?? 0), 0);
+
+      // 1) Confirm proposal -> record with 方案 F<号> 已确认 + created node numbers/names/parent.
+      const p1 = await invoke('POST', '/tools/propose-nodes', {
+        json: {
+          sessionId: parent.sessionId,
+          nodes: [
+            { key: 'a', name: '新甲', type: 'explorer', description: '甲' },
+            { key: 'b', name: '新乙', type: 'build', description: '乙', after: 'a' },
+          ],
+        },
+      });
+      expectStatus(p1, 200, 'propose for decision log');
+      const label1 = p1.json?.proposal?.label;
+      expect(label1 === `F${maxProposalNum + 1}`, `proposal label expected F${maxProposalNum + 1}, got ${label1}`);
+      const aNum = (p1.json?.proposal?.items ?? []).find((i) => i.key === 'a')?.nodeNumber;
+      const bNum = (p1.json?.proposal?.items ?? []).find((i) => i.key === 'b')?.nodeNumber;
+      const confirm = await invoke('POST', `/proposals/${encodeURIComponent(p1.json.proposal.id)}/confirm`);
+      expectStatus(confirm, 200, 'confirm for decision log');
+      expect(fs.existsSync(logFile), `决策记录.md missing after confirm: ${logFile}`);
+      let logText = fs.readFileSync(logFile, 'utf8');
+      expect(logText.includes(`方案 ${label1} 已确认`), `confirm record missing label ${label1}: ${truncate(logText, 600)}`);
+      expect(logText.includes(`N${aNum}「新甲」`), `confirm record missing created a (N${aNum}): ${truncate(logText, 600)}`);
+      expect(logText.includes(`N${bNum}「新乙」（接在 N${aNum}「新甲」后面）`), `confirm record missing created b/parent: ${truncate(logText, 600)}`);
+
+      // 2) Reject proposal -> record 已拒绝 + key/name/number; earlier content preserved.
+      fs.appendFileSync(logFile, '手工旧记录-keep\n', 'utf8');
+      const p2 = await invoke('POST', '/tools/propose-nodes', {
+        json: { sessionId: parent.sessionId, nodes: [{ key: 'x', name: '不要了', type: 'explorer', description: '不做了' }] },
+      });
+      expectStatus(p2, 200, 'propose for reject log');
+      const label2 = p2.json.proposal.label;
+      const xNum = (p2.json.proposal.items ?? []).find((i) => i.key === 'x')?.nodeNumber;
+      const reject = await invoke('POST', `/proposals/${encodeURIComponent(p2.json.proposal.id)}/reject`);
+      expectStatus(reject, 200, 'reject for decision log');
+      logText = fs.readFileSync(logFile, 'utf8');
+      expect(logText.includes('手工旧记录-keep') && logText.includes(`方案 ${label1} 已确认`), `append lost earlier content: ${truncate(logText, 800)}`);
+      expect(logText.includes(`方案 ${label2} 已拒绝`), `reject record missing label ${label2}: ${truncate(logText, 800)}`);
+      expect(logText.includes(`N${xNum}「不要了」`) && logText.includes('key=x'), `reject summary missing key/name/number: ${truncate(logText, 800)}`);
+
+      // 3) Receipts reply -> record 回复 N<号>「节点名」的问题 + question + reply text.
+      fakePush(target.sessionId, '第一段近况。\n\n要开始收尾吗？');
+      await waitFor('answer receipt for decision log', async () => {
+        const r = await invoke('GET', '/receipts');
+        return (r.json?.receipts ?? []).some((x) => x.nodeId === target.id && x.kind === 'answer' && x.text === '要开始收尾吗？');
+      });
+      const reply = await invoke('POST', `/nodes/${encodeURIComponent(target.id)}/receipts/reply`, { json: { text: '可以，开始收尾' } });
+      expectStatus(reply, 200, 'receipt reply for decision log');
+      logText = fs.readFileSync(logFile, 'utf8');
+      expect(
+        logText.includes('回复 N2「reg-决策子」的问题') && logText.includes('问：要开始收尾吗？') && logText.includes('回：可以，开始收尾'),
+        `receipt reply record missing: ${truncate(logText, 1000)}`,
+      );
+      expect(
+        logText.includes('手工旧记录-keep') && logText.includes(`方案 ${label1} 已确认`) && logText.includes(`方案 ${label2} 已拒绝`),
+        `receipt reply append lost earlier records: ${truncate(logText, 1000)}`,
+      );
+
+      // 4) Opening of a node in the same directory injects 【决策记录】 with the earlier entries.
+      const beforeStart = fakeOc.counters.prompts.length;
+      const start = await invoke('POST', `/nodes/${encodeURIComponent(parent.id)}/start`);
+      expectStatus(start, 200, 'start parent for decision injection');
+      const opening = fakeOc.counters.prompts.slice(beforeStart).find((p) => p.sessionId === parent.sessionId)?.text ?? '';
+      expect(opening.startsWith('【开场】\n'), `opening should start with 【开场】: ${truncate(opening, 120)}`);
+      expect(opening.includes('【决策记录】'), `opening missing 【决策记录】: ${truncate(opening, 900)}`);
+      expect(
+        opening.includes(`方案 ${label1} 已确认`) &&
+          opening.includes(`方案 ${label2} 已拒绝`) &&
+          opening.includes('回复 N2「reg-决策子」的问题') &&
+          opening.includes('回：可以，开始收尾'),
+        `opening decision log content missing: ${truncate(opening, 1400)}`,
+      );
+      expect(opening.includes('【分工表】'), 'opening should still carry 【分工表】');
+      expect(opening.indexOf('【决策记录】') < opening.indexOf('【分工表】'), '【决策记录】 should come before 【分工表】');
+
+      // Cleanup
+      for (const c of confirm.json?.created ?? []) await removeNodePermanently({ id: c.nodeId });
+      await removeNodePermanently(target);
+      await removeNodePermanently(parent);
+      return `confirm ${label1} recorded created N${aNum}/N${bNum} with parent; reject ${label2} recorded key/name/number; receipts/reply recorded question+reply; append kept earlier text; opening carries 【决策记录】+ entries before 【分工表】`;
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();
