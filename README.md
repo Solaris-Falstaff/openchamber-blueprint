@@ -30,7 +30,7 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
 
 ## 使用
 
-- 顶栏：`+ 新建独立节点`、`全部启动`、`全部停止`、`LIVE N`（正在运行的节点数）。出错或服务不可用时下方出现错误条。
+- 顶栏：`+ 新建独立节点`、`全部启动`、`全部停止`、`回收站 (N)`、`收件箱 (N)`（N 为所有节点待处理项总数 = `/state.inboxCount`，点开列出全部节点的权限请求与表单，答复后即时移除，空时显示「收件箱是空的」）、`LIVE N`（正在运行的节点数）。出错或服务不可用时下方出现错误条。
 - 画布：节点卡片按父节点分层自动布局（`depth*160` 向下，同层 `x` 递增 `280`，卡片 `240x110`），父子之间画正交折线。卡片显示名称、状态点（运行中=绿色脉冲 / 空闲=灰 / 未知=黄 / 出错=红）、一行任务描述、`运行`/`停止`。
 - 点击卡片（非按钮区域）打开左侧详情栏：节点信息、消息列表（user 右对齐、assistant 左对齐、tool 显示 `[tool] name`）、底部输入框 + `发送`（Ctrl+Enter 也可发送）、`运行`/`停止`/`删除节点`（删除需再点一次确认；只从画布移除，不删 OpenCode 会话）。
 - 新建节点弹层：名称、任务描述、父节点（"无（独立节点）"或已有节点）、节点类型（OpenCode agent，默认 `build`，选项来自 `/agents`）、模型/思考强度。新节点会在 OpenCode 里建一个同名会话，目录取当前项目目录。详情栏的模型区下方显示「当前类型」并可随时切换（`POST /nodes/:id/agent`）。
@@ -47,7 +47,8 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
 | 方法与路径 | Body | 返回 |
 |---|---|---|
 | `GET /health` | | `200 {}` |
-| `GET /state` | | `200 { nodes: [{id,title,prompt,parentId,sessionId,createdAt,status,model,agent}], liveCount }`（`model` 为 `{providerID,id,variant?}` 或 `null`=默认模型；`agent` 为 OpenCode agent id，未设置/旧数据为 `build`）；OpenCode 不可用时 `502/503 { error, detail, nodes(全部 unknown), liveCount: 0 }` |
+| `GET /state` | | `200 { nodes: [{id,title,prompt,parentId,sessionId,createdAt,status,model,agent}], liveCount, inboxCount }`（`model` 为 `{providerID,id,variant?}` 或 `null`=默认模型；`agent` 为 OpenCode agent id，未设置/旧数据为 `build`；`inboxCount` 为所有可见节点待处理项（permission/form）总数 = 各节点 `pendingCount` 之和）；OpenCode 不可用时 `502/503 { error, detail, nodes(全部 unknown), liveCount: 0, inboxCount }` |
+| `GET /inbox` | | `200 { items: [{nodeId, nodeTitle, sessionId, kind: "permission"\|"form", id, action?, resources?, message?, form?, ...}] }`：把所有有会话的可见节点（不含回收站）的待办聚合在一起；permission 条目带 `action`/`resources`/`message` 等，form 条目带 `title`/`form`（`Form.Info` 原样）；答复仍走 `POST /nodes/:id/reply`，答复成功或收到对应事件后条目立即从 `/inbox` 消失 |
 | `GET /models` | 可带 `?directory=<abs>`（缺省为服务进程家目录） | `200 { models: [{providerID,id,name,variants:[{id}]}] }`，代理 OpenCode `GET /api/model`（精简，30s 缓存）；OpenCode 不可用 `502/503 { error, detail }` |
 | `GET /agents` | 可带 `?directory=<abs>`（缺省同 `/models`） | `200 { agents: [{id,name}] }`，代理 OpenCode `GET /api/agent`（精简，30s 缓存），过滤内部 agent（`compaction`、`title`、`summary`、`openchamber-private-review`）；OpenCode 不可用 `502/503 { error, detail }` |
 | `POST /nodes` | `{title, prompt, parentId?, directory?, model?: {providerID,id,variant?}, agent?}` | `201 { node }`（先校验 model 与 agent 再调 OpenCode `POST /api/session` 建会话；未传 model 用默认；未传/空 agent 用 `build`；非法模型 `400 invalid-model`，非法档位 `400 invalid-variant`，非法 agent `400 invalid-agent`） |

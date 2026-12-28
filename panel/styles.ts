@@ -1212,6 +1212,69 @@ select.bp-input { cursor: pointer; }
   gap: 8px;
 }
 
+/* -------------------------------------------------------------------- inbox */
+
+.bp-modal.bp-inbox-modal {
+  width: min(560px, 100%);
+}
+
+.bp-inbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bp-inbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 72px;
+  max-height: 56vh;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.bp-inbox-empty {
+  color: var(--bp-muted);
+  font-size: 12.5px;
+  text-align: center;
+  padding: 22px 6px;
+  border: 1px dashed var(--bp-border);
+  border-radius: 10px;
+}
+
+.bp-inbox-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--bp-border);
+  background: var(--bp-elevated);
+}
+
+.bp-inbox-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bp-inbox-item-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 700;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bp-inbox-item .bp-pending-card {
+  background: var(--bp-panel);
+}
+
 /* --------------------------------------------------------------- narrow UX */
 
 @media (max-width: 640px) {

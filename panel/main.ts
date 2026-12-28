@@ -48,7 +48,7 @@ type BpNode = {
   error?: string | null;
 };
 
-type BpState = { nodes: BpNode[]; liveCount: number; trashCount?: number };
+type BpState = { nodes: BpNode[]; liveCount: number; trashCount?: number; inboxCount?: number };
 
 type BpTrashItem = {
   id: string;
@@ -120,6 +120,9 @@ type PendingForm = {
 };
 
 type PendingItem = PendingPermission | PendingForm;
+
+/** One aggregated entry from the service's `GET /inbox`: a pending item plus the node that owns its session. */
+type InboxEntry = { nodeId: string; nodeTitle: string } & PendingItem;
 
 type LiveTool = { name: string; state: string; detail?: string; time?: number };
 
@@ -213,8 +216,18 @@ let trashBusy = false;
 let pendingItems: PendingItem[] = [];
 let pendingItemsNodeId: string | null = null;
 let pendingSignature = '';
-/** Unsaved form input values, keyed by form id then field key, kept across re-renders. */
+/**
+ * Unsaved form input values, keyed by `${nodeId}::${formId}` then field key,
+ * kept across re-renders. The node id in the key lets the detail panel and the
+ * inbox modal share the same form without overwriting each other's drafts.
+ */
 const formDrafts = new Map<string, Record<string, unknown>>();
+
+// Inbox overlay (top-bar button + modal): every visible node's pendings, aggregated.
+let inboxCount = 0;
+let inboxItems: InboxEntry[] = [];
+let inboxSignature = '';
+let inboxLoading = false;
 
 // Model catalogue (`GET /models`), shared by the create modal and the detail panel.
 let models: BpModelOption[] | null = null;
@@ -305,6 +318,11 @@ let trashListEl!: HTMLDivElement;
 let trashDeleteSessionEl!: HTMLInputElement;
 let trashEmptyBtn!: HTMLButtonElement;
 let trashCloseBtn!: HTMLButtonElement;
+let inboxBtn!: HTMLButtonElement;
+let inboxModalEl!: HTMLDivElement;
+let inboxListEl!: HTMLDivElement;
+let inboxCloseBtn!: HTMLButtonElement;
+let inboxErrorEl!: HTMLDivElement;
 
 // ---------------------------------------------------------------------------
 // Tiny DOM helpers
@@ -433,13 +451,15 @@ function buildShell(): void {
   stopAllBtn = button('全部停止', 'bp-btn');
   trashBtn = button('回收站 (0)', 'bp-btn');
   trashBtn.title = '打开回收站';
+  inboxBtn = button('收件箱 (0)', 'bp-btn');
+  inboxBtn.title = '打开收件箱（所有节点的待处理项）';
   liveEl = span('bp-live');
   liveEl.dataset.live = 'false';
   liveDot = span('bp-dot');
   liveDot.dataset.status = 'idle';
   liveCountEl = span('bp-live-count', '0');
   liveEl.append(liveDot, span('bp-live-label', 'LIVE'), liveCountEl);
-  actions.append(newBtn, startAllBtn, stopAllBtn, trashBtn, liveEl);
+  actions.append(newBtn, startAllBtn, stopAllBtn, trashBtn, inboxBtn, liveEl);
   top.append(brand, actions);
 
   bannerEl = div('bp-banner');
@@ -680,7 +700,25 @@ function buildShell(): void {
   trashModal.append(trashHead, trashListEl, trashFoot);
   trashModalEl.append(trashModal);
 
-  shellEl.append(top, bannerEl, body, modalEl, trashModalEl);
+  // --- inbox modal (aggregated pendings across all visible nodes)
+  inboxModalEl = div('bp-modal-backdrop');
+  inboxModalEl.hidden = true;
+  const inboxModal = div('bp-modal bp-inbox-modal');
+  inboxModal.setAttribute('role', 'dialog');
+  inboxModal.setAttribute('aria-modal', 'true');
+  const inboxHead = div('bp-inbox-head');
+  inboxHead.append(div('bp-modal-title', '收件箱'));
+  inboxCloseBtn = button('×', 'bp-icon-btn');
+  inboxCloseBtn.title = '关闭收件箱';
+  inboxCloseBtn.setAttribute('aria-label', '关闭收件箱');
+  inboxHead.append(inboxCloseBtn);
+  inboxErrorEl = div('bp-modal-error');
+  inboxErrorEl.hidden = true;
+  inboxListEl = div('bp-inbox-list');
+  inboxModal.append(inboxHead, inboxErrorEl, inboxListEl);
+  inboxModalEl.append(inboxModal);
+
+  shellEl.append(top, bannerEl, body, modalEl, trashModalEl, inboxModalEl);
   root.replaceChildren(shellEl);
 
   bindEvents(emptyNew);
@@ -731,6 +769,11 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
   trashEmptyBtn.addEventListener('click', () => void emptyTrash());
   trashModalEl.addEventListener('mousedown', (event) => {
     if (event.target === trashModalEl) closeTrash();
+  });
+  inboxBtn.addEventListener('click', openInbox);
+  inboxCloseBtn.addEventListener('click', closeInbox);
+  inboxModalEl.addEventListener('mousedown', (event) => {
+    if (event.target === inboxModalEl) closeInbox();
   });
   sendBtn.addEventListener('click', () => void sendMessage());
   inputEl.addEventListener('keydown', (event) => {
@@ -805,6 +848,9 @@ function bindEvents(emptyNew: HTMLButtonElement): void {
     } else if (event.key === 'Escape' && !trashModalEl.hidden) {
       event.preventDefault();
       closeTrash();
+    } else if (event.key === 'Escape' && !inboxModalEl.hidden) {
+      event.preventDefault();
+      closeInbox();
     }
   });
 }
@@ -882,6 +928,8 @@ async function tick(): Promise<void> {
       if (selNode && (selNode.pendingCount ?? 0) > 0) await refreshPending(selectedId);
       else clearPendingItems();
     }
+    // Inbox refresh only while the modal is open; the badge count comes from /state above.
+    if (!inboxModalEl.hidden) void loadInbox();
   } finally {
     ticking = false;
   }
@@ -900,6 +948,10 @@ function applyState(state: BpState): void {
   if (typeof state.trashCount === 'number') {
     trashCount = state.trashCount;
     updateTrashButton();
+  }
+  if (typeof state.inboxCount === 'number') {
+    inboxCount = state.inboxCount;
+    updateInboxButton();
   }
 
   if (selectedId && !state.nodes.some((node) => node.id === selectedId)) {
@@ -1639,7 +1691,10 @@ function resetPendingView(): void {
   pendingItems = [];
   pendingItemsNodeId = null;
   pendingSignature = '';
-  formDrafts.clear();
+  // formDrafts is keyed by `${nodeId}::${formId}` and shared with the inbox
+  // modal, so it is NOT cleared here: clearing it would wipe drafts the user is
+  // typing in the inbox (and vice versa). Drafts are dropped per key when their
+  // form is answered (see submitReply).
   if (pendingEl) {
     pendingEl.replaceChildren();
     pendingEl.hidden = true;
@@ -1677,12 +1732,18 @@ function renderPending(): void {
   pendingEl.hidden = pendingItems.length === 0;
   if (pendingItems.length === 0) return;
   pendingEl.append(div('bp-pending-title', `待处理（${pendingItems.length}）`));
+  const nodeId = pendingItemsNodeId;
   for (const item of pendingItems) {
-    pendingEl.append(item.kind === 'permission' ? buildPermissionCard(item) : buildFormCard(item));
+    pendingEl.append(item.kind === 'permission' ? buildPermissionCard(item, nodeId) : buildFormCard(item, nodeId));
   }
 }
 
-function buildPermissionCard(item: PendingPermission): HTMLElement {
+/** Draft key shared by the detail panel and the inbox modal: node id + form id. */
+function formDraftKey(nodeId: string | null, formId: string): string {
+  return `${nodeId ?? ''}::${formId}`;
+}
+
+function buildPermissionCard(item: PendingPermission, nodeId: string | null): HTMLElement {
   const card = div('bp-pending-card');
   card.dataset.pendingKind = 'permission';
   card.dataset.pendingId = item.id;
@@ -1703,11 +1764,11 @@ function buildPermissionCard(item: PendingPermission): HTMLElement {
   const actions = div('bp-pending-actions');
   // Decision values follow OpenAPI `Permission.Reply` enum: once | always | reject.
   const approve = button('批准 (once)', 'bp-btn bp-btn-primary bp-sm');
-  approve.addEventListener('click', () => void submitReply(item, { decision: 'once' }));
+  approve.addEventListener('click', () => void submitReply(item, { decision: 'once' }, { nodeId }));
   const always = button('总是允许 (always)', 'bp-btn bp-sm');
-  always.addEventListener('click', () => void submitReply(item, { decision: 'always' }));
+  always.addEventListener('click', () => void submitReply(item, { decision: 'always' }, { nodeId }));
   const reject = button('拒绝 (reject)', 'bp-btn bp-btn-danger bp-sm');
-  reject.addEventListener('click', () => void submitReply(item, { decision: 'reject' }));
+  reject.addEventListener('click', () => void submitReply(item, { decision: 'reject' }, { nodeId }));
   actions.append(approve, always, reject);
   card.append(actions);
   return card;
@@ -1756,7 +1817,7 @@ function readInputValue(
   return input.value;
 }
 
-function buildFormControl(formId: string, field: FormField, draft: Record<string, unknown>, controls: FormControl[]): FormControl | null {
+function buildFormControl(draftKey: string, field: FormField, draft: Record<string, unknown>, controls: FormControl[]): FormControl | null {
   const wrap = div('bp-form-field');
   wrap.dataset.fieldKey = field.key;
   const labelText = field.title || field.key;
@@ -1869,9 +1930,9 @@ function buildFormControl(formId: string, field: FormField, draft: Record<string
   };
   const changed = () => {
     // Remember the draft so a pending-list refresh does not wipe typed input.
-    const bucket = formDrafts.get(formId) ?? {};
+    const bucket = formDrafts.get(draftKey) ?? {};
     bucket[field.key] = entry.read();
-    formDrafts.set(formId, bucket);
+    formDrafts.set(draftKey, bucket);
     const values: Record<string, unknown> = {};
     for (const item of controls) values[item.field.key] = item.read();
     values[field.key] = entry.read();
@@ -1926,7 +1987,7 @@ function collectFormAnswer(controls: FormControl[]): { answer: Record<string, un
   return { answer };
 }
 
-function buildFormCard(item: PendingForm): HTMLElement {
+function buildFormCard(item: PendingForm, nodeId: string | null): HTMLElement {
   const form: FormInfo = item.form ?? { id: item.id, title: item.title ?? '', fields: [] };
   const title = form.title || item.title || item.id;
   const card = div('bp-pending-card');
@@ -1937,13 +1998,14 @@ function buildFormCard(item: PendingForm): HTMLElement {
   head.append(span('bp-pending-kind', '表单'), span('bp-pending-action', title));
   card.append(head);
 
-  const draft = formDrafts.get(item.id) ?? {};
+  const draftKey = formDraftKey(nodeId, item.id);
+  const draft = formDrafts.get(draftKey) ?? {};
   const controls: FormControl[] = [];
   const fieldsEl = div('bp-form-fields');
   const formFields = Array.isArray(form.fields) ? form.fields : [];
   for (const field of formFields) {
     if (!field || typeof field.key !== 'string' || field.hidden) continue;
-    const entry = buildFormControl(item.id, field, draft, controls);
+    const entry = buildFormControl(draftKey, field, draft, controls);
     if (entry) fieldsEl.append(entry.wrap);
   }
   if (controls.length === 0) fieldsEl.append(div('bp-form-desc', '这个表单没有可填写的字段，可直接提交。'));
@@ -1956,39 +2018,42 @@ function buildFormCard(item: PendingForm): HTMLElement {
   submit.addEventListener('click', () => {
     const collected = collectFormAnswer(controls);
     if (collected.error) {
-      showNotice(`表单「${title}」：${collected.error}`, 'error');
+      const message = `表单「${title}」：${collected.error}`;
+      if (nodeId && !inboxModalEl.hidden) setInboxError(message);
+      else showNotice(message, 'error');
       return;
     }
-    void submitReply(item, { body: { answer: collected.answer } });
+    void submitReply(item, { body: { answer: collected.answer } }, { nodeId });
   });
   const cancel = button('取消表单', 'bp-btn bp-sm');
-  cancel.addEventListener('click', () => void submitReply(item, { cancel: true }));
+  cancel.addEventListener('click', () => void submitReply(item, { cancel: true }, { nodeId }));
   actions.append(submit, cancel);
   card.append(actions);
   return card;
 }
 
-function findPendingCard(kind: string, id: string): HTMLElement | null {
-  for (const card of pendingEl.querySelectorAll<HTMLElement>('.bp-pending-card')) {
-    if (card.dataset.pendingKind === kind && card.dataset.pendingId === id) return card;
-  }
-  return null;
-}
-
 function setPendingCardBusy(kind: string, id: string, busy: boolean): void {
-  const card = findPendingCard(kind, id);
-  if (!card) return;
-  for (const element of card.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>('button, input, select')) {
-    element.disabled = busy;
+  // The same card may render in both the detail panel and the inbox modal.
+  for (const container of [pendingEl, inboxListEl]) {
+    if (!container) continue;
+    for (const card of container.querySelectorAll<HTMLElement>('.bp-pending-card')) {
+      if (card.dataset.pendingKind !== kind || card.dataset.pendingId !== id) continue;
+      for (const element of card.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>('button, input, select')) {
+        element.disabled = busy;
+      }
+      card.classList.toggle('bp-pending-busy', busy);
+    }
   }
-  card.classList.toggle('bp-pending-busy', busy);
 }
 
 async function submitReply(
   item: PendingItem,
   extra: { decision?: string; body?: unknown; cancel?: boolean; message?: string },
+  opts: { nodeId?: string | null; inbox?: boolean } = {},
 ): Promise<void> {
-  const nodeId = selectedId;
+  // The inbox passes the entry's node id explicitly; the detail panel replies
+  // for the selected node.
+  const nodeId = opts.nodeId !== undefined ? opts.nodeId : selectedId;
   if (!nodeId) return;
   const key = `reply:${item.kind}:${item.id}`;
   if (pending.has(key)) return;
@@ -2001,17 +2066,26 @@ async function submitReply(
       // Remove the item locally right away; the next /state refresh confirms it.
       if (selectedId === nodeId) {
         pendingItems = pendingItems.filter((it) => !(it.kind === item.kind && it.id === item.id));
-        formDrafts.delete(item.id);
         renderPending();
         const node = currentState?.nodes.find((n) => n.id === nodeId);
         if (node) updateDetail();
       }
+      if (!inboxModalEl.hidden) {
+        inboxItems = inboxItems.filter((it) => !(it.nodeId === nodeId && it.kind === item.kind && it.id === item.id));
+        renderInbox();
+        setInboxError(null);
+      }
+      formDrafts.delete(formDraftKey(nodeId, item.id));
       void tick();
     } else {
-      showNotice(`提交失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
+      const message = `提交失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+      if (!inboxModalEl.hidden) setInboxError(message);
+      else showNotice(message, 'error');
     }
   } catch (error) {
-    showNotice(`提交失败：${describeError(error)}`, 'error');
+    const message = `提交失败：${describeError(error)}`;
+    if (!inboxModalEl.hidden) setInboxError(message);
+    else showNotice(message, 'error');
   } finally {
     pending.delete(key);
     setPendingCardBusy(item.kind, item.id, false);
@@ -2593,6 +2667,94 @@ async function emptyTrash(): Promise<void> {
     trashBusy = false;
     renderTrash();
   }
+}
+
+// ---------------------------------------------------------------------------
+// Inbox (GET /inbox, aggregated pendings across visible nodes)
+// ---------------------------------------------------------------------------
+
+function updateInboxButton(): void {
+  if (!inboxBtn) return;
+  inboxBtn.textContent = `收件箱 (${inboxCount})`;
+  inboxBtn.title = '打开收件箱（所有节点的待处理项）';
+}
+
+function setInboxError(text: string | null): void {
+  if (!inboxErrorEl) return;
+  inboxErrorEl.textContent = text ?? '';
+  inboxErrorEl.hidden = !text;
+}
+
+function openInbox(): void {
+  setInboxError(null);
+  inboxModalEl.hidden = false;
+  renderInbox();
+  void loadInbox();
+}
+
+function closeInbox(): void {
+  inboxModalEl.hidden = true;
+  setInboxError(null);
+}
+
+async function loadInbox(): Promise<void> {
+  if (inboxLoading) return;
+  inboxLoading = true;
+  try {
+    let res: ApiResult;
+    try {
+      res = await call('GET', '/inbox');
+    } catch (error) {
+      const message = `读取收件箱失败：${describeError(error)}`;
+      if (!inboxModalEl.hidden) setInboxError(message);
+      else showNotice(message, 'error');
+      return;
+    }
+    if (!(res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.items))) {
+      const message = `读取收件箱失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+      if (!inboxModalEl.hidden) setInboxError(message);
+      else showNotice(message, 'error');
+      return;
+    }
+    inboxItems = res.json.items as InboxEntry[];
+    renderInbox();
+  } finally {
+    inboxLoading = false;
+  }
+}
+
+/**
+ * Renders the inbox list. The signature check keeps a refresh from rebuilding
+ * the DOM while nothing changed, so form input the user is typing is never
+ * interrupted (drafts would be restored, but focus would jump away).
+ */
+function renderInbox(): void {
+  if (!inboxListEl) return;
+  const signature = JSON.stringify(inboxItems);
+  if (signature === inboxSignature) return;
+  inboxSignature = signature;
+  inboxListEl.replaceChildren();
+  if (inboxItems.length === 0) {
+    inboxListEl.append(div('bp-inbox-empty', '收件箱是空的'));
+    return;
+  }
+  for (const entry of inboxItems) inboxListEl.append(buildInboxEntry(entry));
+}
+
+function buildInboxEntry(entry: InboxEntry): HTMLElement {
+  const row = div('bp-inbox-item');
+  row.dataset.inboxNodeId = entry.nodeId;
+  const head = div('bp-inbox-item-head');
+  const title = span('bp-inbox-item-title', entry.nodeTitle || entry.nodeId);
+  title.title = entry.nodeTitle || entry.nodeId;
+  head.append(title);
+  row.append(head);
+  row.append(
+    entry.kind === 'permission'
+      ? buildPermissionCard(entry, entry.nodeId)
+      : buildFormCard(entry, entry.nodeId),
+  );
+  return row;
 }
 
 // ---------------------------------------------------------------------------

@@ -1524,6 +1524,7 @@ async function handleState(res: http.ServerResponse): Promise<void> {
       nodes,
       liveCount: nodes.filter((node) => node.status === 'running').length,
       trashCount: store.trash.length,
+      inboxCount: inboxCountOf(store),
     });
   } catch (error) {
     if (error instanceof OcError) {
@@ -1534,6 +1535,7 @@ async function handleState(res: http.ServerResponse): Promise<void> {
         nodes: store.nodes.map((node) => publicNode(node, 'unknown')),
         liveCount: 0,
         trashCount: store.trash.length,
+        inboxCount: inboxCountOf(store),
       });
       return;
     }
@@ -1926,6 +1928,44 @@ function handleNodePending(res: http.ServerResponse, id: string): void {
   sendJson(res, 200, { pending: pendingFor(node.sessionId).map(publicPending) });
 }
 
+/**
+ * GET /inbox — every pending item (permission/form) across all sessions that a
+ * visible node references, aggregated. Items are keyed by the node that owns
+ * the session (`nodeId`/`nodeTitle`), so the panel can answer from one place.
+ * Trashed nodes are not part of `store.nodes`, so their pendings never appear;
+ * a reply still goes through POST /nodes/:id/reply.
+ */
+function handleInbox(res: http.ServerResponse): void {
+  const store = loadStore();
+  const items: Array<Record<string, unknown>> = [];
+  for (const node of store.nodes) {
+    for (const item of pendingFor(node.sessionId)) {
+      const base = { nodeId: node.id, nodeTitle: node.title, sessionId: node.sessionId, kind: item.kind, id: item.id };
+      if (item.kind === 'permission') {
+        items.push({
+          ...base,
+          action: item.action,
+          resources: item.resources,
+          ...(item.save !== undefined ? { save: item.save } : {}),
+          ...(item.metadata !== undefined ? { metadata: item.metadata } : {}),
+          ...(item.source !== undefined ? { source: item.source } : {}),
+          ...(item.message !== undefined ? { message: item.message } : {}),
+        });
+      } else {
+        items.push({ ...base, title: item.title, form: item.form });
+      }
+    }
+  }
+  sendJson(res, 200, { items });
+}
+
+/** Total pendings across visible nodes = the panel's inbox badge count. */
+function inboxCountOf(store: StoreFile): number {
+  let count = 0;
+  for (const node of store.nodes) count += pendingFor(node.sessionId).length;
+  return count;
+}
+
 function handleNodeLive(res: http.ServerResponse, id: string): void {
   const store = loadStore();
   const node = findNode(store, id);
@@ -2117,6 +2157,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
   if (pathname === '/trash') {
     if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /trash`);
     handleTrashList(res);
+    return;
+  }
+
+  if (pathname === '/inbox') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /inbox`);
+    handleInbox(res);
     return;
   }
 

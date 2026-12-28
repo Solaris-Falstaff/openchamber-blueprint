@@ -2160,6 +2160,154 @@ async function runStandalone() {
       return 'title/prompt updated in response + /state; blank title=400(title-required) unchanged; unknown=404';
     });
 
+    await runCase('12in', 'inbox: GET /inbox aggregates permissions+forms across nodes; /state.inboxCount tracks; replies/events/trash remove entries', async () => {
+      await waitSseClient();
+      const nodeA = await createTempNode('reg-收件箱-甲');
+      const nodeB = await createTempNode('reg-收件箱-乙');
+      const sidA = nodeA.sessionId;
+      const sidB = nodeB.sessionId;
+      try {
+        const push = (type, data) =>
+          fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+        const formOf = (id, sid, title) => ({
+          id,
+          sessionID: sid,
+          title,
+          fields: [{ key: 'ok', type: 'boolean', title: '确认' }],
+        });
+        const waitInboxLength = (len, label) =>
+          waitFor(label, async () => {
+            const r = await invoke('GET', '/inbox');
+            expectStatus(r, 200, 'GET /inbox');
+            const items = r.json?.items;
+            return Array.isArray(items) && items.length === len ? items : null;
+          });
+
+        // 2 sessions x (permission.asked + form.created) -> 4 inbox entries
+        push('permission.asked', { id: 'per_in_A', sessionID: sidA, action: 'bash', resources: ['echo A'], message: '允许 A 执行 bash' });
+        push('form.created', { form: formOf('frm_in_A', sidA, '表单 A') });
+        push('permission.asked', { id: 'per_in_B', sessionID: sidB, action: 'edit', resources: ['src/b.ts'] });
+        push('form.created', { form: formOf('frm_in_B', sidB, '表单 B') });
+        const items4 = await waitInboxLength(4, 'inbox reaches 4 entries');
+        const entryOf = (list, nodeId, kind, pendingId) =>
+          list.find((it) => it.nodeId === nodeId && it.kind === kind && it.id === pendingId);
+        const permA = entryOf(items4, nodeA.id, 'permission', 'per_in_A');
+        expect(
+          permA &&
+            permA.nodeTitle === 'reg-收件箱-甲' &&
+            permA.sessionId === sidA &&
+            permA.action === 'bash' &&
+            Array.isArray(permA.resources) &&
+            permA.resources[0] === 'echo A' &&
+            permA.message === '允许 A 执行 bash',
+          `inbox permission entry A=${truncate(JSON.stringify(permA))}`,
+        );
+        const formB = entryOf(items4, nodeB.id, 'form', 'frm_in_B');
+        expect(
+          formB &&
+            formB.nodeTitle === 'reg-收件箱-乙' &&
+            formB.sessionId === sidB &&
+            formB.form &&
+            formB.form.title === '表单 B' &&
+            formB.form.sessionID === sidB &&
+            Array.isArray(formB.form.fields),
+          `inbox form entry B=${truncate(JSON.stringify(formB))}`,
+        );
+        expect(
+          items4.filter((it) => it.nodeId === nodeA.id).length === 2 && items4.filter((it) => it.nodeId === nodeB.id).length === 2,
+          `inbox entries per node A=${items4.filter((it) => it.nodeId === nodeA.id).length} B=${items4.filter((it) => it.nodeId === nodeB.id).length}`,
+        );
+
+        const st4 = await invoke('GET', '/state');
+        expectStatus(st4, 200, 'GET /state with 4 pendings');
+        expect(st4.json?.inboxCount === 4, `state.inboxCount expected 4, got ${st4.json?.inboxCount}`);
+        const sumPending = (st4.json?.nodes ?? []).reduce((sum, n) => sum + (n.pendingCount ?? 0), 0);
+        expect(sumPending === st4.json?.inboxCount, `sum(pendingCount)=${sumPending} differs from inboxCount=${st4.json?.inboxCount}`);
+
+        // reply a permission (node B): leaves /inbox, inboxCount 4 -> 3
+        const repPerm = await invoke('POST', `/nodes/${encodeURIComponent(nodeB.id)}/reply`, {
+          json: { kind: 'permission', id: 'per_in_B', decision: 'once' },
+        });
+        expectStatus(repPerm, 200, 'reply permission from inbox');
+        const items3 = await waitInboxLength(3, 'inbox drops the answered permission');
+        expect(!items3.some((it) => it.kind === 'permission' && it.id === 'per_in_B'), 'answered permission still in /inbox');
+        const st3 = await invoke('GET', '/state');
+        expect(st3.json?.inboxCount === 3, `state.inboxCount expected 3 after permission reply, got ${st3.json?.inboxCount}`);
+
+        // reply a form (node A): leaves /inbox, inboxCount 3 -> 2
+        const repForm = await invoke('POST', `/nodes/${encodeURIComponent(nodeA.id)}/reply`, {
+          json: { kind: 'form', id: 'frm_in_A', body: { answer: { ok: true } } },
+        });
+        expectStatus(repForm, 200, 'reply form from inbox');
+        const items2 = await waitInboxLength(2, 'inbox drops the answered form');
+        expect(!items2.some((it) => it.kind === 'form' && it.id === 'frm_in_A'), 'answered form still in /inbox');
+        const st2 = await invoke('GET', '/state');
+        expect(st2.json?.inboxCount === 2, `state.inboxCount expected 2 after form reply, got ${st2.json?.inboxCount}`);
+
+        // permission.replied event removes its entry (2 -> 3 -> 2)
+        push('permission.asked', { id: 'per_in_A2', sessionID: sidA, action: 'webfetch', resources: ['https://example.com'] });
+        await waitInboxLength(3, 'inbox +1 after permission.asked');
+        push('permission.replied', { sessionID: sidA, requestID: 'per_in_A2', reply: 'once' });
+        const items2b = await waitInboxLength(2, 'inbox drops the entry on permission.replied');
+        expect(!items2b.some((it) => it.id === 'per_in_A2'), 'per_in_A2 still in /inbox after permission.replied');
+        const st2b = await invoke('GET', '/state');
+        expect(st2b.json?.inboxCount === 2, `state.inboxCount expected 2 after permission.replied, got ${st2b.json?.inboxCount}`);
+
+        // form.cancelled event removes its entry (2 -> 3 -> 2)
+        push('form.created', { form: formOf('frm_in_B2', sidB, '表单 B2') });
+        await waitInboxLength(3, 'inbox +1 after form.created');
+        push('form.cancelled', { id: 'frm_in_B2', sessionID: sidB });
+        const items2c = await waitInboxLength(2, 'inbox drops the entry on form.cancelled');
+        expect(!items2c.some((it) => it.id === 'frm_in_B2'), 'frm_in_B2 still in /inbox after form.cancelled');
+        const st2c = await invoke('GET', '/state');
+        expect(st2c.json?.inboxCount === 2, `state.inboxCount expected 2 after form.cancelled, got ${st2c.json?.inboxCount}`);
+
+        // trashing node A removes its pendings from /inbox (A has per_in_A + per_in_A3; B keeps frm_in_B)
+        push('permission.asked', { id: 'per_in_A3', sessionID: sidA, action: 'bash', resources: ['ls'] });
+        await waitInboxLength(3, 'inbox +1 before trashing node A');
+        const del = await invoke('DELETE', `/nodes/${encodeURIComponent(nodeA.id)}`);
+        expectStatus(del, 200, 'DELETE node A into trash');
+        const markA = created.find((c) => c.id === nodeA.id);
+        if (markA) markA.deleted = true;
+        const itemsLeft = await waitInboxLength(1, 'trashed node A pendings leave /inbox');
+        expect(
+          !itemsLeft.some((it) => it.nodeId === nodeA.id),
+          `trashed node A still in /inbox: ${truncate(JSON.stringify(itemsLeft))}`,
+        );
+        expect(itemsLeft.length === 1 && itemsLeft[0].nodeId === nodeB.id && itemsLeft[0].id === 'frm_in_B', `leftover inbox=${truncate(JSON.stringify(itemsLeft))}`);
+        const stAfterTrash = await invoke('GET', '/state');
+        expect(stAfterTrash.json?.inboxCount === 1, `state.inboxCount expected 1 after trashing node A, got ${stAfterTrash.json?.inboxCount}`);
+        const trashA = await invoke('GET', '/trash');
+        expectStatus(trashA, 200, 'GET /trash after trashing node A');
+        expect((trashA.json?.items ?? []).some((t) => t.id === nodeA.id), 'node A missing from /trash after soft delete');
+
+        // delete node B too -> inbox becomes empty and stays consistent
+        const delB = await invoke('DELETE', `/nodes/${encodeURIComponent(nodeB.id)}`);
+        expectStatus(delB, 200, 'DELETE node B into trash');
+        const markB = created.find((c) => c.id === nodeB.id);
+        if (markB) markB.deleted = true;
+        const items0 = await waitInboxLength(0, 'inbox is empty once both nodes are trashed');
+        expect(items0.length === 0, `inbox not empty: ${truncate(JSON.stringify(items0))}`);
+        const st0 = await invoke('GET', '/state');
+        expectStatus(st0, 200, 'GET /state with empty inbox');
+        expect(st0.json?.inboxCount === 0, `state.inboxCount expected 0, got ${st0.json?.inboxCount}`);
+
+        // purge both trashed nodes to leave the store clean like other cases
+        for (const n of [nodeA, nodeB]) {
+          const purge = await invoke('DELETE', `/trash/${encodeURIComponent(n.id)}`);
+          expectStatus(purge, 200, `purge ${n.id}`);
+          fakeOc.sessions.delete(n.sessionId);
+        }
+        return `4 entries (2 nodes x permission+form) with nodeId/nodeTitle/kind/id/action/form; inboxCount 4 -> 3 -> 2 via replies; events sync; trash drops node pendings 2 -> 1 -> 0`;
+      } finally {
+        for (const n of [nodeB, nodeA]) {
+          const entry = created.find((c) => c.id === n.id);
+          if (!entry || entry.deleted) continue;
+          await deleteTempNode(n);
+        }
+      }
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();
