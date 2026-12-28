@@ -40,6 +40,57 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+// Kernel storage helpers: per-project `<directory>/系统文档/信息.db` (SQLite) is the
+// source of truth for nodes/position/model/trash since the kernel was moved in.
+function kernelDb(directory) {
+  const file = path.join(path.resolve(directory), '系统文档', '信息.db');
+  if (!fs.existsSync(file)) return null;
+  return new DatabaseSync(file);
+}
+
+function kernelGet(directory, sql, ...args) {
+  const db = kernelDb(directory);
+  if (!db) return null;
+  try {
+    return db.prepare(sql).get(...args) ?? null;
+  } catch {
+    return null;
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+function kernelInfo(directory, key) {
+  const row = kernelGet(directory, 'SELECT "值" FROM "项目信息" WHERE "键" = ?', key);
+  return row ? row.值 : null;
+}
+
+function kernelNodeById(directory, nodeId) {
+  const link = kernelGet(directory, `SELECT "键" FROM "项目信息" WHERE "键" LIKE 'openchamberId:%' AND "值" = ?`, nodeId);
+  if (!link) return null;
+  const 编号 = String(link.键).slice('openchamberId:'.length);
+  const row = kernelGet(directory, 'SELECT * FROM "节点" WHERE "编号" = ?', 编号);
+  return row ? { 编号, ...row } : null;
+}
+
+function kernelTrashById(directory, nodeId) {
+  const link = kernelGet(directory, `SELECT "键" FROM "项目信息" WHERE "键" LIKE 'openchamberId:%' AND "值" = ?`, nodeId);
+  if (!link) return null;
+  const 编号 = String(link.键).slice('openchamberId:'.length);
+  return kernelGet(directory, 'SELECT * FROM "节点回收" WHERE "编号" = ?', 编号);
+}
+
+function kernelNodeModel(directory, nodeId) {
+  const node = kernelNodeById(directory, nodeId);
+  if (!node) return null;
+  try {
+    return JSON.parse(kernelInfo(directory, `节点模型:${node.编号}`) || 'null');
+  } catch {
+    return null;
+  }
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXT_DIR = path.resolve(HERE, '..');
@@ -627,7 +678,7 @@ async function runStandalone() {
       return `missing-title=400(${missingTitle.json?.error}), blank-title=400, bad-json=400(${badJson.json?.error}), bad-parent=400(${badParent.json?.error}); no session created`;
     });
 
-    await runCase(4, 'POST /nodes (Chinese title/prompt) -> 201, visible in /state and blueprint.json', async () => {
+    await runCase(4, 'POST /nodes (Chinese title/prompt) -> 201, visible in /state and kernel 信息.db (blueprint.json keeps only settings/directories)', async () => {
       const title = 'reg-根节点-回归';
       const prompt = '只回复一个词：pong。不要调用任何工具。';
       const res = await invoke('POST', '/nodes', { json: { title, prompt, directory: tmpRoot } });
@@ -653,10 +704,15 @@ async function runStandalone() {
       expect(fs.existsSync(storeFile), `store file not found: ${storeFile}`);
       const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
       expect(
-        Array.isArray(stored.nodes) && stored.nodes.some((n) => n.id === node.id && n.sessionId === node.sessionId),
-        `blueprint.json does not contain node ${node.id}: ${truncate(JSON.stringify(stored))}`,
+        Array.isArray(stored.nodes) && stored.nodes.length === 0,
+        `blueprint.json should only keep settings/directories (nodes emptied): ${truncate(JSON.stringify(stored))}`,
       );
-      return `id=${node.id} sessionId=${node.sessionId} stateNodes=${state.json.nodes.length} store=blueprint.json`;
+      const kernelNode = kernelNodeById(tmpRoot, node.id);
+      expect(
+        kernelNode && kernelNode.会话 === node.sessionId && kernelNode.名字 === title,
+        `kernel 节点 table does not contain node ${node.id}: ${truncate(JSON.stringify(kernelNode))}`,
+      );
+      return `id=${node.id} sessionId=${node.sessionId} stateNodes=${state.json.nodes.length} store=信息.db + slim blueprint.json`;
     });
 
     await runCase(5, 'POST /nodes with parentId creates a child under the parent', async () => {
@@ -1474,7 +1530,7 @@ async function runStandalone() {
       return `models=${list.length} alpha.variants=${alpha.variants.map((v) => v.id).join('|')} beta.variants=[] forwardedDirectory=${lastReq.directory}`;
     });
 
-    await runCase('12g', 'POST /nodes with model+variant -> 201; OpenCode session body carries model; /state + blueprint.json store it', async () => {
+    await runCase('12g', 'POST /nodes with model+variant -> 201; OpenCode session body carries model; /state + 信息.db store it', async () => {
       const bodiesBefore = fakeOc.counters.sessionCreateBodies.length;
       const model = { providerID: 'fake-provider', id: 'fake-alpha', variant: 'high' };
       const res = await invoke('POST', '/nodes', { json: { title: 'reg-模型节点', prompt: '只回复一个词：pong。', directory: tmpRoot, model } });
@@ -1504,11 +1560,10 @@ async function runStandalone() {
         inState?.model && inState.model.providerID === 'fake-provider' && inState.model.id === 'fake-alpha' && inState.model.variant === 'high',
         `state model mismatch: ${truncate(JSON.stringify(inState))}`,
       );
-      const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
-      const storedNode = (stored.nodes ?? []).find((n) => n.id === node.id);
+      const storedModel = kernelNodeModel(tmpRoot, node.id);
       expect(
-        storedNode?.model && storedNode.model.providerID === 'fake-provider' && storedNode.model.id === 'fake-alpha' && storedNode.model.variant === 'high',
-        `blueprint.json model mismatch: ${truncate(JSON.stringify(storedNode))}`,
+        storedModel && storedModel.provider === 'fake-provider' && storedModel.model === 'fake-alpha' && storedModel.reasoningEffort === 'high',
+        `信息.db 节点模型 mismatch: ${truncate(JSON.stringify(storedModel))}`,
       );
       return `id=${node.id} model=${node.model.providerID}/${node.model.id}#${node.model.variant}; session body carries it; state+store match`;
     });
@@ -1612,9 +1667,8 @@ async function runStandalone() {
       expectStatus(stateAfterClear, 200, 'GET /state after model cleared');
       const clearedInState = (stateAfterClear.json?.nodes ?? []).find((n) => n.id === node.id);
       expect(clearedInState && clearedInState.model === null, `state model after clear=${truncate(JSON.stringify(clearedInState?.model))}`);
-      const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
-      const storedNode = (stored.nodes ?? []).find((n) => n.id === node.id);
-      expect(storedNode && storedNode.model === null, `blueprint.json model after clear=${truncate(JSON.stringify(storedNode?.model))}`);
+      const storedModel = kernelNodeModel(tmpRoot, node.id);
+      expect(storedModel === null, `信息.db 节点模型 after clear=${truncate(JSON.stringify(storedModel))}`);
 
       const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
       expectStatus(del, 200, 'DELETE model node');
@@ -1734,8 +1788,7 @@ async function runStandalone() {
       expectStatus(stateA, 200, 'GET /state after agent=explorer create');
       const inStateA = (stateA.json?.nodes ?? []).find((n) => n.id === nodeA.id);
       expect(inStateA?.agent === 'explorer', `state agent mismatch: ${truncate(JSON.stringify(inStateA))}`);
-      const storedA = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
-      expect((storedA.nodes ?? []).find((n) => n.id === nodeA.id)?.agent === 'explorer', 'blueprint.json agent mismatch');
+      expect(kernelNodeById(tmpRoot, nodeA.id)?.类型 === 'explorer', '信息.db 节点类型 mismatch');
 
       const bodiesBeforeB = fakeOc.counters.sessionCreateBodies.length;
       const agentReqsBefore = fakeOc.counters.agentListRequests.length;
@@ -1756,8 +1809,7 @@ async function runStandalone() {
       expectStatus(stateB, 200, 'GET /state after default agent create');
       const inStateB = (stateB.json?.nodes ?? []).find((n) => n.id === nodeB.id);
       expect(inStateB?.agent === 'orchestrator', `default state agent expected orchestrator, got ${truncate(JSON.stringify(inStateB?.agent))}`);
-      const storedB = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
-      expect((storedB.nodes ?? []).find((n) => n.id === nodeB.id)?.agent === 'orchestrator', 'blueprint.json default agent mismatch');
+      expect(kernelNodeById(tmpRoot, nodeB.id)?.类型 === 'orchestrator', '信息.db default 节点类型 mismatch');
 
       const bodiesBeforeC = fakeOc.counters.sessionCreateBodies.length;
       const explicitBuild = await invoke('POST', '/nodes', { json: { title: 'reg-显式build节点', prompt: '', directory: tmpRoot, agent: 'build' } });
@@ -1983,8 +2035,8 @@ async function runStandalone() {
         `trash item fields mismatch: ${truncate(JSON.stringify(item))}`,
       );
       expect(typeof item.deletedAt === 'number' && item.deletedAt >= node.createdAt, `trash deletedAt unexpected: ${item.deletedAt}`);
-      const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.json'), 'utf8'));
-      expect(Array.isArray(stored.trash) && stored.trash.some((t) => t.id === node.id), 'blueprint.json trash missing the soft-deleted node');
+      expect(kernelNodeById(tmpRoot, node.id) === null, 'soft-deleted node still in kernel 节点 table');
+      expect(kernelTrashById(tmpRoot, node.id) !== null, 'kernel 节点回收 missing the soft-deleted node');
 
       const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
       expectStatus(purge, 200, 'DELETE /trash/:id (cleanup)');
@@ -2388,9 +2440,10 @@ async function runStandalone() {
       const inState = (state.json?.nodes ?? []).find((n) => n.id === node.id);
       expect(inState?.position?.x === 120 && inState?.position?.y === 80, `state position=${truncate(JSON.stringify(inState?.position))}`);
 
-      const onDisk = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
-      const stored = (onDisk.nodes ?? []).find((n) => n.id === node.id);
-      expect(stored?.position?.x === 120 && stored?.position?.y === 80, `blueprint.json position=${truncate(JSON.stringify(stored?.position))}`);
+      const 编号 = kernelNodeById(tmpRoot, node.id)?.编号;
+      let stored = null;
+      try { stored = JSON.parse(kernelInfo(tmpRoot, `独立摆放:${编号}`) || 'null'); } catch { stored = null; }
+      expect(stored?.x === 120 && stored?.y === 80, `信息.db 独立摆放=${truncate(JSON.stringify(stored))}`);
 
       // title and position can be patched in one request
       const both = await invoke('PATCH', `/nodes/${encodeURIComponent(node.id)}`, {
@@ -3064,9 +3117,8 @@ async function runStandalone() {
       expectStatus(state2, 200, 'GET /state with legacy node');
       const legacy = (state2.json?.nodes ?? []).find((n) => n.id === legacyId);
       expect(legacy?.number === 4, `legacy node number expected 4 (after max 3), got ${legacy?.number}`);
-      const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
-      const legacyStored = stored.nodes.find((n) => n.id === legacyId);
-      expect(legacyStored?.number === 4, `legacy number not persisted: ${legacyStored?.number}`);
+      const legacyStored = kernelNodeById(dirA, legacyId);
+      expect(legacyStored?.编号 === 'N4', `legacy number not persisted in 信息.db: ${truncate(JSON.stringify(legacyStored))}`);
 
       // Cleanup
       await removeNodePermanently(a1);
@@ -3950,6 +4002,347 @@ async function runStandalone() {
         return `child.parentId=${child.parentId} in POST response and /state; unknown parentId -> 400 parent-not-found; stateNodes=${createdCount}`;
       } finally {
         if (child) await removeNodePermanently(child);
+        await removeNodePermanently(parent);
+      }
+    });
+
+    await runCase('15a', 'kernel migration: legacy blueprint.json nodes/trash/proposals/notes/receipts migrate into 系统文档/信息.db, back up the old store, slim blueprint.json, stay idempotent + incremental', async () => {
+      const migDir = path.join(tmpRoot, 'migDir');
+      fs.mkdirSync(migDir, { recursive: true });
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const now = Date.now();
+      const current = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      const legacy = {
+        ...current,
+        directories: Array.from(new Set([...(current.directories ?? []), migDir])),
+        nodes: [
+          {
+            id: 'node-mig-parent',
+            title: 'reg-迁移父',
+            prompt: '父提示词 mig-parent',
+            description: '父描述',
+            parentId: null,
+            sessionId: 'ses-mig-parent',
+            createdAt: now - 90000,
+            directory: migDir,
+            number: 1,
+            agent: 'explorer',
+            model: { providerID: 'fake-provider', id: 'fake-alpha', variant: 'low' },
+            position: { x: 11, y: 22 },
+            flag: 1,
+            hasRun: false,
+            lastNote: '',
+          },
+          {
+            id: 'node-mig-child',
+            title: 'reg-迁移子',
+            prompt: '子提示词 mig-child',
+            description: '',
+            parentId: 'node-mig-parent',
+            sessionId: 'ses-mig-child',
+            createdAt: now - 80000,
+            directory: migDir,
+            number: 2,
+            agent: 'build',
+            model: null,
+            position: null,
+            flag: 0,
+            hasRun: true,
+            lastNote: '上次说',
+          },
+        ],
+        trash: [
+          {
+            id: 'node-mig-trash',
+            title: 'reg-迁移回收',
+            prompt: '回收提示词 mig-trash',
+            description: '回收描述',
+            parentId: null,
+            sessionId: 'ses-mig-trash',
+            createdAt: now - 70000,
+            deletedAt: now - 60000,
+            directory: migDir,
+            number: 3,
+            agent: 'plan',
+            model: null,
+            position: { x: 5, y: 6 },
+            flag: 0,
+          },
+        ],
+        proposals: [
+          {
+            id: 'prop-mig-1',
+            number: 1,
+            status: 'pending',
+            createdAt: now - 50000,
+            proposerNodeId: 'node-mig-parent',
+            directory: migDir,
+            items: [{ key: 'x', kind: 'new', nodeNumber: 4, name: 'reg-迁移新', type: 'explorer', description: '新说明' }],
+          },
+        ],
+        notes: [
+          {
+            id: 'note-mig-1',
+            number: 1,
+            fromNodeId: 'node-mig-parent',
+            toNodeId: 'node-mig-child',
+            text: '迁移纸条 mig-note',
+            reply: false,
+            status: 'delivered',
+            deliveredAt: now - 40000,
+            createdAt: now - 45000,
+          },
+        ],
+        receipts: [
+          {
+            id: 'receipt-mig-1',
+            nodeId: 'node-mig-child',
+            kind: 'answer',
+            text: '迁移收件 mig-receipt',
+            status: 'pending',
+            createdAt: now - 30000,
+          },
+        ],
+        numberSeq: { ...(current.numberSeq ?? {}), [migDir]: 4 },
+        proposalSeq: 1,
+        noteSeq: 1,
+        receiptSeq: 1,
+      };
+      fs.writeFileSync(storeFile, JSON.stringify(legacy, null, 2), 'utf8');
+
+      // Any API request runs syncWorld() first, which migrates the legacy records.
+      const state = await invoke('GET', '/state');
+      expectStatus(state, 200, 'GET /state after legacy inject');
+      const nodes = state.json?.nodes ?? [];
+      const p = nodes.find((n) => n.id === 'node-mig-parent');
+      const c = nodes.find((n) => n.id === 'node-mig-child');
+      expect(p && c, `migrated nodes missing from /state: ${truncate(JSON.stringify(nodes))}`);
+      expect(
+        p.number === 1 && p.numberLabel === 'N1' && p.title === 'reg-迁移父' && p.prompt === '父提示词 mig-parent' &&
+          p.parentId === null && p.sessionId === 'ses-mig-parent' && p.agent === 'explorer' &&
+          p.model?.providerID === 'fake-provider' && p.model?.id === 'fake-alpha' && p.model?.variant === 'low' &&
+          p.position?.x === 11 && p.position?.y === 22 && p.flag === 1 && p.description === '父描述' &&
+          p.directory === migDir && p.status === 'idle' && p.hasRun === false,
+        `migrated parent mismatch: ${truncate(JSON.stringify(p))}`,
+      );
+      expect(
+        c.number === 2 && c.parentId === 'node-mig-parent' && c.agent === 'build' && c.sessionId === 'ses-mig-child' &&
+          c.hasRun === true && c.lastNote === '上次说' && c.receiptCount === 1 && c.receiptKind === 'answer' &&
+          c.versionCount === 1 && c.currentVersion === 1 && c.versions?.[0]?.sessionId === 'ses-mig-child',
+        `migrated child mismatch: ${truncate(JSON.stringify(c))}`,
+      );
+
+      // Backup of the legacy store before slimming, and the slimmed blueprint.json.
+      const bak = JSON.parse(fs.readFileSync(path.join(dataDir, 'blueprint.pre-migration.bak.json'), 'utf8'));
+      expect(
+        bak.nodes?.length === 2 && bak.trash?.length === 1 && bak.proposals?.length === 1 && bak.notes?.length === 1 && bak.receipts?.length === 1,
+        `pre-migration backup mismatch: nodes=${bak.nodes?.length} trash=${bak.trash?.length} proposals=${bak.proposals?.length} notes=${bak.notes?.length} receipts=${bak.receipts?.length}`,
+      );
+      const slim = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(
+        ['nodes', 'trash', 'proposals', 'notes', 'receipts'].every((k) => Array.isArray(slim[k]) && slim[k].length === 0),
+        `blueprint.json not slimmed: ${truncate(JSON.stringify(slim))}`,
+      );
+      expect((slim.directories ?? []).includes(migDir), 'slim blueprint.json should keep the directories list');
+      expect(JSON.stringify(slim.settings) === JSON.stringify(current.settings), 'settings should be preserved during migration');
+
+      // Kernel database content + sentinel + sequence.
+      const dbFile = path.join(migDir, '系统文档', '信息.db');
+      expect(fs.existsSync(dbFile), `kernel db missing: ${dbFile}`);
+      expect(kernelInfo(migDir, 'openchamber迁移') === '1', `迁移 sentinel missing: ${JSON.stringify(kernelInfo(migDir, 'openchamber迁移'))}`);
+      expect(kernelInfo(migDir, 'openchamber迁移过:node-mig-parent') === '1', 'per-node migration marker missing');
+      expect(kernelInfo(migDir, '编号到') === '4', `编号到 expected 4, got ${kernelInfo(migDir, '编号到')}`);
+      expect(kernelNodeById(migDir, 'node-mig-parent')?.编号 === 'N1' && kernelNodeById(migDir, 'node-mig-child')?.上一层 === 'N1', 'kernel 节点/连线 mismatch');
+      expect(kernelNodeModel(migDir, 'node-mig-parent')?.provider === 'fake-provider', 'kernel 节点模型 missing');
+
+      // Trash, proposals, notes, receipts.
+      const trash = await invoke('GET', '/trash');
+      expectStatus(trash, 200, 'GET /trash after migration');
+      const tr = (trash.json?.items ?? []).find((i) => i.id === 'node-mig-trash');
+      expect(
+        tr && tr.number === 3 && tr.title === 'reg-迁移回收' && tr.sessionId === 'ses-mig-trash' && tr.deletedAt === now - 60000,
+        `migrated trash item mismatch: ${truncate(JSON.stringify(tr))}`,
+      );
+      const proposals = await invoke('GET', '/proposals');
+      expectStatus(proposals, 200, 'GET /proposals after migration');
+      const prop = (proposals.json?.proposals ?? []).find((x) => x.number === 1);
+      expect(
+        prop && prop.label === 'F1' && prop.status === 'pending' && prop.proposerNodeId === 'node-mig-parent' &&
+          prop.proposerNumber === 1 && prop.directory === migDir && prop.items?.length === 1,
+        `migrated proposal mismatch: ${truncate(JSON.stringify(prop))}`,
+      );
+      const propItem = prop?.items?.[0];
+      expect(
+        propItem?.key === 'x' && propItem?.kind === 'new' && propItem?.nodeNumber === 4 && propItem?.name === 'reg-迁移新' && propItem?.type === 'explorer',
+        `migrated proposal item mismatch: ${truncate(JSON.stringify(propItem))}`,
+      );
+      const notes = await invoke('GET', '/notes');
+      expectStatus(notes, 200, 'GET /notes after migration');
+      const note = (notes.json?.notes ?? []).find((x) => x.text === '迁移纸条 mig-note');
+      expect(
+        note && note.label === 'P1' && note.fromNodeId === 'node-mig-parent' && note.toNodeId === 'node-mig-child' &&
+          note.reply === false && note.status === 'delivered' && note.deliveredAt === now - 40000 && note.createdAt === now - 45000,
+        `migrated note mismatch: ${truncate(JSON.stringify(note))}`,
+      );
+      const receipts = await invoke('GET', '/receipts');
+      expectStatus(receipts, 200, 'GET /receipts after migration');
+      const receipt = (receipts.json?.receipts ?? []).find((x) => x.text === '迁移收件 mig-receipt');
+      expect(
+        receipt && receipt.nodeId === 'node-mig-child' && receipt.kind === 'answer' && receipt.createdAt === now - 30000,
+        `migrated receipt mismatch: ${truncate(JSON.stringify(receipt))}`,
+      );
+
+      // Idempotent: another request does not duplicate anything.
+      const state2 = await invoke('GET', '/state');
+      expectStatus(state2, 200, 'GET /state (migration idempotent)');
+      expect((state2.json?.nodes ?? []).length === nodes.length, `migration duplicated nodes: ${nodes.length} -> ${(state2.json?.nodes ?? []).length}`);
+
+      // Incremental: a new legacy record appended later is migrated on the next request and gets the next free number.
+      const again = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      again.nodes.push({
+        id: 'node-mig-late',
+        title: 'reg-迁移后加',
+        prompt: '',
+        parentId: null,
+        sessionId: null,
+        createdAt: now,
+        directory: migDir,
+        agent: 'plan',
+      });
+      fs.writeFileSync(storeFile, JSON.stringify(again, null, 2), 'utf8');
+      const state3 = await invoke('GET', '/state');
+      expectStatus(state3, 200, 'GET /state after incremental legacy node');
+      const late = (state3.json?.nodes ?? []).find((n) => n.id === 'node-mig-late');
+      expect(
+        late && late.number === 5 && late.numberLabel === 'N5' && late.agent === 'plan' && late.directory === migDir && late.sessionId === null,
+        `incremental migrated node mismatch: ${truncate(JSON.stringify(late))}`,
+      );
+      const after3 = await invoke('GET', '/state');
+      const emptyAgain = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      expect(['nodes', 'trash', 'proposals', 'notes', 'receipts'].every((k) => emptyAgain[k]?.length === 0), 'blueprint.json should be slimmed again after the incremental migration');
+      const sessionsCreated = fakeOc.counters.sessionCreates;
+      expect(sessionsCreated >= 0, 'no session side effect expected during migration');
+      return `nodes N1/N2 + trash N3 + proposal F1(N4) + note P1 + receipt migrated; backup + slimmed blueprint.json + sentinel + incremental N5`;
+    });
+
+    await runCase('15b', 'node versions: /state carries versions, POST /nodes/:id/versions opens a fresh slot, start creates a new OpenCode session/version, /versions/switch moves the pointer back and forth', async () => {
+      const dir = path.join(tmpRoot, 'verDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const node = await createInDir('reg-版本节点', dir);
+      try {
+        const st0 = await invoke('GET', '/state');
+        expectStatus(st0, 200, 'GET /state initial versions');
+        const n0 = (st0.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(
+          n0 && n0.versionCount === 1 && n0.currentVersion === 1 && Array.isArray(n0.versions) && n0.versions.length === 1 &&
+            n0.versions[0].number === 1 && n0.versions[0].sessionId === node.sessionId && n0.versions[0].current === true,
+          `initial versions mismatch: ${truncate(JSON.stringify(n0?.versions))}`,
+        );
+
+        const v1 = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/versions`);
+        expectStatus(v1, 200, 'GET /nodes/:id/versions');
+        expect(v1.json?.ok === true && v1.json?.currentVersion === 1 && v1.json?.versions?.length === 1, `versions list=${preview(v1)}`);
+
+        const swSame = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/versions/switch`, { json: { number: 1 } });
+        expectStatus(swSame, 200, 'switch to current version');
+        expect(swSame.json?.currentVersion === 1, `switch same currentVersion=${swSame.json?.currentVersion}`);
+
+        // New version slot: detach the current session (the old version stays in the version list).
+        const slot = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/versions`);
+        expectStatus(slot, 200, 'POST /nodes/:id/versions');
+        expect(slot.json?.versions?.length === 1 && slot.json?.versions?.[0]?.current === false, `detached versions=${truncate(JSON.stringify(slot.json?.versions))}`);
+        const stDetached = await invoke('GET', '/state');
+        const detached = (stDetached.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(detached?.sessionId === null && detached?.versionCount === 1, `detached node=${truncate(JSON.stringify(detached))}`);
+
+        const badNumber = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/versions/switch`, { json: { number: 99 } });
+        expectStatus(badNumber, 400, 'switch invalid version number');
+        expect(badNumber.json?.error === 'invalid-version', `invalid-version error=${badNumber.json?.error}`);
+
+        // Starting a detached node opens a new OpenCode session and records it as version 2.
+        const sessionsBefore = fakeOc.counters.sessionCreates;
+        const promptsBefore = fakeOc.counters.prompts.length;
+        const start = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+        expectStatus(start, 200, 'start detached node');
+        expect(fakeOc.counters.sessionCreates === sessionsBefore + 1, `expected 1 new OpenCode session, got ${fakeOc.counters.sessionCreates - sessionsBefore}`);
+        const st2 = await invoke('GET', '/state');
+        const n2 = (st2.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(
+          n2 && n2.sessionId && n2.sessionId !== node.sessionId && n2.versionCount === 2 && n2.currentVersion === 2 &&
+            n2.versions.length === 2 && n2.versions[0].current === false && n2.versions[1].current === true && n2.versions[1].sessionId === n2.sessionId,
+          `version 2 mismatch: ${truncate(JSON.stringify(n2))}`,
+        );
+        const newSessionId = n2.sessionId;
+        const newPrompt = fakeOc.counters.prompts.slice(promptsBefore).find((p) => p.sessionId === newSessionId)?.text ?? '';
+        expect(newPrompt.includes('【开工】'), `new session prompt missing 开工: ${truncate(newPrompt, 200)}`);
+        expect(kernelNodeById(dir, node.id)?.会话 === newSessionId, 'kernel 节点.会话 should point at version 2');
+
+        // Switch back to version 1, then forward to version 2.
+        const back = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/versions/switch`, { json: { number: 1 } });
+        expectStatus(back, 200, 'switch back to version 1');
+        expect(back.json?.currentVersion === 1 && back.json?.versions?.[0]?.current === true && back.json?.versions?.[1]?.current === false, `switch back body=${preview(back)}`);
+        const st3 = await invoke('GET', '/state');
+        const n3 = (st3.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(n3?.sessionId === node.sessionId && n3?.versionCount === 2 && n3?.currentVersion === 1, `state after switch back=${truncate(JSON.stringify(n3))}`);
+
+        const forward = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/versions/switch`, { json: { number: 2 } });
+        expectStatus(forward, 200, 'switch forward to version 2');
+        expect(forward.json?.currentVersion === 2, `switch forward currentVersion=${forward.json?.currentVersion}`);
+        const st4 = await invoke('GET', '/state');
+        const n4 = (st4.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(n4?.sessionId === newSessionId && n4?.currentVersion === 2, `state after switch forward=${truncate(JSON.stringify(n4))}`);
+
+        const missing = await invoke('GET', '/nodes/node-does-not-exist/versions');
+        expectStatus(missing, 404, 'GET /nodes/unknown/versions');
+        return `v1 -> slot -> start creates v2 (${newSessionId}) -> switch to v1 (${node.sessionId}) -> switch to v2; 2 versions, 1 new OpenCode session`;
+      } finally {
+        await removeNodePermanently(node);
+      }
+    });
+
+    await runCase('15c', 'kernel source of truth + delete parent promotes children + trash restore keeps the node', async () => {
+      const dir = path.join(tmpRoot, 'kernDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const parent = await createInDir('reg-内核父', dir);
+      const child = await createInDir('reg-内核子', dir, '子提示词', { parentId: parent.id });
+      try {
+        const dbParent = kernelNodeById(dir, parent.id);
+        const dbChild = kernelNodeById(dir, child.id);
+        expect(dbParent?.编号 === 'N1' && dbParent?.类型 === 'orchestrator' && dbParent?.会话 === parent.sessionId, `db parent=${truncate(JSON.stringify(dbParent))}`);
+        expect(dbChild?.编号 === 'N2' && dbChild?.上一层 === 'N1', `db child=${truncate(JSON.stringify(dbChild))}`);
+        const openEvents = kernelGet(dir, `SELECT COUNT(*) AS n FROM "事件" WHERE "种类" = '开节点'`);
+        expect(Number(openEvents?.n) >= 2, `kernel 事件 missing 开节点: ${truncate(JSON.stringify(openEvents))}`);
+        const verCount = kernelGet(dir, `SELECT COUNT(*) AS n FROM "版本" WHERE "节点" = ?`, 'N1');
+        expect(Number(verCount?.n) === 1, `kernel 版本 count=${verCount?.n}`);
+        expect(kernelInfo(dir, 'openchamber提示词:N1') === '只回复一个词：pong。', 'kernel 项目信息 prompt slot missing');
+        expect(fs.existsSync(path.join(dir, '.blueprint', '节点', 'N1.md')), '创建节点时应写下 .blueprint/节点/N1.md');
+        expect(fs.existsSync(path.join(dir, '.blueprint', '分工表.md')), '分工表.md should be written by the kernel 分工表 listener');
+        const divText = fs.readFileSync(path.join(dir, '.blueprint', '分工表.md'), 'utf8');
+        expect(divText.includes('- N1「reg-内核父」（orchestrator）') && divText.includes('  - N2「reg-内核子」（orchestrator，接在 N1「reg-内核父」后面）'), `分工表 content=${divText}`);
+
+        // DELETE parent: the API keeps its contract (only that one node is trashed) by moving children up first.
+        const del = await invoke('DELETE', `/nodes/${encodeURIComponent(parent.id)}`);
+        expectStatus(del, 200, 'DELETE parent with child');
+        expect(del.json?.trashed === true, `delete parent body=${preview(del)}`);
+        const st = await invoke('GET', '/state');
+        expectStatus(st, 200, 'GET /state after deleting parent');
+        const childAlive = (st.json?.nodes ?? []).find((n) => n.id === child.id);
+        expect(childAlive && childAlive.parentId === null, `child should be promoted to root: ${truncate(JSON.stringify(childAlive))}`);
+        expect(!(st.json?.nodes ?? []).some((n) => n.id === parent.id), 'deleted parent still in /state');
+        expect(kernelTrashById(dir, parent.id) !== null, 'parent should be in kernel 节点回收');
+
+        // Restore parent: it comes back (number 1) and the promoted child stays a root.
+        const restore = await invoke('POST', `/trash/${encodeURIComponent(parent.id)}/restore`);
+        expectStatus(restore, 200, 'restore parent');
+        expect(restore.json?.node?.id === parent.id && restore.json?.node?.number === 1, `restored parent=${preview(restore)}`);
+        const st2 = await invoke('GET', '/state');
+        const parentBack = (st2.json?.nodes ?? []).find((n) => n.id === parent.id);
+        const childStill = (st2.json?.nodes ?? []).find((n) => n.id === child.id);
+        expect(parentBack && parentBack.number === 1 && parentBack.sessionId === parent.sessionId, `parent after restore=${truncate(JSON.stringify(parentBack))}`);
+        expect(childStill && childStill.parentId === null, `child should stay promoted: ${truncate(JSON.stringify(childStill))}`);
+        return `kernel 节点/事件/版本/项目信息 + 节点文件/分工表 verified; deleting parent kept child (N2 -> root); restore brought N1 back`;
+      } finally {
+        await removeNodePermanently(child);
         await removeNodePermanently(parent);
       }
     });

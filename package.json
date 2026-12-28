@@ -19,7 +19,7 @@
   },
   "homepage": "https://github.com/Solaris-Falstaff/openchamber-blueprint#readme",
   "scripts": {
-    "build": "openchamber-guest-bundle panel/main.ts panel/main.js && openchamber-guest-bundle --node service/main.ts service/main.js",
+    "build": "openchamber-guest-bundle panel/main.ts panel/main.js && bun build --no-bundle --target=node service/服务.ts --outfile service/服务.js && openchamber-guest-bundle --node service/main.ts service/main.js",
     "check": "openchamber-guest-check"
   },
   "openchamber": {
