@@ -421,6 +421,10 @@ let receiptsList: BpReceipt[] = [];
 let receiptsSignature = '';
 /** Unsaved reply drafts of 「答」 receipts, keyed by receipt id (survive the 1.5s poll). */
 const receiptDrafts = new Map<string, string>();
+let receiptsLoading = false;
+/** Signature guard for the detail panel's pending-receipts block (keeps typed drafts/focus). */
+let detailReceiptsSignature = '';
+let detailReceiptsError: string | null = null;
 
 // Pending proposals (Blueprint 2.0): ghost cards on the canvas + the 「方案」 modal.
 let proposalsList: BpProposal[] = [];
@@ -558,6 +562,12 @@ let dModelSelect!: HTMLSelectElement;
 let dVariantSelect!: HTMLSelectElement;
 let dAgentText!: HTMLDivElement;
 let dAgentSelect!: HTMLSelectElement;
+let dParentBox!: HTMLDivElement;
+let dParentText!: HTMLDivElement;
+let dParentRow!: HTMLDivElement;
+let dParentSelect!: HTMLSelectElement;
+let dParentErrEl!: HTMLDivElement;
+let detailParentSig = '';
 let dRun!: HTMLButtonElement;
 let dStop!: HTMLButtonElement;
 let dEdit!: HTMLButtonElement;
@@ -572,6 +582,10 @@ let editCancelBtn!: HTMLButtonElement;
 let deleteConfirmEl!: HTMLDivElement;
 let deleteSessionEl!: HTMLInputElement;
 let pendingEl!: HTMLDivElement;
+let detailReceiptsEl!: HTMLDivElement;
+let detailReceiptsTitleEl!: HTMLDivElement;
+let detailReceiptsErrorEl!: HTMLDivElement;
+let detailReceiptsListEl!: HTMLDivElement;
 let liveOutEl!: HTMLDivElement;
 let liveOutTitleEl!: HTMLSpanElement;
 let liveOutToolsEl!: HTMLDivElement;
@@ -869,6 +883,21 @@ function buildShell(): void {
   dAgentRow.append(dAgentSelect);
   dAgentBox.append(dAgentText, dAgentRow);
 
+  // Parent-node picker: attach this existing node under another node (or make it a root).
+  dParentBox = div('bp-detail-model bp-detail-parent');
+  dParentText = div('bp-detail-model-text', '接在谁后面：无（独立节点）');
+  dParentRow = div('bp-detail-model-row');
+  dParentSelect = document.createElement('select');
+  dParentSelect.className = 'bp-input bp-model-select';
+  dParentSelect.setAttribute('aria-label', '父节点（接在谁后面）');
+  dParentRow.append(dParentSelect);
+  dParentErrEl = div('bp-detail-edit-error');
+  dParentErrEl.hidden = true;
+  dParentBox.append(dParentText, dParentRow, dParentErrEl);
+  dParentSelect.addEventListener('change', () => {
+    void applyDetailParent();
+  });
+
   const dActions = div('bp-detail-actions');
   dRun = button('运行', 'bp-btn bp-btn-primary bp-sm');
   dStop = button('停止', 'bp-btn bp-sm');
@@ -910,7 +939,15 @@ function buildShell(): void {
     div('bp-delete-confirm-hint', '节点会进入回收站，可在回收站恢复。'),
   );
 
-  dHead.append(dTitleRow, dStatus, dMetaEl, dDescEl, dLastNoteEl, dProjectText, dErrorBar, dPrompt, editBoxEl, dModelBox, dAgentBox, dActions, deleteConfirmEl);
+  dHead.append(dTitleRow, dStatus, dMetaEl, dDescEl, dLastNoteEl, dProjectText, dParentBox, dErrorBar, dPrompt, editBoxEl, dModelBox, dAgentBox, dActions, deleteConfirmEl);
+
+  detailReceiptsEl = div('bp-detail-receipts bp-receipts-section');
+  detailReceiptsEl.hidden = true;
+  detailReceiptsTitleEl = div('bp-inbox-section-title', '待它回话 / 待处理');
+  detailReceiptsErrorEl = div('bp-detail-receipts-error');
+  detailReceiptsErrorEl.hidden = true;
+  detailReceiptsListEl = div('bp-receipts-list');
+  detailReceiptsEl.append(detailReceiptsTitleEl, detailReceiptsErrorEl, detailReceiptsListEl);
 
   pendingEl = div('bp-pending');
   pendingEl.hidden = true;
@@ -944,7 +981,7 @@ function buildShell(): void {
   sendBtn = button('发送', 'bp-btn bp-btn-primary');
   composer.append(inputEl, sendBtn);
 
-  detailEl.append(dHead, pendingEl, messagesEl, liveOutEl, composer);
+  detailEl.append(dHead, detailReceiptsEl, pendingEl, messagesEl, liveOutEl, composer);
 
   canvasWrap = div('bp-canvas-wrap');
   canvasEl = div('bp-canvas');
@@ -1535,6 +1572,7 @@ async function tick(): Promise<void> {
       const selNode = currentState?.nodes.find((node) => node.id === selectedId);
       if (selNode && (selNode.pendingCount ?? 0) > 0) await refreshPending(selectedId);
       else clearPendingItems();
+      await refreshReceipts();
     }
     // Inbox refresh only while the modal is open; the badge count comes from /state above.
     if (!inboxModalEl.hidden) void loadInbox();
@@ -2337,7 +2375,26 @@ function buildCard(node: BpNode, x: number, y: number, _showProjectBadge: boolea
   const gap = span('r1-gap');
   gap.setAttribute('aria-hidden', 'true');
   const statusWord = span('node-tree-status', info.word);
-  if (info.title) statusWord.title = info.title;
+  const receiptPending = node.receiptKind === 'answer' || node.receiptKind === 'confirm';
+  if (receiptPending) {
+    statusWord.classList.add('is-clickable');
+    statusWord.setAttribute('role', 'button');
+    statusWord.tabIndex = 0;
+    statusWord.title = `${info.title ? info.title + '；' : ''}点击去收件箱处理`;
+    statusWord.addEventListener('click', (event) => {
+      event.stopPropagation();
+      openInbox();
+    });
+    statusWord.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        event.stopPropagation();
+        openInbox();
+      }
+    });
+  } else if (info.title) {
+    statusWord.title = info.title;
+  }
   r1.append(gap, statusWord, document.createTextNode(summaryText));
   txt.append(r1);
   band.append(rail, txt);
@@ -2437,7 +2494,12 @@ function refreshButtons(): void {
 
 function renderSelectionHighlight(): void {
   for (const card of nodesEl.querySelectorAll<HTMLElement>('.bp-node')) {
-    card.classList.toggle('bp-selected', card.dataset.nodeId === selectedId);
+    const on = card.dataset.nodeId === selectedId;
+    card.classList.toggle('bp-selected', on);
+    // The black selection ring is styled on the inner original brick (`.nbrick.sel`);
+    // keep the incremental toggle in sync with buildCard's initial classes.
+    const brick = card.querySelector<HTMLElement>('.nbrick');
+    if (brick) brick.classList.toggle('sel', on);
   }
 }
 
@@ -2455,6 +2517,11 @@ function selectNode(id: string): void {
   inputEl.value = '';
   resetPendingView();
   resetLiveView();
+  detailParentSig = '';
+  detailReceiptsSignature = '';
+  detailReceiptsError = null;
+  dParentErrEl.hidden = true;
+  dParentErrEl.textContent = '';
   detailEl.hidden = false;
   messagesEl.replaceChildren(div('bp-msg-empty', '加载消息中…'));
   renderSelectionHighlight();
@@ -2465,6 +2532,7 @@ function selectNode(id: string): void {
   if (!modelsLoaded || modelsError !== null) void loadModels(true);
   if (!agentsLoaded || agentsError !== null) void loadAgents(true);
   void refreshMessages(id);
+  void refreshReceipts();
 }
 
 function clearSelection(): void {
@@ -2536,6 +2604,8 @@ function updateDetail(): void {
 
   renderDetailModel(node);
   renderDetailAgent(node);
+  renderDetailParent(node);
+  renderDetailReceipts(node);
 
   // Live output area only exists while the node is running or waiting; once it
   // settles to idle the full message list (from /messages) takes over again.
@@ -3143,6 +3213,130 @@ async function applyDetailAgent(): Promise<void> {
     showNotice(`切换节点类型失败：${describeError(error)}`, 'error');
   } finally {
     pending.delete(key);
+    updateDetail();
+    refreshButtons();
+  }
+}
+
+// --- parent node (PATCH /nodes/:id { parentId }) -----------------------------
+
+/** ids of `nodeId` itself plus all descendants in the current state's parentId tree. */
+function descendantIdsOf(nodeId: string, nodes: BpNode[]): Set<string> {
+  const out = new Set<string>([nodeId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const item of nodes) {
+      const parentId = item.parentId ?? null;
+      if (parentId && out.has(parentId) && !out.has(item.id)) {
+        out.add(item.id);
+        changed = true;
+      }
+    }
+  }
+  return out;
+}
+
+/** Candidate parents: every node in state except this node and its descendants. */
+function parentOptionsFor(node: BpNode): BpNode[] {
+  const nodes = currentState?.nodes ?? [];
+  const excluded = descendantIdsOf(node.id, nodes);
+  return nodes
+    .filter((item) => !excluded.has(item.id))
+    .slice()
+    .sort((a, b) => {
+      const an = typeof a.number === 'number' ? a.number : Number.MAX_SAFE_INTEGER;
+      const bn = typeof b.number === 'number' ? b.number : Number.MAX_SAFE_INTEGER;
+      return an - bn || a.createdAt - b.createdAt;
+    });
+}
+
+function detailParentSignature(node: BpNode, options: BpNode[]): string {
+  return JSON.stringify([
+    node.id,
+    node.parentId ?? null,
+    options.map((item) => [item.id, nodeNumberLabel(item), item.title, item.directory ?? null]),
+  ]);
+}
+
+function renderDetailParent(node: BpNode): void {
+  if (!dParentSelect) return;
+  const current = node.parentId ?? '';
+  const parentNode = current ? currentState?.nodes.find((item) => item.id === current) ?? null : null;
+  dParentText.textContent = parentNode
+    ? `接在谁后面：${nodeNumberLabel(parentNode)}「${parentNode.title}」`
+    : '接在谁后面：无（独立节点）';
+  dParentText.title = parentNode ? `${nodeNumberLabel(parentNode)}「${parentNode.title}」` : '独立根节点';
+  const busy = pending.has(`parent:${node.id}`);
+  dParentSelect.disabled = busy;
+  if (busy) return; // keep the user's newly chosen option visible while the PATCH is in flight
+
+  const options = parentOptionsFor(node);
+  const sig = detailParentSignature(node, options);
+  if (sig !== detailParentSig) {
+    detailParentSig = sig;
+    dParentSelect.replaceChildren();
+    const rootOption = document.createElement('option');
+    rootOption.value = '';
+    rootOption.textContent = '无（独立节点）';
+    dParentSelect.append(rootOption);
+    for (const item of options) {
+      const option = document.createElement('option');
+      option.value = item.id;
+      const num = nodeNumberLabel(item);
+      option.textContent = num ? `${num}「${item.title}」` : `「${item.title}」`;
+      option.title = `${num ? num + ' ' : ''}${item.title}${item.directory ? ` — ${item.directory}` : ''}`;
+      dParentSelect.append(option);
+    }
+    if (current && !options.some((item) => item.id === current)) {
+      const fallback = document.createElement('option');
+      fallback.value = current;
+      fallback.textContent = parentNode ? `${nodeNumberLabel(parentNode)}「${parentNode.title}」` : current;
+      dParentSelect.append(fallback);
+    }
+    dParentSelect.value = current;
+    if (dParentSelect.value !== current) dParentSelect.value = '';
+  }
+}
+
+async function applyDetailParent(): Promise<void> {
+  const id = selectedId;
+  if (!id) return;
+  const key = `parent:${id}`;
+  if (pending.has(key)) return;
+  const node = currentState?.nodes.find((item) => item.id === id);
+  if (!node) return;
+  const value = dParentSelect.value || null;
+  if ((node.parentId ?? null) === value) return;
+  pending.add(key);
+  dParentErrEl.hidden = true;
+  dParentErrEl.textContent = '';
+  dParentSelect.disabled = true;
+  refreshButtons();
+  try {
+    const res = await call('PATCH', `/nodes/${encodeURIComponent(id)}`, { parentId: value });
+    if (res.status >= 200 && res.status < 300) {
+      const updated = res.json?.node as BpNode | undefined;
+      if (updated && updated.id === id && currentState) {
+        const nodes = currentState.nodes.map((item) =>
+          item.id === id ? { ...item, parentId: updated.parentId ?? null } : item,
+        );
+        detailParentSig = '';
+        applyState({ ...currentState, nodes, liveCount: currentState.liveCount });
+      }
+      void tick();
+    } else {
+      dParentErrEl.textContent = `修改父节点失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
+      dParentErrEl.hidden = false;
+      dParentSelect.value = node.parentId ?? '';
+    }
+  } catch (error) {
+    dParentErrEl.textContent = `修改父节点失败：${describeError(error)}`;
+    dParentErrEl.hidden = false;
+    dParentSelect.value = node.parentId ?? '';
+  } finally {
+    pending.delete(key);
+    detailParentSig = '';
     updateDetail();
     refreshButtons();
   }
@@ -4946,6 +5140,7 @@ async function loadInbox(): Promise<void> {
       if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.receipts)) {
         receiptsList = res.json.receipts as BpReceipt[];
         renderReceipts();
+        renderDetailReceiptsForSelected();
       } else if (inboxOk || !inboxModalEl.hidden) {
         const message = `读取节点收件失败：${errText((res.json ?? {}) as ErrBody, res.status)}`;
         if (!inboxModalEl.hidden) setInboxError(message);
@@ -5019,7 +5214,10 @@ function renderReceipts(): void {
   for (const receipt of receiptsList) receiptsListEl.append(buildReceiptItem(receipt));
 }
 
-function buildReceiptItem(receipt: BpReceipt): HTMLElement {
+function buildReceiptItem(
+  receipt: BpReceipt,
+  onError: (text: string | null) => void = setInboxError,
+): HTMLElement {
   const row = div('bp-receipt-item');
   row.dataset.receiptId = receipt.id;
   row.dataset.kind = receipt.kind;
@@ -5053,7 +5251,7 @@ function buildReceiptItem(receipt: BpReceipt): HTMLElement {
     });
     const submit = (): void => {
       if (replyBtn.disabled) return;
-      void submitReceiptReply(receipt, input, replyBtn);
+      void submitReceiptReply(receipt, input, replyBtn, onError);
     };
     replyBtn.addEventListener('click', submit);
     input.addEventListener('keydown', (event) => {
@@ -5089,8 +5287,9 @@ function buildReceiptItem(receipt: BpReceipt): HTMLElement {
   } else {
     const actions = div('bp-receipt-actions');
     const ackBtn = button('知道了', 'bp-btn bp-sm');
+    ackBtn.title = '看过即完成（待确认收件）';
     ackBtn.disabled = busy;
-    ackBtn.addEventListener('click', () => void ackReceipt(receipt, ackBtn));
+    ackBtn.addEventListener('click', () => void ackReceipt(receipt, ackBtn, onError));
     actions.append(ackBtn);
     row.append(actions);
   }
@@ -5101,9 +5300,15 @@ function removeReceiptLocally(receiptId: string): void {
   receiptsList = receiptsList.filter((item) => item.id !== receiptId);
   receiptDrafts.delete(receiptId);
   renderReceipts();
+  renderDetailReceiptsForSelected();
 }
 
-async function submitReceiptReply(receipt: BpReceipt, input: HTMLTextAreaElement, btn: HTMLButtonElement): Promise<void> {
+async function submitReceiptReply(
+  receipt: BpReceipt,
+  input: HTMLTextAreaElement,
+  btn: HTMLButtonElement,
+  onError: (text: string | null) => void = setInboxError,
+): Promise<void> {
   const text = input.value.trim();
   if (!text) return;
   const key = `receipt:${receipt.id}`;
@@ -5114,21 +5319,25 @@ async function submitReceiptReply(receipt: BpReceipt, input: HTMLTextAreaElement
     const res = await call('POST', `/nodes/${encodeURIComponent(receipt.nodeId)}/receipts/reply`, { text });
     if (res.status >= 200 && res.status < 300) {
       removeReceiptLocally(receipt.id);
-      setInboxError(null);
+      onError(null);
       void tick();
     } else {
-      setInboxError(`回复失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+      onError(`回复失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
       btn.disabled = false;
     }
   } catch (error) {
-    setInboxError(`回复失败：${describeError(error)}`);
+    onError(`回复失败：${describeError(error)}`);
     btn.disabled = false;
   } finally {
     pending.delete(key);
   }
 }
 
-async function ackReceipt(receipt: BpReceipt, btn: HTMLButtonElement): Promise<void> {
+async function ackReceipt(
+  receipt: BpReceipt,
+  btn: HTMLButtonElement,
+  onError: (text: string | null) => void = setInboxError,
+): Promise<void> {
   const key = `receipt:${receipt.id}`;
   if (pending.has(key)) return;
   pending.add(key);
@@ -5137,17 +5346,80 @@ async function ackReceipt(receipt: BpReceipt, btn: HTMLButtonElement): Promise<v
     const res = await call('POST', `/nodes/${encodeURIComponent(receipt.nodeId)}/receipts/ack`);
     if (res.status >= 200 && res.status < 300) {
       removeReceiptLocally(receipt.id);
-      setInboxError(null);
+      onError(null);
       void tick();
     } else {
-      setInboxError(`确认失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
+      onError(`确认失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
       btn.disabled = false;
     }
   } catch (error) {
-    setInboxError(`确认失败：${describeError(error)}`);
+    onError(`确认失败：${describeError(error)}`);
     btn.disabled = false;
   } finally {
     pending.delete(key);
+  }
+}
+
+// --- detail panel pending-receipts block ------------------------------------
+
+function setDetailReceiptsError(text: string | null): void {
+  detailReceiptsError = text;
+  if (!detailReceiptsErrorEl) return;
+  detailReceiptsErrorEl.textContent = text ?? '';
+  detailReceiptsErrorEl.hidden = !text;
+}
+
+/**
+ * Shows the selected node's pending receipts inline in the detail panel
+ * (`答` = reply, `定` = acknowledge / 看过即完成). Signature-guarded against
+ * the 1.5s poll so typing in a reply box is never interrupted; drafts live in
+ * `receiptDrafts` keyed by receipt id.
+ */
+function renderDetailReceipts(node: BpNode): void {
+  if (!detailReceiptsEl) return;
+  const mine = receiptsList.filter((receipt) => receipt.nodeId === node.id);
+  const sig = JSON.stringify([node.id, mine]);
+  if (sig !== detailReceiptsSignature) {
+    detailReceiptsSignature = sig;
+    setDetailReceiptsError(null);
+    detailReceiptsEl.hidden = mine.length === 0;
+    detailReceiptsTitleEl.textContent =
+      mine.length === 1
+        ? mine[0].kind === 'answer'
+          ? '待它回话（1）'
+          : '待确认 / 待处理（1）'
+        : `待它回话 / 待处理（${mine.length}）`;
+    detailReceiptsListEl.replaceChildren();
+    for (const receipt of mine) {
+      detailReceiptsListEl.append(buildReceiptItem(receipt, setDetailReceiptsError));
+    }
+  } else {
+    detailReceiptsEl.hidden = mine.length === 0;
+  }
+  if (mine.length === 0) setDetailReceiptsError(null);
+}
+
+function renderDetailReceiptsForSelected(): void {
+  if (!selectedId) return;
+  const node = currentState?.nodes.find((item) => item.id === selectedId);
+  if (node) renderDetailReceipts(node);
+}
+
+/** Polls GET /receipts for the detail panel block (and keeps the inbox list warm). */
+async function refreshReceipts(): Promise<void> {
+  if (receiptsLoading) return;
+  receiptsLoading = true;
+  try {
+    const res = await call('GET', '/receipts');
+    if (res.status >= 200 && res.status < 300 && res.json && Array.isArray(res.json.receipts)) {
+      receiptsList = res.json.receipts as BpReceipt[];
+      renderReceipts();
+      renderDetailReceiptsForSelected();
+    }
+  } catch {
+    /* transient; next tick retries */
+  } finally {
+    receiptsLoading = false;
   }
 }
 

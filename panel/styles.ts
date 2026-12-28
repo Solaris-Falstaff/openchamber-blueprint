@@ -1407,6 +1407,25 @@ select.bp-input { cursor: pointer; }
   white-space: nowrap;
 }
 
+/* ------------------------------------------ detail: pending receipts section */
+
+.bp-detail-receipts.bp-receipts-section {
+  flex: 0 0 auto;
+  max-height: 42%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: none;
+  border-bottom: 1px solid var(--bp-border);
+  background: color-mix(in srgb, var(--bp-wait) 7%, var(--bp-panel));
+}
+.bp-detail-receipts .bp-receipts-list { max-height: none; overflow: visible; }
+.bp-detail-receipts .bp-receipt-item { background: var(--bp-elevated); }
+.bp-detail-receipts-error { color: var(--bp-error); font-size: 12px; line-height: 1.4; }
+.bp-node .node-tree-status.is-clickable { cursor: pointer; text-decoration: underline dotted; }
+
 /* ----------------------------------------------- inbox: node receipts section */
 
 .bp-receipts-section {

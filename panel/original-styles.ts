@@ -170,7 +170,8 @@ export const ORIGINAL_STYLES = `
 .bp-node .nbrick.o-ask.live { animation: bp-orig-call 2.8s ease-in-out infinite; }
 
 /* selected + drag states (original .sel ring) */
-.bp-node .nbrick.sel {
+.bp-node .nbrick.sel,
+.bp-node.bp-selected > .nbrick {
   border-width: 1px;
   border-color: var(--selection-line);
   outline: 2px solid var(--selection-line);
@@ -401,8 +402,9 @@ export const ORIGINAL_STYLES = `
   --mark-edge: #B32620;
   --mark-ink: #310704;
 }
-.bp-node .nbrick.ncompact.ntree.is-marked:not(.sel) { box-shadow: var(--mark-ring); }
-.bp-node .nbrick.ncompact.ntree.is-marked.sel {
+.bp-node:not(.bp-selected) .nbrick.ncompact.ntree.is-marked:not(.sel) { box-shadow: var(--mark-ring); }
+.bp-node .nbrick.ncompact.ntree.is-marked.sel,
+.bp-node.bp-selected > .nbrick.ncompact.ntree.is-marked {
   box-shadow: var(--mark-ring), 0 6px 16px #0000001f;
   outline-offset: 7px;
 }

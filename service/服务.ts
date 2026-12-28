@@ -29,6 +29,7 @@ import {
   会话的节点,
   节点们,
   归属子节点,
+  连下面,
   上一层们,
   开节点,
   改节点,
@@ -3331,11 +3332,38 @@ async function handlePatchNode(req: http.IncomingMessage, res: http.ServerRespon
   const promptPatch = textField(body, 'prompt');
   const descriptionPatch = textField(body, 'description');
 
+  let parentPatch: { target: string | null } | undefined;
+  if ('parentId' in body) {
+    const raw = body.parentId;
+    if (raw === null) {
+      parentPatch = { target: null };
+    } else if (typeof raw === 'string' && raw.trim()) {
+      const parentLoc = locateById(raw.trim());
+      if (!parentLoc) throw new HttpError(400, 'parent-not-found', `父节点不存在: ${raw}`);
+      if (parentLoc.root !== root) {
+        throw new HttpError(400, 'invalid-parent', '父节点必须和当前节点在同一个项目目录');
+      }
+      if (parentLoc.编号 === 编号 || 连下面(db, 编号).includes(parentLoc.编号)) {
+        throw new HttpError(400, 'invalid-parent', '不能接在自己或自己的后代节点后面');
+      }
+      parentPatch = { target: parentLoc.编号 };
+    } else {
+      throw new HttpError(400, 'invalid-parent', 'parentId 必须是节点 id 字符串或 null');
+    }
+  }
+
   if (positionPatch) {
     try {
       设独立摆放(db, 编号, positionPatch.kind === 'clear' ? null : positionPatch.value);
     } catch (error) {
       throw new HttpError(400, 'invalid-position', messageOf(error));
+    }
+  }
+  if (parentPatch && parentPatch.target !== ((loc.节 as any)?.上一层 ?? null)) {
+    try {
+      挪节点(db, 编号, { 上一层: parentPatch.target, 谁: 你 });
+    } catch (error) {
+      throw new HttpError(400, 'invalid-parent', messageOf(error));
     }
   }
   if (nextTitle !== undefined) {

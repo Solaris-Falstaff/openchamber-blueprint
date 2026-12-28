@@ -4531,6 +4531,107 @@ async function runStandalone() {
       return `fresh dir catalogue: ${modelList.length} models, ${agentList.length} agents, directory forwarded`;
     });
 
+    await runCase('15h', 'PATCH /nodes/:id parentId: attaches an existing node under another (kernel 挪节点: 上一层/事件/分工表/结构变了), detaches to root, rejects self/descendant/missing/cross-dir, keeps title/description', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'parentPatchDir');
+      const otherDir = path.join(tmpRoot, 'parentPatchOtherDir');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(otherDir, { recursive: true });
+      const a = await createInDir('reg-挂载根A', dir);
+      const b = await createInDir('reg-挂载节点B', dir);
+      const c = await createInDir('reg-挂载子C', dir, '子', { parentId: a.id });
+      const other = await createInDir('reg-挂载外项目', otherDir);
+      const f = await createInDir('reg-挂载改字段F', dir);
+      const g = await createInDir('reg-挂载改字段G', dir);
+      try {
+        expect(a.number === 1 && b.number === 2 && c.number === 3 && f.number === 4 && g.number === 5, `numbering A/B/C/F/G=${a.number}/${b.number}/${c.number}/${f.number}/${g.number}`);
+        const startA = await invoke('POST', `/nodes/${encodeURIComponent(a.id)}/start`);
+        expectStatus(startA, 200, 'start A');
+
+        // Attach existing root B under A.
+        const attach = await invoke('PATCH', `/nodes/${encodeURIComponent(b.id)}`, { json: { parentId: a.id } });
+        expectStatus(attach, 200, 'PATCH B parentId=A');
+        expect(attach.json?.node?.parentId === a.id, `attach response parentId=${attach.json?.node?.parentId}`);
+        const st1 = await invoke('GET', '/state');
+        const b1 = (st1.json?.nodes ?? []).find((n) => n.id === b.id);
+        expect(b1?.parentId === a.id, `state B parentId=${b1?.parentId}`);
+        expect(kernelNodeById(dir, b.id)?.上一层 === 'N1', `kernel B 上一层=${kernelNodeById(dir, b.id)?.上一层}`);
+        const moveEvents1 = Number(kernelGet(dir, `SELECT COUNT(*) AS n FROM "事件" WHERE "种类" = '挪节点' AND "节点" = ?`, 'N2')?.n || 0);
+        expect(moveEvents1 >= 1, `挪节点 event missing for N2: ${moveEvents1}`);
+        const divText1 = fs.readFileSync(path.join(dir, '.blueprint', '分工表.md'), 'utf8');
+        expect(divText1.includes('  - N2「reg-挂载节点B」（orchestrator，接在 N1「reg-挂载根A」后面）'), `分工表 after attach=${divText1}`);
+        expect(divText1.includes('  - N3「reg-挂载子C」'), `分工表 C after attach=${divText1}`);
+
+        // New parent A sees the structure change on its next message.
+        const beforeSay1 = fakeOc.counters.prompts.length;
+        const say1 = await invoke('POST', `/nodes/${encodeURIComponent(a.id)}/say`, { json: { text: '挂载后' } });
+        expectStatus(say1, 200, 'say A after attach');
+        const p1 = fakeOc.counters.prompts.slice(beforeSay1).find((p) => p.sessionId === a.sessionId)?.text ?? '';
+        expect(p1.startsWith('【当前关系】\n【结构变了】\n'), `A say after attach should start with 结构变了: ${truncate(p1, 200)}`);
+        expect(p1.includes('直接下游 N2「reg-挂载节点B」'), `A say after attach downstream=${truncate(p1, 400)}`);
+
+        // Detach B back to a root node.
+        const detach = await invoke('PATCH', `/nodes/${encodeURIComponent(b.id)}`, { json: { parentId: null } });
+        expectStatus(detach, 200, 'PATCH B parentId=null');
+        expect(detach.json?.node?.parentId === null, `detach response parentId=${detach.json?.node?.parentId}`);
+        const st2 = await invoke('GET', '/state');
+        expect((st2.json?.nodes ?? []).find((n) => n.id === b.id)?.parentId === null, 'state B should be root after detach');
+        expect(kernelNodeById(dir, b.id)?.上一层 === null, `kernel B 上一层 after detach=${kernelNodeById(dir, b.id)?.上一层}`);
+        const divText2 = fs.readFileSync(path.join(dir, '.blueprint', '分工表.md'), 'utf8');
+        expect(!divText2.split('\n').some((line) => line.includes('N2「reg-挂载节点B」') && line.includes('接在')), `分工表 after detach should not indent B: ${divText2}`);
+        const beforeSay2 = fakeOc.counters.prompts.length;
+        const say2 = await invoke('POST', `/nodes/${encodeURIComponent(a.id)}/say`, { json: { text: '卸载后' } });
+        expectStatus(say2, 200, 'say A after detach');
+        const p2 = fakeOc.counters.prompts.slice(beforeSay2).find((p) => p.sessionId === a.sessionId)?.text ?? '';
+        expect(p2.startsWith('【当前关系】\n【结构变了】\n'), `A say after detach should start with 结构变了: ${truncate(p2, 200)}`);
+        expect(p2.includes('直接下游 N3「reg-挂载子C」') && !p2.includes('直接下游 N2「reg-挂载节点B」'), `A say after detach downstream=${truncate(p2, 400)}`);
+
+        // Validation errors (no state change).
+        const missing = await invoke('PATCH', `/nodes/${encodeURIComponent(b.id)}`, { json: { parentId: 'node-no-such-parent' } });
+        expectStatus(missing, 400, 'PATCH parentId missing');
+        expect(missing.json?.error === 'parent-not-found', `missing parent error=${missing.json?.error}`);
+        const cross = await invoke('PATCH', `/nodes/${encodeURIComponent(b.id)}`, { json: { parentId: other.id } });
+        expectStatus(cross, 400, 'PATCH parentId cross directory');
+        expect(cross.json?.error === 'invalid-parent', `cross-dir error=${cross.json?.error}`);
+        const self = await invoke('PATCH', `/nodes/${encodeURIComponent(a.id)}`, { json: { parentId: a.id } });
+        expectStatus(self, 400, 'PATCH parentId self');
+        expect(self.json?.error === 'invalid-parent', `self parent error=${self.json?.error}`);
+        const cycle = await invoke('PATCH', `/nodes/${encodeURIComponent(a.id)}`, { json: { parentId: c.id } });
+        expectStatus(cycle, 400, 'PATCH parentId descendant');
+        expect(cycle.json?.error === 'invalid-parent', `descendant parent error=${cycle.json?.error}`);
+        const badType = await invoke('PATCH', `/nodes/${encodeURIComponent(b.id)}`, { json: { parentId: 42 } });
+        expectStatus(badType, 400, 'PATCH parentId non-string');
+        expect(badType.json?.error === 'invalid-parent', `bad parent type error=${badType.json?.error}`);
+        const st3 = await invoke('GET', '/state');
+        const nodes3 = st3.json?.nodes ?? [];
+        expect(nodes3.find((n) => n.id === b.id)?.parentId === null && nodes3.find((n) => n.id === a.id)?.parentId === null, 'rejected parent patches must not change parentId');
+        expect(nodes3.find((n) => n.id === c.id)?.parentId === a.id, 'child C parent changed unexpectedly');
+
+        // Combined with title/description in a single PATCH.
+        const combined = await invoke('PATCH', `/nodes/${encodeURIComponent(g.id)}`, {
+          json: { parentId: f.id, title: 'reg-挂载改名G', description: '挂载后简介' },
+        });
+        expectStatus(combined, 200, 'PATCH parentId+title+description');
+        expect(
+          combined.json?.node?.parentId === f.id && combined.json?.node?.title === 'reg-挂载改名G' && combined.json?.node?.description === '挂载后简介',
+          `combined PATCH node=${truncate(JSON.stringify(combined.json?.node))}`,
+        );
+        const st4 = await invoke('GET', '/state');
+        const g4 = (st4.json?.nodes ?? []).find((n) => n.id === g.id);
+        expect(g4?.parentId === f.id && g4?.title === 'reg-挂载改名G' && g4?.description === '挂载后简介', `state after combined PATCH=${truncate(JSON.stringify(g4))}`);
+
+        // Same parent again is a no-op (no extra 挪节点 event / reorder).
+        const eventsBefore = Number(kernelGet(dir, `SELECT COUNT(*) AS n FROM "事件" WHERE "种类" = '挪节点' AND "节点" = ?`, 'N5')?.n || 0);
+        const same = await invoke('PATCH', `/nodes/${encodeURIComponent(g.id)}`, { json: { parentId: f.id } });
+        expectStatus(same, 200, 'PATCH same parentId');
+        const eventsAfter = Number(kernelGet(dir, `SELECT COUNT(*) AS n FROM "事件" WHERE "种类" = '挪节点' AND "节点" = ?`, 'N5')?.n || 0);
+        expect(eventsAfter === eventsBefore, `same-parent PATCH must not move again: ${eventsBefore} -> ${eventsAfter}`);
+        return 'attach B(N2) under A(N1): 上一层/连线/挪节点/分工表/结构变了 ok; detach to root ok; missing/cross-dir/self/descendant/bad-type 400; parentId+title+description combined ok; same parentId no-op';
+      } finally {
+        for (const node of [g, f, other, c, b, a]) await removeNodePermanently(node);
+      }
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();
