@@ -6273,7 +6273,7 @@ async function runHost() {
       return `elapsed=${(elapsed / 1000).toFixed(1)}s statusSeq=${statusSeq.join('->')} liveCurrentText=${currentText !== '' ? `"${truncate(currentText, 40)}"` : 'not caught (fast run)'} lastRun.text="${truncate(lastRunText, 60)}" lastRun.tools=${lastRunTools} messagesAssistant="${truncate(assistantText, 60)}" startedAt=${sawStartedAt} toolsSeen=${currentToolsSeen} reasoningLen=${currentReasoningLen}`;
     });
 
-    await runCase('15c', 'deleted session: POST /start -> 5xx + node error summary; POST /retry still 5xx and error stays; cleanup', async () => {
+    await runCase('15c', 'deleted session: POST /start auto-rebuilds a fresh OpenCode session and succeeds; POST /retry stays 200; cleanup', async () => {
       const prompt = '只回复一个词：pong。不要调用任何工具。';
       const node = await createHostNode(invoke, created, 'reg-失败-回归', prompt, null);
       const item = created.find((c) => c.id === node.id);
@@ -6294,36 +6294,45 @@ async function runHost() {
       expect(gone, `OpenCode session ${node.sessionId} did not disappear (GET not 404)`);
 
       const start = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`, { timeoutMs: 40000 });
-      expect(start.status >= 500 && start.status < 600, `start on deleted session expected 5xx, got ${start.status} body=${preview(start)}`);
-      expect(typeof start.json?.error === 'string' && start.json.error.length > 0, `start failure body=${preview(start)}`);
+      expectStatus(start, 200, 'start on deleted session auto-rebuilds');
+      expect(start.json?.ok === true, `start body=${preview(start)}`);
 
       const st1 = await invoke('GET', '/state');
-      expectStatus(st1, 200, 'GET /state after failed start');
+      expectStatus(st1, 200, 'GET /state after auto-rebuilt start');
       const n1 = (st1.json?.nodes ?? []).find((n) => n.id === node.id);
-      expect(n1?.status === 'error', `node status expected error, got ${truncate(JSON.stringify(n1))}`);
-      expect(typeof n1?.error === 'string' && n1.error.length > 0 && n1.error.length <= 301, `node error=${truncate(JSON.stringify(n1?.error))}`);
-      expect(n1.error.includes('404') || n1.error.includes('/prompt'), `error summary=${n1.error}`);
-      const live1 = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/live`);
-      expectStatus(live1, 200, 'GET /live in error state');
-      expect(
-        live1.json?.status === 'error' && typeof live1.json?.error === 'string' && live1.json.error.length > 0,
-        `live in error state=${truncate(JSON.stringify(live1.json))}`,
-      );
+      const rebuilt = n1?.sessionId;
+      expect(typeof rebuilt === 'string' && rebuilt.length > 0 && rebuilt !== node.sessionId, `session not rebuilt: ${truncate(JSON.stringify(n1))}`);
+      expect(n1?.status !== 'error', `node status after rebuild=${n1?.status} error=${n1?.error}`);
 
-      // retry on the deleted session still errors; error stays recorded
+      // the fresh OpenCode session answers the start prompt
+      let reply = '';
+      const tStart = Date.now();
+      while (Date.now() - tStart < 30000) {
+        const mres = await invoke('GET', `/nodes/${encodeURIComponent(node.id)}/messages`);
+        expectStatus(mres, 200, 'GET messages after auto-rebuild');
+        const asst = (mres.json?.messages ?? []).filter((m) => m.role === 'assistant' && typeof m.text === 'string' && m.text.trim() !== '');
+        if (asst.length > 0) {
+          reply = asst[asst.length - 1].text.trim();
+          break;
+        }
+        await sleep(1000);
+      }
+      expect(reply.length > 0, 'rebuilt session did not reply');
+
+      // retry keeps the rebuilt session and still succeeds
       const retry = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/retry`, { timeoutMs: 40000 });
-      expect(retry.status >= 500 && retry.status < 600, `retry on deleted session expected 5xx, got ${retry.status} body=${preview(retry)}`);
+      expectStatus(retry, 200, 'retry after auto-rebuild');
       const st2 = await invoke('GET', '/state');
-      expectStatus(st2, 200, 'GET /state after failed retry');
+      expectStatus(st2, 200, 'GET /state after retry');
       const n2 = (st2.json?.nodes ?? []).find((n) => n.id === node.id);
       expect(
-        n2?.status === 'error' && typeof n2?.error === 'string' && n2.error.length > 0,
+        n2?.sessionId === rebuilt && n2?.status !== 'error',
         `after retry node=${truncate(JSON.stringify(n2))}`,
       );
 
-      // cleanup: soft delete -> purge trash (session is already gone)
-      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
-      expectStatus(del, 200, 'DELETE failed node');
+      // cleanup: delete the node together with its rebuilt OpenCode session, then purge trash
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}?deleteSession=true`);
+      expectStatus(del, 200, 'DELETE rebuilt node');
       markDeleted(created, node.id);
       const purge = await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`);
       expectStatus(purge, 200, 'DELETE /trash failed node');
@@ -6334,7 +6343,7 @@ async function runHost() {
       expectStatus(trash3, 200, 'GET /trash after failed node cleanup');
       expect(!(trash3.json?.items ?? []).some((t) => t.id === node.id), 'failed node still in /trash after cleanup');
 
-      return `session deleted directly -> start HTTP ${start.status} (${start.json.error}); node error="${truncate(n1.error, 80)}" len=${n1.error.length}; live status=error; retry HTTP ${retry.status}, error kept; node+trash cleaned`;
+      return `session deleted directly -> start HTTP ${start.status} auto-rebuilt ${rebuilt} reply="${truncate(reply, 40)}"; retry HTTP ${retry.status}; node+session+trash cleaned`;
     });
 
     await runCase(16, 'POST /nodes/A/say -> 200; a new assistant reply arrives', async () => {
