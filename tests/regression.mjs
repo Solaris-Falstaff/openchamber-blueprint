@@ -238,8 +238,9 @@ function startFakeOpencode() {
    *  - failSessions makes prompt/interrupt fail (500) for those session ids only;
    *  - opDelayMs adds an artificial delay to every prompt/interrupt (concurrency checks);
    *  - sessionDeleteDelayMs delays DELETE /api/session/{sid}.
+   *  - agentEmptyResponses > 0 makes the next N GET /api/agent calls return { data: [] } (cold directory).
    */
-  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0, opDelayMs: 0, failSessions: new Set() };
+  const faults = { promptStatus: 0, promptBody: null, sessionDeleteDelayMs: 0, opDelayMs: 0, agentEmptyResponses: 0, failSessions: new Set() };
   const exposed = { sessions, active, counters, sseClients, models: FAKE_MODELS, agents: FAKE_AGENTS, faults };
   /** Pushes one `data: {json}` SSE frame to every subscriber (blueprint service). */
   exposed.pushEvent = (event) => {
@@ -306,6 +307,10 @@ function startFakeOpencode() {
     if (method === 'GET' && pathname === '/api/agent') {
       const directory = url.searchParams.get('location[directory]') ?? '';
       counters.agentListRequests.push({ directory });
+      if (faults.agentEmptyResponses > 0) {
+        faults.agentEmptyResponses -= 1;
+        return send(200, { location: { directory }, data: [] });
+      }
       return send(200, { location: { directory }, data: FAKE_AGENTS });
     }
     if (method === 'POST' && pathname === '/api/session') {
@@ -3540,6 +3545,154 @@ async function runStandalone() {
       await removeNodePermanently({ id: childId });
       await removeNodePermanently(node);
       return `opening(identity+position+folder+nodefile+memory+分工表+开工+prompt), second start 继续, structure change -> 结构变了+分工表, then plain`;
+    });
+
+    await runCase('14e', 'turn-end on session.execution.succeeded (no session.idle): receipt 答/定, lastNote, receiptCount, late-idle dedupe, next turn replaces', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'succDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const node = await createInDir('reg-轮末-succ', dir);
+      const sid = node.sessionId;
+      const pushEvt = (type, data) =>
+        fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+      const appendAssistant = (text) => {
+        const session = fakeOc.sessions.get(sid);
+        expect(session, `fake session ${sid} missing`);
+        session.messages.push({
+          id: `msg-${sid}-a-${session.messages.length + 1}`,
+          type: 'assistant',
+          content: [{ type: 'text', text }],
+          time: Date.now(),
+        });
+      };
+      const pendingForNode = async () => {
+        const r = await invoke('GET', '/receipts');
+        expectStatus(r, 200, 'GET /receipts (14e)');
+        return (r.json?.receipts ?? []).filter((x) => x.nodeId === node.id);
+      };
+      try {
+        // Round 1: succeeded only (OpenCode v2 never sends session.idle) -> answer receipt + lastNote.
+        appendAssistant('第一段近况。\n\n要开始吗？');
+        pushEvt('session.execution.started', { sessionID: sid });
+        pushEvt('session.execution.succeeded', { sessionID: sid });
+        const r1 = await waitFor('answer receipt after execution.succeeded', async () => {
+          const list = await pendingForNode();
+          return list.length === 1 && list[0].kind === 'answer' && list[0].text === '要开始吗？' ? list[0] : null;
+        });
+        const st1 = await invoke('GET', '/state');
+        const n1 = (st1.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(n1?.lastNote === '第一段近况。' && n1?.receiptCount === 1, `state after succeeded=${truncate(JSON.stringify(n1))}`);
+        expect(typeof st1.json?.receiptCount === 'number' && st1.json.receiptCount >= 1, `top-level receiptCount=${st1.json?.receiptCount}`);
+
+        // Same turn: a late session.idle must not create/replace again (dedupe).
+        pushEvt('session.idle', { sessionID: sid });
+        await sleep(300);
+        const afterLateIdle = await pendingForNode();
+        expect(afterLateIdle.length === 1 && afterLateIdle[0].id === r1.id && afterLateIdle[0].kind === 'answer', `late idle changed receipts: ${truncate(JSON.stringify(afterLateIdle))}`);
+
+        // Round 2: started clears the dedupe marker -> succeeded replaces pending with confirm + updates lastNote.
+        appendAssistant('第二轮干完了。');
+        pushEvt('session.execution.started', { sessionID: sid });
+        pushEvt('session.execution.succeeded', { sessionID: sid });
+        const r2 = await waitFor('confirm receipt after second succeeded (replaces old pending)', async () => {
+          const list = await pendingForNode();
+          return list.length === 1 && list[0].id !== r1.id && list[0].kind === 'confirm' && list[0].text === '第二轮干完了。' ? list[0] : null;
+        });
+        const st2 = await invoke('GET', '/state');
+        const n2 = (st2.json?.nodes ?? []).find((n) => n.id === node.id);
+        expect(n2?.lastNote === '第二轮干完了。' && n2?.receiptCount === 1, `state after round2=${truncate(JSON.stringify(n2))}`);
+
+        // Failed turn must NOT trigger turn-end: the round-2 receipt stays.
+        appendAssistant('失败轮的提问吗？');
+        pushEvt('session.execution.started', { sessionID: sid });
+        pushEvt('session.execution.failed', { sessionID: sid, error: { type: 'runtime', message: 'simulated turn failure' } });
+        await sleep(300);
+        const afterFailed = await pendingForNode();
+        expect(afterFailed.length === 1 && afterFailed[0].id === r2.id && afterFailed[0].text === '第二轮干完了。', `failed turn must not create a receipt: ${truncate(JSON.stringify(afterFailed))}`);
+
+        // Recovery: started + succeeded again processes the pending new turn.
+        pushEvt('session.execution.started', { sessionID: sid });
+        pushEvt('session.execution.succeeded', { sessionID: sid });
+        const r3 = await waitFor('answer receipt after recovered succeeded', async () => {
+          const list = await pendingForNode();
+          return list.length === 1 && list[0].id !== r2.id && list[0].kind === 'answer' && list[0].text === '失败轮的提问吗？' ? list[0] : null;
+        });
+        expect(r3.kind === 'answer', `recovered kind=${r3.kind}`);
+        return `succeeded -> answer receipt + lastNote + receiptCount=1; late idle deduped; next turn replaced with confirm; failed turn no receipt; recovered turn answer`;
+      } finally {
+        await removeNodePermanently(node);
+      }
+    });
+
+    await runCase('14f', 'reply note: execution.started + execution.succeeded (no idle) marks note replied and sends 纸条回话 to sender', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'succNoteDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const parent = await createInDir('reg-纸条父succ', dir);
+      const target = await createInDir('reg-纸条子succ', dir);
+      const pushEvt = (type, data) =>
+        fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+      try {
+        const pn = await invoke('POST', '/tools/pass-note', { json: { sessionId: parent.sessionId, to: 'N2', text: '请回话：告诉我结果', reply: true } });
+        expectStatus(pn, 200, 'pass_note reply:true (14f)');
+        const labelMatch = /纸条 (P\d+) 送到 N2 了/.exec(String(pn.json?.text ?? ''));
+        expect(labelMatch, `pass_note receipt=${preview(pn)}`);
+        const noteLabel = labelMatch[1];
+        const tsession = fakeOc.sessions.get(target.sessionId);
+        expect(tsession, 'target fake session missing');
+        tsession.messages.push({
+          id: `msg-${target.sessionId}-a-1`,
+          type: 'assistant',
+          content: [{ type: 'text', text: '做完了，结果在这里。' }],
+          time: Date.now(),
+        });
+        pushEvt('session.execution.started', { sessionID: target.sessionId });
+        pushEvt('session.execution.succeeded', { sessionID: target.sessionId });
+        const back = await waitFor('纸条回话 prompt to sender after execution.succeeded', async () => {
+          const list = fakeOc.counters.prompts.filter((p) => p.sessionId === parent.sessionId);
+          return list.find((p) => p.text.includes('【纸条回话】')) ?? null;
+        });
+        expect(
+          back.text.includes(`N2「reg-纸条子succ」做完了你递的纸条 ${noteLabel}，它最后说：`) && back.text.includes('做完了，结果在这里。'),
+          `纸条回话 prompt=${truncate(back.text, 500)}`,
+        );
+        const notesRes = await invoke('GET', '/notes');
+        const note = (notesRes.json?.notes ?? []).find(
+          (n) => n.toNodeId === target.id && n.reply === true && n.replyText === '做完了，结果在这里。',
+        );
+        expect(note && note.status === 'replied' && typeof note.repliedAt === 'number', `note after succeeded=${truncate(JSON.stringify(note))}`);
+        const receiptsRes = await invoke('GET', '/receipts');
+        expect(
+          (receiptsRes.json?.receipts ?? []).some((x) => x.nodeId === target.id && x.kind === 'confirm'),
+          `target confirm receipt missing: ${truncate(JSON.stringify(receiptsRes.json?.receipts))}`,
+        );
+        await removeNodePermanently(target);
+        await removeNodePermanently(parent);
+        return `note P1 replied on execution.succeeded (no idle); sender got 纸条回话 with target last text; target confirm receipt present`;
+      } finally {
+        // created[] cleanup in cleanupStandalone handles leftovers if an assertion failed
+      }
+    });
+
+    await runCase('14g', 'fetchAgents: empty /api/agent result is not cached (cold directory retry refetches)', async () => {
+      const coldDir = path.join(tmpRoot, 'agentsColdDir');
+      fs.mkdirSync(coldDir, { recursive: true });
+      const reqBefore = fakeOc.counters.agentListRequests.length;
+      fakeOc.faults.agentEmptyResponses = 1;
+      try {
+        const first = await invoke('GET', `/agents?directory=${encodeURIComponent(coldDir)}`);
+        expectStatus(first, 200, 'GET /agents (cold empty)');
+        expect(Array.isArray(first.json?.agents) && first.json.agents.length === 0, `first /agents expected [], got ${truncate(JSON.stringify(first.json))}`);
+        const second = await invoke('GET', `/agents?directory=${encodeURIComponent(coldDir)}`);
+        expectStatus(second, 200, 'GET /agents (retry)');
+        const ids = (second.json?.agents ?? []).map((a) => a.id);
+        expect(ids.length === FAKE_AGENTS.length - 4 && ids.includes('orchestrator'), `second /agents expected full list, got ${truncate(JSON.stringify(ids))}`);
+        const upstream = fakeOc.counters.agentListRequests.length - reqBefore;
+        expect(upstream === 2, `expected 2 upstream /api/agent calls (empty result not cached), got ${upstream}`);
+        return `first=[] then ${ids.length} agents with 2 upstream calls (empty result not cached)`;
+      } finally {
+        fakeOc.faults.agentEmptyResponses = 0;
+      }
     });
 
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');

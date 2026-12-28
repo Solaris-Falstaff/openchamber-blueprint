@@ -601,7 +601,15 @@ async function fetchAgents(directory: string, force = false): Promise<AgentInfo[
     const name = typeof record.name === 'string' && record.name ? record.name : id;
     agents.push({ id, name });
   }
-  agentsCache = { at: now, directory, agents };
+  // An empty result can come from a cold directory (`/api/agent` returns []
+  // the first time a never-opened project directory is queried): never cache
+  // it, so the next request fetches again instead of serving "no agents" for
+  // the whole TTL.
+  if (agents.length > 0) {
+    agentsCache = { at: now, directory, agents };
+  } else if (agentsCache && agentsCache.directory === directory) {
+    agentsCache = null;
+  }
   return agents;
 }
 
@@ -847,11 +855,53 @@ function loadStore(): StoreFile {
   };
 }
 
+let saveStoreCounter = 0;
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    /* ignore: best-effort wait only */
+  }
+}
+
+/**
+ * Atomic write of the store. On Windows `rename` over an existing file fails
+ * with EPERM/EACCES/EBUSY while another process (tests, editors) momentarily
+ * reads it, so retry a few times and fall back to an in-place overwrite.
+ */
 function saveStore(store: StoreFile): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmp, STORE_FILE);
+  const text = JSON.stringify(store, null, 2);
+  saveStoreCounter = (saveStoreCounter + 1) % 1_000_000;
+  const tmp = `${STORE_FILE}.${process.pid}.${saveStoreCounter}.tmp`;
+  fs.writeFileSync(tmp, text, 'utf8');
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.renameSync(tmp, STORE_FILE);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          /* ignore */
+        }
+        throw error;
+      }
+      sleepSync(15);
+    }
+  }
+  try {
+    fs.writeFileSync(STORE_FILE, text, 'utf8');
+  } finally {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 function receiptCountFor(receipts: Receipt[] | undefined, nodeId: string): number {
@@ -1299,9 +1349,24 @@ function settleReceipts(store: StoreFile, nodeId: string, status: ReceiptStatus,
 /** `session.idle` already handled since the last busy/start/prompt for this session. */
 const idleHandled = new Set<string>();
 
-/** Marks the session busy again so the next `session.idle` is processed once. */
+/** Marks the session busy again so the next turn end is processed once. */
 function markTurnActivity(sessionId: string | null | undefined): void {
   if (sessionId) idleHandled.delete(sessionId);
+}
+
+/**
+ * Runs the turn-end hook once per turn. Triggered by `session.execution.succeeded`
+ * (what OpenCode v2 actually pushes at turn end) and, for older hosts that still
+ * send it, by `session.idle`; whichever arrives first wins and the other is ignored
+ * until `session.execution.started` / a prompt we send clears the marker.
+ * Failed and interrupted turns never call this.
+ */
+function triggerTurnEnd(sessionId: string): void {
+  if (idleHandled.has(sessionId)) return;
+  idleHandled.add(sessionId);
+  void handleNodeTurnEnd(sessionId).catch((error: unknown) => {
+    console.error(`[blueprint] turn-end handling failed for ${sessionId}: ${messageOf(error)}`);
+  });
 }
 
 function availableAgentsText(agents: AgentInfo[]): string {
@@ -1342,16 +1407,22 @@ async function fetchLastAssistantText(sessionId: string): Promise<string> {
 }
 
 /**
- * Turn end hook (once per turn, driven by `session.idle`):
+ * Turn end hook (once per turn, triggered by `session.execution.succeeded` —
+ * the event OpenCode v2 actually emits at the end of a turn — or by
+ * `session.idle` on older hosts):
  *  - receipt (答/定) for the node, replacing any previous pending one;
  *  - lastNote (first paragraph, <=80 chars) written back and into 分工表;
  *  - reply notes (纸条) marked replied and answered to their senders.
  */
 async function handleNodeTurnEnd(sessionId: string): Promise<void> {
-  const store = loadStore();
-  const node = store.nodes.find((item) => item.sessionId === sessionId);
-  if (!node) return;
+  const initial = loadStore();
+  const initialNode = initial.nodes.find((item) => item.sessionId === sessionId);
+  if (!initialNode) return;
   const text = (await fetchLastAssistantText(sessionId)).trim();
+  // Reload after the async message read so a concurrent store change is not overwritten.
+  const store = loadStore();
+  const node = store.nodes.find((item) => item.id === initialNode.id);
+  if (!node) return;
   const now = Date.now();
   const firstParagraph = paragraphsOf(text)[0] ?? '';
   const lastParagraph = paragraphsOf(text).pop() ?? '';
@@ -2793,13 +2864,8 @@ function handleStreamEvent(raw: unknown): void {
       if (!sessionID) return;
       sseBusy.set(sessionID, false);
       finishLiveRun(sessionID);
-      // Turn end: handle once per turn (session.execution.succeeded does not trigger it).
-      if (!idleHandled.has(sessionID)) {
-        idleHandled.add(sessionID);
-        void handleNodeTurnEnd(sessionID).catch((error: unknown) => {
-          console.error(`[blueprint] turn-end handling failed for ${sessionID}: ${messageOf(error)}`);
-        });
-      }
+      // Compatibility with hosts that still emit session.idle (deduped with execution.succeeded).
+      triggerTurnEnd(sessionID);
       return;
     }
     case 'session.execution.started': {
@@ -2817,6 +2883,8 @@ function handleStreamEvent(raw: unknown): void {
       sseBusy.set(sessionID, false);
       clearSessionError(sessionID);
       finishLiveRun(sessionID);
+      // OpenCode v2 turn end (no session.idle is sent); deduped if idle follows.
+      triggerTurnEnd(sessionID);
       return;
     }
     case 'session.execution.failed': {

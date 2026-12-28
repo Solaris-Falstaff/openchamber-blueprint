@@ -367,7 +367,11 @@ async function fetchAgents(directory, force = false) {
     const name = typeof record.name === "string" && record.name ? record.name : id;
     agents.push({ id, name });
   }
-  agentsCache = { at: now, directory, agents };
+  if (agents.length > 0) {
+    agentsCache = { at: now, directory, agents };
+  } else if (agentsCache && agentsCache.directory === directory) {
+    agentsCache = null;
+  }
   return agents;
 }
 async function validateAgent(raw, directory) {
@@ -604,11 +608,40 @@ function loadStore() {
     receipts: []
   };
 }
+var saveStoreCounter = 0;
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {}
+}
 function saveStore(store) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = `${STORE_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
-  fs.renameSync(tmp, STORE_FILE);
+  const text = JSON.stringify(store, null, 2);
+  saveStoreCounter = (saveStoreCounter + 1) % 1e6;
+  const tmp = `${STORE_FILE}.${process.pid}.${saveStoreCounter}.tmp`;
+  fs.writeFileSync(tmp, text, "utf8");
+  for (let attempt = 0;attempt < 10; attempt += 1) {
+    try {
+      fs.renameSync(tmp, STORE_FILE);
+      return;
+    } catch (error) {
+      const code = error?.code;
+      if (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {}
+        throw error;
+      }
+      sleepSync(15);
+    }
+  }
+  try {
+    fs.writeFileSync(STORE_FILE, text, "utf8");
+  } finally {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+  }
 }
 function receiptCountFor(receipts, nodeId) {
   if (!Array.isArray(receipts))
@@ -975,6 +1008,14 @@ function markTurnActivity(sessionId) {
   if (sessionId)
     idleHandled.delete(sessionId);
 }
+function triggerTurnEnd(sessionId) {
+  if (idleHandled.has(sessionId))
+    return;
+  idleHandled.add(sessionId);
+  handleNodeTurnEnd(sessionId).catch((error) => {
+    console.error(`[blueprint] turn-end handling failed for ${sessionId}: ${messageOf(error)}`);
+  });
+}
 function availableAgentsText(agents) {
   if (!agents.length)
     return "当前没有可用 Agent，请用户在「Agent 选择」检查。仍可改名或删除已有节点。";
@@ -1008,11 +1049,15 @@ async function fetchLastAssistantText(sessionId) {
   return "";
 }
 async function handleNodeTurnEnd(sessionId) {
-  const store = loadStore();
-  const node = store.nodes.find((item) => item.sessionId === sessionId);
-  if (!node)
+  const initial = loadStore();
+  const initialNode = initial.nodes.find((item) => item.sessionId === sessionId);
+  if (!initialNode)
     return;
   const text = (await fetchLastAssistantText(sessionId)).trim();
+  const store = loadStore();
+  const node = store.nodes.find((item) => item.id === initialNode.id);
+  if (!node)
+    return;
   const now = Date.now();
   const firstParagraph = paragraphsOf(text)[0] ?? "";
   const lastParagraph = paragraphsOf(text).pop() ?? "";
@@ -2350,12 +2395,7 @@ function handleStreamEvent(raw) {
         return;
       sseBusy.set(sessionID, false);
       finishLiveRun(sessionID);
-      if (!idleHandled.has(sessionID)) {
-        idleHandled.add(sessionID);
-        handleNodeTurnEnd(sessionID).catch((error) => {
-          console.error(`[blueprint] turn-end handling failed for ${sessionID}: ${messageOf(error)}`);
-        });
-      }
+      triggerTurnEnd(sessionID);
       return;
     }
     case "session.execution.started": {
@@ -2375,6 +2415,7 @@ function handleStreamEvent(raw) {
       sseBusy.set(sessionID, false);
       clearSessionError(sessionID);
       finishLiveRun(sessionID);
+      triggerTurnEnd(sessionID);
       return;
     }
     case "session.execution.failed": {
