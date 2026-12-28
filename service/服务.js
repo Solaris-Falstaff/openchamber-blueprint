@@ -394,6 +394,32 @@ async function validateModel(raw, directory) {
 }
 const AGENTS_TTL_MS = 30000;
 let agentsCache = null;
+const AGENT_VALIDATE_RETRIES = 5;
+const GENERIC_BUILTIN_AGENT_IDS = new Set(["build", "general", "explore", "plan"]);
+function looksIncompleteAgentList(agents) {
+  if (agents.length === 0)
+    return false;
+  if (agents.every((agent) => GENERIC_BUILTIN_AGENT_IDS.has(agent.id)))
+    return true;
+  return !agents.some((agent) => agent.id === "orchestrator");
+}
+function mergeAgentLists(base, extra) {
+  const out = [];
+  const seen = new Set;
+  for (const agent of [...base, ...extra]) {
+    if (!agent || !agent.id || seen.has(agent.id))
+      continue;
+    seen.add(agent.id);
+    out.push(agent);
+  }
+  return out;
+}
+function mergeAgentsWithGlobal(locationAgents, globalAgents) {
+  if (globalAgents.length === 0)
+    return locationAgents;
+  const extras = looksIncompleteAgentList(locationAgents) ? locationAgents.filter((agent) => !GENERIC_BUILTIN_AGENT_IDS.has(agent.id)) : locationAgents;
+  return mergeAgentLists(globalAgents, extras);
+}
 const INTERNAL_AGENTS = ["compaction", "title", "summary", "openchamber-private-review"];
 function isInternalAgent(id) {
   return INTERNAL_AGENTS.includes(id);
@@ -430,6 +456,34 @@ async function fetchAgents(directory, force = false) {
   }
   if (agents.length === 0) {
     agents = await fetchAgentsOnce(null);
+  } else if (looksIncompleteAgentList(agents)) {
+    let attempts = 0;
+    while (looksIncompleteAgentList(agents) && attempts < EMPTY_CATALOG_RETRIES) {
+      await waitForEmptyCatalogRetry();
+      attempts += 1;
+      try {
+        agents = await fetchAgentsOnce(directory);
+      } catch {
+        break;
+      }
+    }
+    if (looksIncompleteAgentList(agents)) {
+      try {
+        const globalAgents = await fetchAgentsOnce(null);
+        if (globalAgents.length > 0) {
+          agents = mergeAgentsWithGlobal(agents, globalAgents);
+        } else {
+          if (agentsCache && agentsCache.directory === directory)
+            agentsCache = null;
+          return agents;
+        }
+      } catch (error) {
+        console.warn(`[blueprint] 残缺 agent 列表补全失败 (${directory}): ${messageOf(error)}`);
+        if (agentsCache && agentsCache.directory === directory)
+          agentsCache = null;
+        return agents;
+      }
+    }
   }
   if (agents.length > 0) {
     agentsCache = { at: Date.now(), directory, agents };
@@ -446,11 +500,31 @@ async function validateAgent(raw, directory) {
   if (isInternalAgent(id)) {
     throw new HttpError(400, "invalid-agent", `内部 agent 不可用作节点类型: ${id}`);
   }
-  const agents = await fetchAgents(directory);
-  if (!agents.some((item) => item.id === id)) {
-    throw new HttpError(400, "invalid-agent", `agent 不存在: ${id}`);
+  let agents = await fetchAgents(directory);
+  if (agents.some((item) => item.id === id))
+    return id;
+  for (let attempt = 0;attempt < AGENT_VALIDATE_RETRIES; attempt += 1) {
+    await waitForEmptyCatalogRetry();
+    try {
+      agents = await fetchAgents(directory, true);
+    } catch (error) {
+      console.warn(`[blueprint] 校验 agent ${id} 时强制重拉失败 (${directory}): ${messageOf(error)}`);
+      break;
+    }
+    if (agents.some((item) => item.id === id))
+      return id;
   }
-  return id;
+  try {
+    const globalAgents = await fetchAgentsOnce(null);
+    if (globalAgents.some((item) => item.id === id)) {
+      const merged = mergeAgentsWithGlobal(agents, globalAgents);
+      agentsCache = { at: Date.now(), directory, agents: merged };
+      return id;
+    }
+  } catch (error) {
+    console.warn(`[blueprint] 校验 agent ${id} 时读取全局列表失败: ${messageOf(error)}`);
+  }
+  throw new HttpError(400, "invalid-agent", `agent 不存在: ${id}`);
 }
 function sanitizeStoredModel(value) {
   if (!value || typeof value !== "object" || Array.isArray(value))

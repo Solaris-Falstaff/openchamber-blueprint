@@ -598,6 +598,49 @@ async function validateModel(raw: unknown, directory: string): Promise<NodeModel
 const AGENTS_TTL_MS = 30_000;
 let agentsCache: { at: number; directory: string; agents: AgentInfo[] } | null = null;
 
+/** How many forced refetches validateAgent() does before falling back to the global catalogue. */
+const AGENT_VALIDATE_RETRIES = 5;
+
+/**
+ * Generic OpenCode built-in agent ids. A never-opened project directory can
+ * answer only this built-in subset (e.g. build/general/explore/plan) on its
+ * first `/api/agent?location[directory]` call instead of the configured list;
+ * a list made up only of these ids or missing `orchestrator` is treated as a
+ * possibly-incomplete cold-directory response.
+ */
+const GENERIC_BUILTIN_AGENT_IDS: ReadonlySet<string> = new Set(['build', 'general', 'explore', 'plan']);
+
+function looksIncompleteAgentList(agents: AgentInfo[]): boolean {
+  if (agents.length === 0) return false;
+  if (agents.every((agent) => GENERIC_BUILTIN_AGENT_IDS.has(agent.id))) return true;
+  return !agents.some((agent) => agent.id === 'orchestrator');
+}
+
+function mergeAgentLists(base: AgentInfo[], extra: AgentInfo[]): AgentInfo[] {
+  const out: AgentInfo[] = [];
+  const seen = new Set<string>();
+  for (const agent of [...base, ...extra]) {
+    if (!agent || !agent.id || seen.has(agent.id)) continue;
+    seen.add(agent.id);
+    out.push(agent);
+  }
+  return out;
+}
+
+/**
+ * Combines a directory's catalogue with the global one. The global list is the
+ * base (OpenCode agent config is user/machine level); directory-only extras are
+ * kept, except the generic built-in ids when the directory list looked like the
+ * cold partial fallback (those are scaffolding, not configured node types).
+ */
+function mergeAgentsWithGlobal(locationAgents: AgentInfo[], globalAgents: AgentInfo[]): AgentInfo[] {
+  if (globalAgents.length === 0) return locationAgents;
+  const extras = looksIncompleteAgentList(locationAgents)
+    ? locationAgents.filter((agent) => !GENERIC_BUILTIN_AGENT_IDS.has(agent.id))
+    : locationAgents;
+  return mergeAgentLists(globalAgents, extras);
+}
+
 /**
  * Built-in OpenCode agents that are internal plumbing rather than a node type
  * the user should pick: context compaction, session title generation, session
@@ -647,6 +690,33 @@ async function fetchAgents(directory: string, force = false): Promise<AgentInfo[
   if (agents.length === 0) {
     // Still empty: fall back to the global catalogue (request without location).
     agents = await fetchAgentsOnce(null);
+  } else if (looksIncompleteAgentList(agents)) {
+    // Another cold-directory failure mode: the first location response is a
+    // non-empty generic built-in subset (build/general/explore/plan) instead of
+    // the configured agents. Retry briefly in-request; if it stays partial,
+    // merge with the global catalogue so the complete list is returned + cached.
+    let attempts = 0;
+    while (looksIncompleteAgentList(agents) && attempts < EMPTY_CATALOG_RETRIES) {
+      await waitForEmptyCatalogRetry();
+      attempts += 1;
+      try { agents = await fetchAgentsOnce(directory); } catch { break; }
+    }
+    if (looksIncompleteAgentList(agents)) {
+      try {
+        const globalAgents = await fetchAgentsOnce(null);
+        if (globalAgents.length > 0) {
+          agents = mergeAgentsWithGlobal(agents, globalAgents);
+        } else {
+          // No usable global list either: return the partial list once, never cache it.
+          if (agentsCache && agentsCache.directory === directory) agentsCache = null;
+          return agents;
+        }
+      } catch (error) {
+        console.warn(`[blueprint] 残缺 agent 列表补全失败 (${directory}): ${messageOf(error)}`);
+        if (agentsCache && agentsCache.directory === directory) agentsCache = null;
+        return agents;
+      }
+    }
   }
   // An empty result (still empty after retries + fallback) is never cached, so
   // the next request fetches again instead of serving "no agents" for the TTL.
@@ -661,6 +731,11 @@ async function fetchAgents(directory: string, force = false): Promise<AgentInfo[
 /**
  * Validates that `raw` is an agent id from `GET /api/agent` and not one of the
  * internal plumbing agents. Returns the trimmed id.
+ *
+ * A cold directory may keep serving an incomplete list for a while: when the id
+ * is missing, force-refetch the directory catalogue a few times, then check the
+ * global catalogue (no location). If the global list has it, accept it and heal
+ * the directory cache with the merged complete list.
  */
 async function validateAgent(raw: unknown, directory: string): Promise<string> {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -670,11 +745,29 @@ async function validateAgent(raw: unknown, directory: string): Promise<string> {
   if (isInternalAgent(id)) {
     throw new HttpError(400, 'invalid-agent', `内部 agent 不可用作节点类型: ${id}`);
   }
-  const agents = await fetchAgents(directory);
-  if (!agents.some((item) => item.id === id)) {
-    throw new HttpError(400, 'invalid-agent', `agent 不存在: ${id}`);
+  let agents = await fetchAgents(directory);
+  if (agents.some((item) => item.id === id)) return id;
+  for (let attempt = 0; attempt < AGENT_VALIDATE_RETRIES; attempt += 1) {
+    await waitForEmptyCatalogRetry();
+    try {
+      agents = await fetchAgents(directory, true);
+    } catch (error) {
+      console.warn(`[blueprint] 校验 agent ${id} 时强制重拉失败 (${directory}): ${messageOf(error)}`);
+      break;
+    }
+    if (agents.some((item) => item.id === id)) return id;
   }
-  return id;
+  try {
+    const globalAgents = await fetchAgentsOnce(null);
+    if (globalAgents.some((item) => item.id === id)) {
+      const merged = mergeAgentsWithGlobal(agents, globalAgents);
+      agentsCache = { at: Date.now(), directory, agents: merged };
+      return id;
+    }
+  } catch (error) {
+    console.warn(`[blueprint] 校验 agent ${id} 时读取全局列表失败: ${messageOf(error)}`);
+  }
+  throw new HttpError(400, 'invalid-agent', `agent 不存在: ${id}`);
 }
 
 

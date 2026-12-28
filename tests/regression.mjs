@@ -304,6 +304,11 @@ function startFakeOpencode() {
     opDelayMs: 0,
     agentEmptyResponses: 0,
     agentEmptyByDirectory: {},
+    // Cold-directory partial built-in list mode: first N location calls answer only
+    // build/general/explore/plan instead of the configured agents.
+    agentPartialByDirectory: {},
+    // Directory list with one configured agent omitted (for validateAgent's global fallback).
+    agentOmitByDirectory: {},
     modelEmptyResponses: 0,
     modelEmptyByDirectory: {},
     messageStatus: 0,
@@ -384,6 +389,22 @@ function startFakeOpencode() {
     if (method === 'GET' && pathname === '/api/agent') {
       const directory = url.searchParams.get('location[directory]') ?? '';
       counters.agentListRequests.push({ directory });
+      const partialRemaining = Number(faults.agentPartialByDirectory[directory] ?? 0);
+      if (partialRemaining > 0) {
+        faults.agentPartialByDirectory[directory] = partialRemaining - 1;
+        const partial = [
+          { id: 'build', name: 'Build', mode: 'primary', hidden: false },
+          { id: 'general', name: 'General', mode: 'primary', hidden: false },
+          { id: 'explore', name: 'Explore', mode: 'primary', hidden: false },
+          { id: 'plan', name: 'Plan', mode: 'primary', hidden: false },
+        ];
+        return send(200, { location: { directory }, data: partial });
+      }
+      const omitRemaining = Number(faults.agentOmitByDirectory[directory] ?? 0);
+      if (omitRemaining > 0) {
+        faults.agentOmitByDirectory[directory] = omitRemaining - 1;
+        return send(200, { location: { directory }, data: FAKE_AGENTS.filter((a) => a.id !== 'oracle') });
+      }
       const perDirRemaining = Number(faults.agentEmptyByDirectory[directory] ?? 0);
       if (perDirRemaining > 0) {
         faults.agentEmptyByDirectory[directory] = perDirRemaining - 1;
@@ -4818,6 +4839,116 @@ async function runStandalone() {
       } finally {
         delete fakeOc.faults.modelEmptyByDirectory[fallbackDir];
       }
+    });
+
+    await runCase('15k', 'agents cold partial list: non-empty generic builtin subset (build/general/explore/plan) is retried in-request, merged with global; POST /nodes succeeds; validateAgent force-refetches then uses global fallback and heals cache; full list cached', async () => {
+      const internal = ['compaction', 'title', 'summary', 'openchamber-private-review'];
+      const fullIds = FAKE_AGENTS.filter((a) => !internal.includes(a.id)).map((a) => a.id);
+      const expectFullAgents = (list, label) => {
+        const ids = (list ?? []).map((a) => a.id);
+        expect(ids.length === fullIds.length, `${label}: expected ${fullIds.length} agents, got ${truncate(JSON.stringify(ids))}`);
+        for (const id of fullIds) {
+          expect(ids.includes(id), `${label}: missing ${id}: ${truncate(JSON.stringify(ids))}`);
+        }
+        for (const bad of [...internal, 'general', 'explore']) {
+          expect(!ids.includes(bad), `${label}: unexpected agent ${bad} leaked: ${truncate(JSON.stringify(ids))}`);
+        }
+      };
+
+      // 1) Transient partial: first location call answers the 4 generic builtins, next returns the full list.
+      //    POST /nodes with agent=orchestrator must retry inside fetchAgents and succeed 201.
+      const dir1 = path.join(tmpRoot, 'agentPartialTransientDir');
+      fs.mkdirSync(dir1, { recursive: true });
+      fakeOc.faults.agentPartialByDirectory[dir1] = 1;
+      const before1 = fakeOc.counters.agentListRequests.length;
+      let node1 = null;
+      try {
+        const res1 = await invoke('POST', '/nodes', {
+          json: { title: 'reg-残缺agent-临时', prompt: '只回复一个词：pong。', directory: dir1, agent: 'orchestrator' },
+        });
+        expectStatus(res1, 201, 'POST /nodes in transient partial cold dir');
+        node1 = res1.json?.node;
+        expect(node1?.id && node1?.sessionId && node1?.agent === 'orchestrator', `partial cold POST node=${truncate(JSON.stringify(node1))}`);
+        created.push({ id: node1.id, sessionId: node1.sessionId, deleted: false });
+      } finally {
+        delete fakeOc.faults.agentPartialByDirectory[dir1];
+      }
+      const calls1 = fakeOc.counters.agentListRequests.slice(before1);
+      const locCalls1 = calls1.filter((c) => c.directory === dir1);
+      expect(locCalls1.length >= 2, `expected >=2 location /api/agent retries, got ${truncate(JSON.stringify(calls1))}`);
+      expect(calls1.every((c) => c.directory === dir1 || c.directory === ''), `unexpected agent call directories=${truncate(JSON.stringify(calls1))}`);
+      const before1b = fakeOc.counters.agentListRequests.length;
+      const cached1 = await invoke('GET', `/agents?directory=${encodeURIComponent(dir1)}`);
+      expectStatus(cached1, 200, 'GET /agents after transient partial POST');
+      expectFullAgents(cached1.json?.agents, 'cached /agents after transient partial POST');
+      expect(
+        fakeOc.counters.agentListRequests.length === before1b,
+        `complete retried agent list should be cached, got +${fakeOc.counters.agentListRequests.length - before1b}`,
+      );
+      await removeNodePermanently(node1);
+
+      // 2) Persistent partial: 6 location retries all answer the generic builtins, then global fallback
+      //    merges the complete configured list; the complete result is returned and cached.
+      const dir2 = path.join(tmpRoot, 'agentPartialPersistentDir');
+      fs.mkdirSync(dir2, { recursive: true });
+      fakeOc.faults.agentPartialByDirectory[dir2] = 1000;
+      const before2 = fakeOc.counters.agentListRequests.length;
+      try {
+        const res2 = await invoke('GET', `/agents?directory=${encodeURIComponent(dir2)}`);
+        expectStatus(res2, 200, 'GET /agents (persistent partial builtin list)');
+        expectFullAgents(res2.json?.agents, 'persistent partial /agents');
+        const calls2 = fakeOc.counters.agentListRequests.slice(before2);
+        expect(calls2.length === 7, `expected 6 location retries + 1 global merge, got ${calls2.length}: ${truncate(JSON.stringify(calls2))}`);
+        expect(
+          calls2.slice(0, 6).every((c) => c.directory === dir2) && calls2[6]?.directory === '',
+          `partial retry sequence should be 6 location + 1 global merge: ${truncate(JSON.stringify(calls2))}`,
+        );
+        const before2b = fakeOc.counters.agentListRequests.length;
+        const res2b = await invoke('GET', `/agents?directory=${encodeURIComponent(dir2)}`);
+        expectStatus(res2b, 200, 'GET /agents cached after merge');
+        expectFullAgents(res2b.json?.agents, 'cached merged /agents');
+        expect(
+          fakeOc.counters.agentListRequests.length === before2b,
+          `merged partial+global agent list should be cached, got +${fakeOc.counters.agentListRequests.length - before2b}`,
+        );
+      } finally {
+        delete fakeOc.faults.agentPartialByDirectory[dir2];
+      }
+
+      // 3) validateAgent fallback: directory list is non-suspicious (has orchestrator) but missing oracle;
+      //    5 forced location refetches still miss it, global catalogue has oracle -> 201 and healed cache.
+      const dir3 = path.join(tmpRoot, 'agentValidateGlobalFallbackDir');
+      fs.mkdirSync(dir3, { recursive: true });
+      fakeOc.faults.agentOmitByDirectory[dir3] = 1000;
+      const before3 = fakeOc.counters.agentListRequests.length;
+      let node3 = null;
+      try {
+        const res3 = await invoke('POST', '/nodes', {
+          json: { title: 'reg-残缺agent-回退', prompt: '只回复一个词：pong。', directory: dir3, agent: 'oracle' },
+        });
+        expectStatus(res3, 201, 'POST /nodes agent resolved via global fallback');
+        node3 = res3.json?.node;
+        expect(node3?.id && node3?.sessionId && node3?.agent === 'oracle', `fallback node=${truncate(JSON.stringify(node3))}`);
+        created.push({ id: node3.id, sessionId: node3.sessionId, deleted: false });
+        const calls3 = fakeOc.counters.agentListRequests.slice(before3);
+        expect(
+          calls3.filter((c) => c.directory === dir3).length === 6,
+          `expected 1 initial + 5 forced location refetches, got ${truncate(JSON.stringify(calls3))}`,
+        );
+        expect(calls3.length === 7 && calls3[6]?.directory === '', `validateAgent should fall back to global /api/agent last: ${truncate(JSON.stringify(calls3))}`);
+        const before3b = fakeOc.counters.agentListRequests.length;
+        const agents3 = await invoke('GET', `/agents?directory=${encodeURIComponent(dir3)}`);
+        expectStatus(agents3, 200, 'GET /agents after validateAgent global fallback');
+        expectFullAgents(agents3.json?.agents, 'healed /agents after validateAgent fallback');
+        expect(
+          fakeOc.counters.agentListRequests.length === before3b,
+          `validateAgent global fallback should heal + cache the list, got +${fakeOc.counters.agentListRequests.length - before3b}`,
+        );
+      } finally {
+        delete fakeOc.faults.agentOmitByDirectory[dir3];
+      }
+      if (node3) await removeNodePermanently(node3);
+      return 'transient partial builtin list -> retried locally, POST /nodes 201, full list cached; persistent partial -> 6 location retries + 1 global merge -> 7 agents cached; validateAgent missing oracle -> 5 forced retries + global fallback -> 201 + healed 7-agent cache';
     });
 
     await runCase('16a', 'project meta: GET /projects carries displayName/description/starred; PATCH validates + persists to blueprint.json; DELETE /projects soft-deletes nodes into trash + deletes project sessions (current/history/trashed/parent); restore clears dead session pointer; next start rebuilds parent+session; restore with live session keeps it', async () => {
