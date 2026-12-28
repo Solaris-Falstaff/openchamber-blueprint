@@ -60,26 +60,46 @@ openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff
 | 方法与路径 | Body | 返回 |
 |---|---|---|
 | `GET /health` | | `200 {}` |
-| `GET /state` | | `200 { nodes: [{id,title,prompt,parentId,sessionId,createdAt,directory,status,model,agent,position}], liveCount, inboxCount }`（`directory` 为节点项目目录，旧数据缺该字段时为 `null`；`model` 为 `{providerID,id,variant?}` 或 `null`=默认模型；`agent` 为 OpenCode agent id，未设置/旧数据为 `orchestrator`；`position` 为 `{x,y}` 或 `null`=按自动分层布局（旧数据/新节点为 `null`）；`inboxCount` 为所有可见节点待处理项（permission/form）总数 = 各节点 `pendingCount` 之和）；OpenCode 不可用时 `502/503 { error, detail, nodes(全部 unknown), liveCount: 0, inboxCount }` |
+| `GET /state` | | `200 { nodes: [{id,number,numberLabel,title,prompt,parentId,sessionId,createdAt,directory,status,model,agent,position,description,hasRun,lastNote,receiptCount}], liveCount, trashCount, inboxCount, receiptCount }`（`number` 为项目目录内递增编号 N<number>；`directory` 为节点项目目录，旧数据缺该字段时为 `null`；`model` 为 `{providerID,id,variant?}` 或 `null`=默认模型；`agent` 为 OpenCode agent id，未设置/旧数据为 `orchestrator`；`position` 为 `{x,y}` 或 `null`=按自动分层布局；`description` 为一句简介；`hasRun` 首次成功 start 后为 true；`lastNote` 为一轮结束时写回的近况（第一段 ≤80 字）；`receiptCount` 为该节点待回答/待确认收件数；`inboxCount` 为 permission/form 待处理总数（语义不变）；顶层 `receiptCount` = 各节点 `receiptCount` 之和）；OpenCode 不可用时 `502/503 { error, detail, nodes(全部 unknown), liveCount: 0, inboxCount, receiptCount }` |
 | `GET /inbox` | | `200 { items: [{nodeId, nodeTitle, sessionId, kind: "permission"\|"form", id, action?, resources?, message?, form?, ...}] }`：把所有有会话的可见节点（不含回收站）的待办聚合在一起；permission 条目带 `action`/`resources`/`message` 等，form 条目带 `title`/`form`（`Form.Info` 原样）；答复仍走 `POST /nodes/:id/reply`，答复成功或收到对应事件后条目立即从 `/inbox` 消失 |
 | `GET /projects` | 可带 `?current=<abs>` | `200 { projects: [{directory, name, nodeCount}] }`：从画布节点（不含回收站）按 `directory` 去重聚合，`name` 为目录 basename，按 `nodeCount` 降序（同数按目录路径排序）；旧数据无 `directory` 的节点计入缺省目录（服务进程家目录）；`?current=<abs>` 把当前项目也带出（可为 0 个节点） |
 | `GET /models` | 可带 `?directory=<abs>`（缺省为服务进程家目录） | `200 { models: [{providerID,id,name,variants:[{id}]}] }`，代理 OpenCode `GET /api/model`（精简，30s 缓存）；OpenCode 不可用 `502/503 { error, detail }` |
 | `GET /agents` | 可带 `?directory=<abs>`（缺省同 `/models`） | `200 { agents: [{id,name}] }`，代理 OpenCode `GET /api/agent`（精简，30s 缓存），过滤内部 agent（`compaction`、`title`、`summary`、`openchamber-private-review`）；OpenCode 不可用 `502/503 { error, detail }` |
 | `GET /settings` | | `200 { settings: { defaultAgent: "orchestrator", defaultModel: {providerID,id,variant?} \| null, templates: [{name,prompt}] } }`（存于 `blueprint.json` 的 `settings`；旧数据无该字段或字段损坏时逐项回落默认值：`orchestrator` / `null` / `[]`；旧存储里已保存的 `defaultAgent`（例如 `build`）保持不变，只改新默认） |
 | `PATCH /settings` | `{defaultAgent?, defaultModel?, templates?, directory?}`（任意子集，未传的字段保持不变） | `200 { settings }`（返回保存后的完整设置）。`defaultAgent` 校验同 `POST /nodes`（不存在/内部 agent/非字符串 → `400 invalid-agent`）；`defaultModel` 为 `null` 或 `{providerID,id,variant?}`，校验同 `POST /nodes`（`400 invalid-model` / `400 invalid-variant`，含 hundsun_ai `medium` 拦截）；`templates` 为数组，最多 20 条，每条 `name` 非空且 ≤80 字符、`prompt` 非空（名称/内容会去除首尾空白），否则 `400 invalid-templates`。**任一校验失败即整体不保存**。可选 `directory` 只用于这次校验向哪个项目取 agent/模型列表（缺省为服务进程家目录），不会被保存 |
-| `POST /nodes` | `{title, prompt, parentId?, directory?, model?: {providerID,id,variant?} \| null, agent?}` | `201 { node }`（先校验 model 与 agent 再调 OpenCode `POST /api/session` 建会话，会话 `location.directory` 取 `directory`（字符串且非空，缺省为服务进程家目录，即所选项目目录））。**显式传入优先**：非法模型 `400 invalid-model`，非法档位 `400 invalid-variant`，非法 agent `400 invalid-agent`；显式 `model: null` = 不带模型（OpenCode 默认）。**未传**时取设置里的默认值：`agent` 缺省/空白 → `settings.defaultAgent`（出厂 `orchestrator`；默认值为 `orchestrator` 时不查 agent 列表，与以前行为一致）；`model` 缺省 → `settings.defaultModel`。**默认值失效不会卡住建节点**：若默认模型已不在 `/api/model` 列表里、默认 agent 已不在 `/api/agent` 列表里，节点照常创建，分别回落到 OpenCode 默认模型 / `orchestrator`（节点记录 `model: null`） |
-| `PATCH /nodes/:id` | `{title?, prompt?, position?: {x:number, y:number} \| null}` | `200 { node }`；`position` 为数字对象时保存手动位置（落盘 `blueprint.json`），`null` 清空回自动布局，其它形状（缺 x/y、非数字、NaN 等）`400 invalid-position` 且不改动任何字段；未知节点 `404 node-not-found`。不改 model/agent（切换模型用 `POST /nodes/:id/model`，切换节点类型用 `POST /nodes/:id/agent`） |
+| `POST /nodes` | `{title, prompt, parentId?, directory?, description?, model?: {providerID,id,variant?} \| null, agent?}` | `201 { node }`（自动分配该目录下一个编号 `number`（N<number>，删除/回收站/方案占号过的号不复用），并重写该目录 `.blueprint/分工表.md`）。先校验 model 与 agent 再调 OpenCode `POST /api/session` 建会话，会话 `location.directory` 取 `directory`（字符串且非空，缺省为服务进程家目录，即所选项目目录）。**显式传入优先**：非法模型 `400 invalid-model`，非法档位 `400 invalid-variant`，非法 agent `400 invalid-agent`；显式 `model: null` = 不带模型（OpenCode 默认）。**未传**时取设置里的默认值：`agent` 缺省/空白 → `settings.defaultAgent`（出厂 `orchestrator`）；`model` 缺省 → `settings.defaultModel`。**默认值失效不会卡住建节点**：回落 OpenCode 默认模型 / `orchestrator`（节点记录 `model: null`） |
+| `PATCH /nodes/:id` | `{title?, prompt?, description?, position?: {x:number, y:number} \| null}` | `200 { node }`；`position` 为数字对象时保存手动位置（落盘 `blueprint.json`），`null` 清空回自动布局，其它形状 `400 invalid-position` 且不改动任何字段；`title`/`description` 变更会重写该目录 `.blueprint/分工表.md`；未知节点 `404 node-not-found`。不改 model/agent（切换模型用 `POST /nodes/:id/model`，切换节点类型用 `POST /nodes/:id/agent`） |
 | `POST /nodes/:id/model` | `{model: {providerID,id,variant?} \| null}` | `200 { node }`；非 null 时校验后转发 OpenCode `POST /api/session/{sid}/model`，成功才更新存储（节点无会话时只更新本地记录）；`null` 恢复默认：仅清空本地记录（OpenCode 没有清空会话模型的接口，会话实际模型以 OpenCode 为准） |
 | `POST /nodes/:id/agent` | `{agent}` | `200 { node }`；校验 agent 存在且非内部 agent（否则 `400 invalid-agent`），转发 OpenCode `POST /api/session/{sid}/agent`，成功才更新存储（节点无会话时只更新本地记录）；未知节点 `404` |
 | `DELETE /nodes/:id` | | `200 { ok: true }`（保留 OpenCode 会话） |
-| `POST /nodes/:id/start` | | `200 { ok: true }` 或 `{ ok: true, alreadyRunning: true }`（prompt 为空时发送 `请开始工作。`） |
+| `POST /nodes/:id/start`（`/retry` 同） | | `200 { ok: true }` 或 `{ ok: true, alreadyRunning: true }`。消息走统一注入：首次发【开场】+【开工】（`hasRun=false`），之后发【继续】；节点 `prompt` 非空时接在【开工】/【继续】之后（为空时只发注入块）；关系快照变了会先加【结构变了】块（见下） |
 | `POST /nodes/:id/stop` | | `200 { ok: true }`（OpenCode `interrupt`） |
-| `POST /nodes/:id/say` | `{text}` | `200 { ok: true }` |
+| `POST /nodes/:id/say` | `{text}` | `200 { ok: true }`；消息同样走注入前缀；用户开口会把该节点 pending receipts 标为 answered |
 | `GET /nodes/:id/messages` | | `200 { messages: [{id,role,text,tools,time?,cost?,tokens?}] }`（最近 100 条） |
-| `POST /start-all` | | `200 { ok, results: [{id,title,ok,alreadyRunning?,error?,detail?}] }`。**有限并发**：所有带会话的节点按画布顺序进入一个并发上限为 4 的池子（前 4 个同时在途，一个完成就补下一个）；`results` 顺序始终与节点顺序一致，单个失败不中断其余（失败项带 `error` 码与 `detail`），`ok` = 全部成功。开始前只查一次 `/api/session/active`，已在运行的节点记 `alreadyRunning: true` |
+| `POST /start-all` | | `200 { ok, results: [{id,title,ok,alreadyRunning?,error?,detail?}] }`。**有限并发**：所有带会话的节点按画布顺序进入一个并发上限为 4 的池子；`results` 顺序始终与节点顺序一致，单个失败不中断其余；开始前只查一次 `/api/session/active`，已在运行的节点记 `alreadyRunning: true` |
 | `POST /stop-all` | | `200 { ok, results }`，同一套并发池（上限 4），语义同上 |
+| `POST /tools/propose-nodes` | `{sessionId, nodes}` | 插件/内部工具入口，按原版 `propose_nodes` 校验：`nodes` 非空数组；每项 `key` 必填不重复；新节点 `name`、`type`（OpenCode `/api/agent` 过滤后列表，内部 agent 拒绝）、`description`（≤25 字）；`node` 写已有节点编号（`N3`/`3`）表示改/删（`delete:true`，不能删自己或自己上游）；`after` 写同方案 key 或已有节点编号（省略=接在提案节点后，成环报错）。新节点在提议时按提案节点目录分配编号并占号（不复用）；同提案节点旧 pending 方案变为 `replaced`。成功 `200 { ok:true, text:<原版回执文案（方案 F<号> …）>, proposal }`；非节点会话 `404 { ok:false, error:"这个会话不是 Blueprint 的节点" }`；校验错误 `400 { ok:false, error:<中文错误> }` |
+| `GET /proposals` | 可带 `?all=1` | `200 { proposals:[{id,number,label,status,proposerNodeId,proposerSessionId,proposerNumber?,proposerTitle?,directory,createdAt,decidedAt?,items:[{key,kind:"new"\|"edit"\|"delete",nodeNumber?,numberLabel?,nodeId?,delete?,name?,type?,description?,after?,targetTitle?}],result?}] }`，默认只返回 `pending`，`?all=1` 返回全部（`pending/confirmed/rejected/replaced`） |
+| `GET /proposals/:id` | `id` 可为方案 id / `F1` / 数字 | `200 { proposal }`；不存在 `404 proposal-not-found` |
+| `POST /proposals/:id/confirm` | | 按 items 执行：新节点 `POST /api/session` 建会话（`title=name`、`agent=type`、`location.directory=提案节点.directory`，不启动、`prompt=""`），按 `after`（key→同方案新建节点 / 编号→已有节点 / 无→提案节点）设 `parentId`；改节点（name→title、description、type→agent 并同步 OpenCode 会话、after→parentId）；delete 软删入回收站（保留编号）；方案 `confirmed`；重写 `.blueprint/分工表.md`；清提案节点 pending receipts。`200 { ok:true, proposal, created:[{key,nodeId,number,title}], updated:[{nodeId,number,title}], deleted:[{nodeId,number,title}] }` |
+| `POST /proposals/:id/reject` | | `200 { ok:true, proposal }`；方案 `rejected`，已占编号不复用 |
+| `POST /tools/pass-note` | `{sessionId, to, text, reply?}` | 给同目录节点（`to` 支持 `N3`/`3`/nodeId 兼容）递纸条并立即送：模板【纸条】`{谁}递来一张纸条：…`，`reply` 时附【纸条要回】；目标运行中 `delivery:"steer"`，空闲直接 prompt 叫醒。成功 `200 { ok:true, text:"纸条 P<号> 送到 <to> 了。…" }`（`reply` 时附「它这一轮做完，最后说的话会送回给你。」）；校验错 `400 { ok:false, error }`；送达失败记 `void` 返回 `502 { ok:false, error:"纸条没送到 …" }`；非节点 `404` |
+| `GET /notes` | | `200 { notes:[{id,number,label,fromNodeId,fromNumber,fromTitle?,toNodeId,toNumber,toTitle?,text,reply,status:"delivered"\|"replied"\|"void",createdAt,deliveredAt?,replyText?,repliedAt?}] }`（按纸条号） |
+| `GET /receipts` | | `200 { receipts:[{id,nodeId,nodeTitle,nodeNumber,number,numberLabel,kind:"answer"\|"confirm",text,createdAt}] }`，只列可见节点的 `pending` 收件（按创建时间） |
+| `POST /nodes/:id/receipts/reply` | `{text}` | 清该节点所有 pending receipts 为 `answered` 并送【用户回了】（`问`=pending 收件原文，`回`=text；运行中 `steer`，空闲 prompt）；`200 { ok:true }`；无 pending `404 receipt-not-found` |
+| `POST /nodes/:id/receipts/ack` | | 清该节点 pending receipts 为 `acked`（「定」看过即完成，不发消息）；`200 { ok:true, acked: <数量> }` |
 
 环境变量（宿主设置）：`OPENCHAMBER_SERVICE_PORT`、`OPENCHAMBER_SERVICE_TOKEN`、`OPENCHAMBER_SERVICE_DATA_DIR`。
+
+### 父子机制（Blueprint 2.0：propose_nodes / pass_note / 收件 / 注入 / 文件协议）
+
+- **插件**：manifest `openchamber.contributes.opencodePlugin: "plugin"`，入口 `plugin/index.js`（自包含 V2 插件，无 import）。全局注册 `propose_nodes`、`pass_note` 两个工具（说明与参数 schema 取自原版 `工具.md` / `分工工具.js`）。`execute` 用 `OPENCHAMBER_AGENT_TOOL_URL` 的 origin 调 `POST /api/guests/blueprint/service/request`（body `{method:"POST", path:"/tools/propose-nodes"|"/tools/pass-note", body:JSON}`），把 service 返回的 `text`/`error` 作为 `content` 返回，`metadata.blueprint.ok` 标成功与否，不抛异常。非 Blueprint 节点会话由 service 返回「这个会话不是 Blueprint 的节点」错误文本。
+- **编号**：每个节点在其项目目录内有一个整数 `number`（显示 `N<number>`，从 1 起递增），存于节点与回收站；`blueprint.json` 的 `numberSeq: { [directory]: 最大已分配 }` 持久化（并参考回收站与方案占号），删除/拒绝/替换方案释放出来的号永不复用；旧数据加载时按目录 `max+1` 补齐并落盘。
+- **方案**：`blueprint.json` 的 `proposals`、`notes`、`receipts` 数组；每份方案 `number` 递增（显示 `F<number>`）。确认才真正建/改/删节点；新建节点目录强制跟随提案节点目录；建了不开工。`PATCH /proposals/:id`（面板改/加/撤）暂未实现。
+- **纸条**：发送即到（`POST /api/session/{sid}/prompt`，运行中带 `delivery:"steer"`）；目标节点一轮结束（SSE `session.idle`，每轮只处理一次，`execution.succeeded` 不重复触发）时：取该节点最后一条 assistant 文本（截 4000 字）→ 所有 `delivered && reply && 未回` 的纸条置 `replied` 并向发送节点发【纸条回话】（发送节点运行中 `steer`，否则 prompt 叫醒）。
+- **收件（答/定）**：同一轮结束处理时取最后一条 assistant 消息的最后一段：含 `?`/`？` → `answer`，否则 `confirm`（空文本当 `answer`），写入 `receipts`（同一节点只保留一件 pending，新的一轮替换旧的）；同时取第一段压成一行 ≤80 字写回节点 `lastNote` 并入分工表。
+- **文件协议**（写入节点所属项目目录，`node:fs/promises`）：`.blueprint/分工表.md` 在结构/近况/标题/类型变化后重写，格式照原版 `分工表.js`（按 `parentId` 树排、每节点一行 `- N1「名字」（type，接在 N0「父」后面）：近况或简介`，缩进 2 空格）；`.blueprint/节点/N<number>.md` 只读用于开场注入（也兼容 `N<number>-*.md`），不自动创建；`.blueprint/项目记忆.md` 存在时一并注入。
+- **注入**（统一走 `sendPromptToNode`）：节点第一次收到 prompt 时最前拼【开场】（原版 `开场.md` 正文：类型/位置/文件夹/节点文件/项目记忆，并附 `【分工表】` 全文）；之后每次发送前比较关系快照（`位置Of` 四行 + 该目录分工表文字 hash）与节点 `seenRelationKey`，不同则在消息前拼 `【当前关系】\n【结构变了】` 块（位置四行 + `【分工表】` 全文），发送成功后更新快照。首启 send 用【开工】（`开始`），再次用【继续】（`继续`），有原 `prompt` 时接在后面。注入块带 `【段名】` 标题，段体照原版提示词原文；原版节选会去掉段名，这里保留标题便于会话里辨认。
 
 ### 批量启动/停止为什么是「并发上限 4」
 
@@ -99,8 +119,8 @@ node tests/regression.mjs --mode standalone   # 临时端口/token/数据目录/
 node tests/regression.mjs --mode host         # 经宿主代理 POST http://127.0.0.1:57123/api/guests/blueprint/service/request 走真实链路（默认模式）
 ```
 
-- standalone：鉴权、坏请求、CRUD、父子节点、消息、say、stop、删除、重启持久化、空状态 start-all/stop-all、模型/档位（`/models` 透传、建节点带 model+variant、不带 model 为默认、非法 model/variant 400、`POST /nodes/:id/model` 切换与清空、旧数据无 model 字段兼容）、节点类型/agent（`/agents` 透传并过滤内部 agent、建节点带 agent、默认 orchestrator 且不额外查 agent 列表、显式 build 仍可用且优先、非法/内部 agent 400 且不建会话、`POST /nodes/:id/agent` 切换、旧数据无 agent 字段为 orchestrator）、画布位置（`PATCH /nodes/:id {position:{x,y}}` 保存并落盘、`position:null` 清空、非法 position → `400 invalid-position`、旧数据无 position → `position: null`、回收站恢复保留 position）、多项目（`/state` 各节点 `directory`；`GET /projects` 去重聚合/nodeCount/`name`=basename/排序；软删后项目消失、`?current=` 带出零节点项目、恢复后 directory 保留；旧数据无 directory 字段在 `/state` 为 `null` 且计入缺省目录）、收件箱（`GET /inbox` 聚合各节点权限请求与表单、`/state.inboxCount` 同步、答复/事件/回收站移除条目）、设置与模板（`GET /settings` 默认值、`PATCH /settings` 更新默认类型/默认模型/模板并落盘、17 种非法输入 400 且不保存、`POST /nodes` 缺省时采用设置、显式传入覆盖、`defaultModel: null` 与显式 `model: null` 不带 model 字段、默认模型/类型失效时仍建节点并回落、重启后设置保持、旧数据无/坏 `settings` 字段容错）、批量并发（假 OpenCode 每个 prompt/interrupt 延迟 300ms，5 节点 `start-all`/`stop-all` 远低于串行耗时、`results` 顺序保持、单个会话失败其余照常）。共 47 条。
-- host：真实 OpenCode 建节点/启动/回复/say/停止/删除；`/models` 与模型/档位切换；`/agents` 与节点类型切换（不额外发 prompt，创建后核对 OpenCode 会话 agent，再切到另一个 agent 并核对 `/state` 与会话，最后删除节点与会话）；节点标题统一 `reg-` 前缀，只操作自己创建的节点 id，结束后清理节点与对应的 OpenCode 会话（`DELETE /api/session/<sid>`）。若 `/state` 里存在非本轮创建的节点，`start-all`/`stop-all` 用例会 SKIP（避免启动/停止别人的节点）。
+- standalone：鉴权、坏请求、CRUD、父子节点、消息、say、stop、删除、重启持久化、空状态 start-all/stop-all、模型/档位、节点类型/agent、画布位置、多项目、收件箱、设置与模板、批量并发；以及父子机制（14a 编号：按目录递增、删除/占号不复用、旧数据补齐并落盘；14b `propose_nodes` 校验/回执/替换 pending/确认建改删 + 分工表 + 编号保留/拒绝；14c `pass_note` 送出与 steer、纸条回话、收件答/定替换、reply/ack/say 清除；14d 开场/继续/结构变了注入与节点文件、项目记忆、分工表；另更新 12b/12s 断言以适配注入前缀）。共 51 条。
+- host：真实 OpenCode 建节点/启动/回复/say/停止/删除；`/models` 与模型/档位切换；`/agents` 与节点类型切换；节点标题统一 `reg-` 前缀，只操作自己创建的节点 id，结束后清理节点与对应的 OpenCode 会话（`DELETE /api/session/<sid>`）。若 `/state` 里存在非本轮创建的节点，`start-all`/`stop-all` 用例会 SKIP（避免启动/停止别人的节点）。
 - 每条用例打印 `PASS`/`FAIL`（或 `SKIP`），最后汇总；有 FAIL 时退出码 1，否则 0。
 
 ## 开发
@@ -117,12 +137,14 @@ node tests/regression.mjs --mode standalone   # 接口回归
 布局：
 
 ```
-package.json         manifest（openchamber.contributes: panel、page、service）
+package.json         manifest（openchamber.contributes: panel、page、service、opencodePlugin）
+plugin/index.js      OpenCode 插件（自包含 V2）：注册 propose_nodes / pass_note 工具并回连 service
 panel/index.html     页面外壳，只加载 ./main.js
 panel/main.ts        页面逻辑：host 接入、轮询、布局、渲染、交互
 panel/styles.ts      全部 CSS（JS 注入 <style>）
 panel/main.js        构建产物（浏览器 classic IIFE）
-service/main.ts      本地 HTTP service：存储、OpenCode 代理调用、消息清洗
+service/main.ts      本地 HTTP service：存储、OpenCode 代理调用、消息清洗、方案/纸条/收件/注入
+service/templates.ts 原版提示词原文（开场/结构变了/纸条/用户回了/工具说明）
 service/main.js      构建产物（Node ESM）
 tests/regression.mjs 接口层回归脚本（--mode standalone / --mode host）
 ```
@@ -136,3 +158,5 @@ tests/regression.mjs 接口层回归脚本（--mode standalone / --mode host）
 - 设置里的默认模型/默认类型只在保存时校验一次。之后模型或 agent 从 OpenCode 列表里消失，新建节点不会报错，而是静默回落到 OpenCode 默认模型 / `orchestrator`（设置弹层里该项会保留显示并带提示，方便发现并改掉）。
 - 新建弹层的模型下拉在设置了默认模型后没有单独的「跟随 OpenCode」项（首项即默认模型）；想让新节点不带模型，先在设置里把默认模型改回「跟随 OpenCode」。
 - 页面宽度 ≤ 640px 时详情栏改为覆盖在画布上方。
+- 父子机制（方案/纸条/收件）目前只有 service 接口与插件，画布面板暂未展示方案卡片、收件列表与回纸条；`PATCH /proposals/:id`（面板改/加/撤方案）未实现。
+- 提案新建节点的 `directory` 强制跟随提案节点目录；新建节点不带模型（OpenCode 默认）。方案里的 `delete` 只软删目标节点本身入回收站（不级联子节点）；修改已有节点允许用 `after` 改 `parentId`（与面板拖拽/原版“改不换位置”略有放宽）。

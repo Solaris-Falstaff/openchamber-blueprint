@@ -347,7 +347,7 @@ function startFakeOpencode() {
           return send(500, { error: 'fake-prompt-failed', message: `simulated failure for ${sid}` });
         }
         const text = typeof body?.text === 'string' ? body.text : '';
-        counters.prompts.push({ sessionId: sid, text });
+        counters.prompts.push({ sessionId: sid, text, delivery: typeof body?.delivery === 'string' ? body.delivery : null });
         session.messages.push({ id: `msg-${sid}-u-${session.messages.length + 1}`, type: 'user', text, time: Date.now() });
         return send(200, { ok: true });
       }
@@ -814,7 +814,14 @@ async function runStandalone() {
       expect(sitem.id === node.id && sitem.title === title && sitem.ok === true, `start-all result item=${truncate(JSON.stringify(sitem))}`);
       const sentAfterStart = fakeOc.counters.prompts.slice(promptsBefore);
       expect(sentAfterStart.length === 1, `expected 1 prompt after start-all, got ${sentAfterStart.length}`);
-      expect(sentAfterStart[0].sessionId === node.sessionId && sentAfterStart[0].text === prompt, `unexpected prompt sent=${truncate(JSON.stringify(sentAfterStart[0]))}`);
+      // Blueprint 2.0 injection: first start sends 【开场】 + 【开工】 + the node prompt.
+      expect(
+        sentAfterStart[0].sessionId === node.sessionId &&
+          sentAfterStart[0].text.startsWith('【开场】') &&
+          sentAfterStart[0].text.includes('【开工】') &&
+          sentAfterStart[0].text.includes(prompt),
+        `unexpected prompt sent=${truncate(JSON.stringify(sentAfterStart[0]))}`,
+      );
 
       const stopAll = await invoke('POST', '/stop-all');
       expectStatus(stopAll, 200, 'POST /stop-all');
@@ -1238,7 +1245,11 @@ async function runStandalone() {
         expect(retry.json?.ok === true, `retry body=${preview(retry)}`);
         const retryPrompts = fakeOc.counters.prompts.slice(promptsBeforeRetry);
         expect(
-          retryPrompts.length === 1 && retryPrompts[0].sessionId === sid && retryPrompts[0].text === node.prompt,
+          retryPrompts.length === 1 &&
+            retryPrompts[0].sessionId === sid &&
+            retryPrompts[0].text.startsWith('【开场】') &&
+            retryPrompts[0].text.includes('【开工】') &&
+            retryPrompts[0].text.includes(node.prompt),
           `retry prompt=${truncate(JSON.stringify(retryPrompts))}`,
         );
         const afterRetry = await stateNode();
@@ -2975,6 +2986,427 @@ async function runStandalone() {
       const reset = await invoke('PATCH', '/settings', { json: { defaultAgent: 'orchestrator', defaultModel: null, templates: [] } });
       expectStatus(reset, 200, 'PATCH /settings reset at the end');
       return `settings identical after kill+respawn (explorer / fake-beta / 1 template); new node used them; missing settings -> defaults; broken fields tolerated field by field`;
+    });
+
+    // -------------------------------------------------------------------------
+    // Blueprint 2.0 parenting: numbering, proposals, notes, receipts, injection
+    // -------------------------------------------------------------------------
+
+    async function createInDir(title, directory, prompt = '只回复一个词：pong。', extra = {}) {
+      const res = await invoke('POST', '/nodes', { json: { title, prompt, directory, ...extra } });
+      expectStatus(res, 201, `POST /nodes (${title})`);
+      const node = res.json?.node;
+      expect(node?.id && node?.sessionId, `node missing id/sessionId: ${preview(res)}`);
+      created.push({ id: node.id, sessionId: node.sessionId, deleted: false });
+      return node;
+    }
+    async function removeNodePermanently(node) {
+      const del = await invoke('DELETE', `/nodes/${encodeURIComponent(node.id)}`);
+      expectStatus(del, 200, `DELETE node ${node.id}`);
+      const entry = created.find((c) => c.id === node.id);
+      if (entry) entry.deleted = true;
+      await invoke('DELETE', `/trash/${encodeURIComponent(node.id)}`).catch(() => {});
+    }
+    function fakePush(sessionId, assistantText) {
+      const session = fakeOc.sessions.get(sessionId);
+      expect(session, `fake session ${sessionId} missing`);
+      session.messages.push({
+        id: `msg-${sessionId}-a-${session.messages.length + 1}`,
+        type: 'assistant',
+        content: [{ type: 'text', text: assistantText }],
+        time: Date.now(),
+      });
+      fakeOc.pushEvent({
+        id: `evt-idle-${crypto.randomBytes(3).toString('hex')}`,
+        created: Date.now(),
+        type: 'session.execution.started',
+        data: { sessionID: sessionId },
+      });
+      fakeOc.pushEvent({
+        id: `evt-idle-${crypto.randomBytes(3).toString('hex')}`,
+        created: Date.now(),
+        type: 'session.idle',
+        data: { sessionID: sessionId },
+      });
+    }
+
+    await runCase('14a', 'numbering: node.number per directory, max+1, deleted/reserved numbers never reused, legacy nodes backfilled', async () => {
+      const dirA = path.join(tmpRoot, 'numA');
+      const dirB = path.join(tmpRoot, 'numB');
+      fs.mkdirSync(dirA, { recursive: true });
+      fs.mkdirSync(dirB, { recursive: true });
+      const a1 = await createInDir('reg-编号-A1', dirA);
+      expect(a1.number === 1 && a1.numberLabel === 'N1', `A1 number=${a1.number} label=${a1.numberLabel}`);
+      const a2 = await createInDir('reg-编号-A2', dirA);
+      expect(a2.number === 2, `A2 number=${a2.number}`);
+      await removeNodePermanently(a2);
+      const a3 = await createInDir('reg-编号-A3', dirA);
+      expect(a3.number === 3, `A3 number expected 3 (no reuse), got ${a3.number}`);
+      const b1 = await createInDir('reg-编号-B1', dirB);
+      expect(b1.number === 1, `B1 number expected 1 in another directory, got ${b1.number}`);
+      const state = await invoke('GET', '/state');
+      const inState = (state.json?.nodes ?? []).find((n) => n.id === a1.id);
+      expect(inState?.number === 1 && inState?.numberLabel === 'N1', `state number fields=${truncate(JSON.stringify(inState))}`);
+
+      // Legacy store: a node without `number` gets one on load and persists it.
+      const legacyId = 'node-legacy-num-reg';
+      const storeFile = path.join(dataDir, 'blueprint.json');
+      const store = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      store.nodes = store.nodes.filter((n) => n.id !== legacyId);
+      store.nodes.push({ id: legacyId, title: 'reg-旧编号节点', prompt: '', parentId: null, sessionId: null, createdAt: Date.now() - 1000, directory: dirA });
+      fs.writeFileSync(storeFile, JSON.stringify(store, null, 2), 'utf8');
+      const state2 = await invoke('GET', '/state');
+      expectStatus(state2, 200, 'GET /state with legacy node');
+      const legacy = (state2.json?.nodes ?? []).find((n) => n.id === legacyId);
+      expect(legacy?.number === 4, `legacy node number expected 4 (after max 3), got ${legacy?.number}`);
+      const stored = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      const legacyStored = stored.nodes.find((n) => n.id === legacyId);
+      expect(legacyStored?.number === 4, `legacy number not persisted: ${legacyStored?.number}`);
+
+      // Cleanup
+      await removeNodePermanently(a1);
+      await removeNodePermanently(a3);
+      await removeNodePermanently(b1);
+      await invoke('DELETE', `/nodes/${legacyId}`);
+      await invoke('DELETE', `/trash/${legacyId}`).catch(() => {});
+      const after = await invoke('GET', '/state');
+      expect((after.json?.nodes ?? []).length === 0, `state not empty after numbering cleanup: ${truncate(JSON.stringify(after.json?.nodes))}`);
+      return `A1=N1 A2=N2 (trashed) A3=N3; B1=N1 independent; legacy -> N4 and persisted`;
+    });
+
+    await runCase('14b', 'propose_nodes: validation, receipt text, replace pending, confirm (create/edit/delete) + 分工表, reject', async () => {
+      const dir = path.join(tmpRoot, 'propDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const parent = await createInDir('reg-提案父', dir);
+      expect(parent.number === 1, `parent number=${parent.number}`);
+      const sessionsBefore = fakeOc.counters.sessionCreates;
+
+      // Non-node session refused.
+      const notNode = await invoke('POST', '/tools/propose-nodes', { json: { sessionId: 'not-a-node-session', nodes: [{ key: 'a', name: 'x', type: 'explorer' }] } });
+      expect(notNode.status === 404 && notNode.json?.ok === false && String(notNode.json?.error).includes('不是 Blueprint 的节点'), `non-node propose=${preview(notNode)}`);
+
+      const base = { sessionId: parent.sessionId };
+      const badCases = [
+        ['empty nodes', { ...base, nodes: [] }, '至少要有一个节点'],
+        ['duplicate key', { ...base, nodes: [{ key: 'a', name: '甲', type: 'explorer' }, { key: 'a', name: '乙', type: 'build' }] }, '重复'],
+        ['missing type', { ...base, nodes: [{ key: 'a', name: '甲' }] }, '选择 Agent'],
+        ['internal type', { ...base, nodes: [{ key: 'a', name: '甲', type: 'compaction' }] }, '内部 agent'],
+        ['unknown type', { ...base, nodes: [{ key: 'a', name: '甲', type: 'no-such-agent' }] }, '开不了'],
+        ['description too long', { ...base, nodes: [{ key: 'a', name: '甲', type: 'explorer', description: '一'.repeat(26) }] }, '简介不超过 25 个字'],
+        ['after nonexistent', { ...base, nodes: [{ key: 'a', name: '甲', type: 'explorer', after: 'N99' }] }, '不是这份方案里的键'],
+        ['edit target nonexistent', { ...base, nodes: [{ key: 'a', node: 'N99', name: '改名' }] }, '不是图上的节点'],
+        ['delete self', { ...base, nodes: [{ key: 'a', node: 'N1', delete: true }] }, '你自己或在你上面'],
+      ];
+      for (const [label, payload, phrase] of badCases) {
+        const res = await invoke('POST', '/tools/propose-nodes', { json: payload });
+        expect(res.status === 400 && res.json?.ok === false && String(res.json?.error).includes(phrase), `${label}: status=${res.status} body=${preview(res)} expected phrase ${phrase}`);
+      }
+      expect(fakeOc.counters.sessionCreates === sessionsBefore, 'invalid proposals must not create OpenCode sessions');
+
+      // Valid proposal with two new nodes (b after a).
+      const p1 = await invoke('POST', '/tools/propose-nodes', {
+        json: { ...base, nodes: [{ key: 'a', name: '子甲', type: 'explorer', description: '做甲' }, { key: 'b', name: '子乙', type: 'build', description: '做乙', after: 'a' }] },
+      });
+      expectStatus(p1, 200, 'propose_nodes valid');
+      expect(p1.json?.ok === true, `propose body=${preview(p1)}`);
+      const text1 = String(p1.json?.text ?? '');
+      expect(text1.includes('方案 F1 摆给用户了。新节点的编号已经定了，确认后就用这些号、以后也不会变：'), `receipt text=${text1}`);
+      expect(text1.includes('- a → N2「子甲」：.blueprint/节点/N2.md'), `receipt line a missing: ${text1}`);
+      expect(text1.includes('- b → N3「子乙」：.blueprint/节点/N3.md'), `receipt line b missing: ${text1}`);
+      expect(fakeOc.counters.sessionCreates === sessionsBefore, 'propose must not create OpenCode sessions');
+
+      const list1 = await invoke('GET', '/proposals');
+      expectStatus(list1, 200, 'GET /proposals');
+      const prop1 = (list1.json?.proposals ?? []).find((p) => p.status === 'pending');
+      expect(prop1 && prop1.number === 1 && prop1.label === 'F1', `proposal1=${truncate(JSON.stringify(prop1))}`);
+      const itemA = (prop1.items ?? []).find((i) => i.key === 'a');
+      const itemB = (prop1.items ?? []).find((i) => i.key === 'b');
+      expect(itemA?.nodeNumber === 2 && itemA?.name === '子甲' && itemA?.type === 'explorer' && itemA?.description === '做甲', `item a=${truncate(JSON.stringify(itemA))}`);
+      expect(itemB?.nodeNumber === 3 && itemB?.after === 'a', `item b=${truncate(JSON.stringify(itemB))}`);
+      const stateBeforeConfirm = await invoke('GET', '/state');
+      expect((stateBeforeConfirm.json?.nodes ?? []).length === 1, 'propose must not create real nodes');
+
+      // Second proposal replaces the first pending one; its reserved numbers stay consumed (next = 4).
+      const p2 = await invoke('POST', '/tools/propose-nodes', { json: { ...base, nodes: [{ key: 'c', name: '子丙', type: 'plan', description: '做丙' }] } });
+      expectStatus(p2, 200, 'propose_nodes second (replaces pending)');
+      expect(String(p2.json?.text ?? '').includes('- c → N4「子丙」：.blueprint/节点/N4.md'), `second receipt=${p2.json?.text}`);
+      const all = await invoke('GET', '/proposals?all=1');
+      const old = (all.json?.proposals ?? []).find((p) => p.number === 1);
+      const cur = (all.json?.proposals ?? []).find((p) => p.number === 2);
+      expect(old?.status === 'replaced' && cur?.status === 'pending', `proposal statuses old=${old?.status} cur=${cur?.status}`);
+      const pendingOnly = await invoke('GET', '/proposals');
+      expect((pendingOnly.json?.proposals ?? []).length === 1 && pendingOnly.json.proposals[0].number === 2, `pending list=${truncate(JSON.stringify(pendingOnly.json?.proposals))}`);
+
+      // Proposer has a pending receipt -> confirm clears it (用户开口).
+      fakePush(parent.sessionId, '这个方案可以吗？');
+      await waitFor('parent pending receipt before confirm', async () => {
+        const r = await invoke('GET', '/receipts');
+        return (r.json?.receipts ?? []).some((x) => x.nodeId === parent.id && x.kind === 'answer');
+      });
+
+      const confirm = await invoke('POST', `/proposals/${encodeURIComponent(cur.id)}/confirm`);
+      expectStatus(confirm, 200, 'confirm proposal');
+      expect(confirm.json?.ok === true, `confirm body=${preview(confirm)}`);
+      expect((confirm.json?.created ?? []).length === 1 && confirm.json.created[0].number === 4 && confirm.json.created[0].key === 'c', `created=${truncate(JSON.stringify(confirm.json?.created))}`);
+      const child = confirm.json.created[0];
+      const promptsAfterConfirm = fakeOc.counters.prompts.length;
+      const stateC = await invoke('GET', '/state');
+      const cNode = (stateC.json?.nodes ?? []).find((n) => n.id === child.nodeId);
+      expect(cNode, `created child missing from /state: ${truncate(JSON.stringify(stateC.json?.nodes))}`);
+      expect(
+        cNode.number === 4 && cNode.title === '子丙' && cNode.agent === 'plan' && cNode.parentId === parent.id && cNode.directory === dir && cNode.prompt === '' && cNode.status === 'idle' && cNode.hasRun === false,
+        `child node fields=${truncate(JSON.stringify(cNode))}`,
+      );
+      expect(cNode.description === '做丙', `child description=${cNode.description}`);
+      const createBody = fakeOc.counters.sessionCreateBodies[fakeOc.counters.sessionCreateBodies.length - 1];
+      expect(
+        createBody?.title === '子丙' && createBody?.agent === 'plan' && createBody?.location?.directory === dir,
+        `child OpenCode session body=${truncate(JSON.stringify(createBody))}`,
+      );
+      expect(fakeOc.counters.prompts.length === promptsAfterConfirm, 'creating a child must not start it (no prompt)');
+      const divFile = path.join(dir, '.blueprint', '分工表.md');
+      expect(fs.existsSync(divFile), `分工表.md missing: ${divFile}`);
+      const divText = fs.readFileSync(divFile, 'utf8');
+      expect(divText.includes('- N1「reg-提案父」（orchestrator）'), `分工表 missing parent line: ${divText}`);
+      expect(divText.includes('  - N4「子丙」（plan，接在 N1「reg-提案父」后面）：做丙'), `分工表 missing child line: ${divText}`);
+      const receiptsAfterConfirm = await invoke('GET', '/receipts');
+      expect(!(receiptsAfterConfirm.json?.receipts ?? []).some((x) => x.nodeId === parent.id), 'confirm should clear proposer pending receipts');
+
+      // Edit N4 + delete a manual N5 via one proposal.
+      const manual = await createInDir('reg-待删', dir);
+      expect(manual.number === 5, `manual node number expected 5, got ${manual.number}`);
+      const p3 = await invoke('POST', '/tools/propose-nodes', {
+        json: { ...base, nodes: [{ key: 'e', node: 'N4', name: '子丙改', description: '新简介', type: 'build' }, { key: 'd', node: 'N5', delete: true }] },
+      });
+      expectStatus(p3, 200, 'propose edit+delete');
+      const prop3 = (await invoke('GET', '/proposals')).json.proposals.find((p) => p.status === 'pending');
+      expect(prop3 && prop3.items.some((i) => i.kind === 'edit' && i.nodeId === child.nodeId && i.name === '子丙改') && prop3.items.some((i) => i.kind === 'delete' && i.nodeId === manual.id && i.delete === true), `prop3 items=${truncate(JSON.stringify(prop3?.items))}`);
+      const agentSwitchesBefore = fakeOc.counters.agentSwitches.length;
+      const confirm3 = await invoke('POST', `/proposals/${encodeURIComponent(prop3.id)}/confirm`);
+      expectStatus(confirm3, 200, 'confirm edit+delete');
+      expect((confirm3.json?.updated ?? []).length === 1 && (confirm3.json?.deleted ?? []).length === 1, `confirm3=${truncate(JSON.stringify(confirm3.json))}`);
+      const state3 = await invoke('GET', '/state');
+      const c3 = (state3.json?.nodes ?? []).find((n) => n.id === child.nodeId);
+      expect(c3?.title === '子丙改' && c3?.agent === 'build' && c3?.description === '新简介', `edited node=${truncate(JSON.stringify(c3))}`);
+      expect(!(state3.json?.nodes ?? []).some((n) => n.id === manual.id), 'deleted node still in /state');
+      expect(fakeOc.counters.agentSwitches.some((s) => s.sessionId === cNode.sessionId && s.body?.agent === 'build'), 'edit type did not switch OpenCode session agent');
+      const trashedList = await invoke('GET', '/trash');
+      expect((trashedList.json?.items ?? []).some((t) => t.id === manual.id), 'deleted node not in trash');
+      expect(fakeOc.counters.agentSwitches.length >= agentSwitchesBefore, 'agent switch check');
+      const divText3 = fs.readFileSync(divFile, 'utf8');
+      expect(divText3.includes('N4「子丙改」（build') && !divText3.includes('reg-待删'), `分工表 after edit/delete=${divText3}`);
+
+      // Reject a proposal: no nodes created, reserved number not reused.
+      const p4 = await invoke('POST', '/tools/propose-nodes', { json: { ...base, nodes: [{ key: 'x', name: '不要了', type: 'explorer' }] } });
+      expectStatus(p4, 200, 'propose for reject');
+      const prop4 = (await invoke('GET', '/proposals')).json.proposals.find((p) => p.status === 'pending');
+      const reject = await invoke('POST', `/proposals/${encodeURIComponent(prop4.id)}/reject`);
+      expectStatus(reject, 200, 'reject proposal');
+      expect(reject.json?.ok === true, `reject body=${preview(reject)}`);
+      const stateReject = await invoke('GET', '/state');
+      expect(!(stateReject.json?.nodes ?? []).some((n) => n.title === '不要了'), 'rejected proposal created a node');
+      const nextManual = await createInDir('reg-占号之后', dir);
+      expect(nextManual.number > 6, `number after rejected proposal expected > 6 (reserved numbers not reused), got ${nextManual.number}`);
+
+      // Cleanup
+      await removeNodePermanently(cNode);
+      await removeNodePermanently(nextManual);
+      await removeNodePermanently(parent);
+      await invoke('DELETE', `/trash/${manual.id}`).catch(() => {});
+      return `validation x9 ok; F1 receipt lines + numbers N2/N3; replaced pending, F2 reserved N4; confirm created N4 (dir follows parent, not started, 分工表 ok); edit N4 + delete N5; reject kept number N7+`;
+    });
+
+    await runCase('14c', 'pass_note + 纸条回话 + receipts (答/定, reply/ack/say clear) + delivery steer when running', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'noteDir');
+      fs.mkdirSync(dir, { recursive: true });
+      const parent = await createInDir('reg-纸条父', dir);
+      const target = await createInDir('reg-纸条子', dir);
+      expect(parent.number === 1 && target.number === 2, `numbers parent=${parent.number} target=${target.number}`);
+
+      const notNode = await invoke('POST', '/tools/pass-note', { json: { sessionId: 'not-a-node', to: 'N2', text: 'x' } });
+      expect(notNode.status === 404 && notNode.json?.ok === false && String(notNode.json?.error).includes('不是 Blueprint 的节点'), `non-node pass-note=${preview(notNode)}`);
+      const toMissing = await invoke('POST', '/tools/pass-note', { json: { sessionId: parent.sessionId, to: 'N99', text: 'x' } });
+      expect(toMissing.status === 400 && String(toMissing.json?.error).includes('图上没有节点 N99'), `missing target=${preview(toMissing)}`);
+      const toSelf = await invoke('POST', '/tools/pass-note', { json: { sessionId: parent.sessionId, to: 'N1', text: 'x' } });
+      expect(toSelf.status === 400 && String(toSelf.json?.error).includes('纸条不能递给自己'), `self note=${preview(toSelf)}`);
+      const empty = await invoke('POST', '/tools/pass-note', { json: { sessionId: parent.sessionId, to: 'N2', text: '   ' } });
+      expect(empty.status === 400 && String(empty.json?.error).includes('纸条是空的'), `empty note=${preview(empty)}`);
+      const tooLong = await invoke('POST', '/tools/pass-note', { json: { sessionId: parent.sessionId, to: 'N2', text: '字'.repeat(2001) } });
+      expect(tooLong.status === 400 && String(tooLong.json?.error).includes('纸条不超过 2000 个字'), `long note=${preview(tooLong)}`);
+
+      const promptsBefore = fakeOc.counters.prompts.length;
+      const pn1 = await invoke('POST', '/tools/pass-note', { json: { sessionId: parent.sessionId, to: 'N2', text: '请帮我看看这个', reply: true } });
+      expectStatus(pn1, 200, 'pass_note p1');
+      expect(pn1.json?.ok === true && String(pn1.json?.text).includes('纸条 P1 送到 N2 了') && String(pn1.json?.text).includes('最后说的话会送回给你'), `pass_note receipt=${preview(pn1)}`);
+      const sent1 = fakeOc.counters.prompts.slice(promptsBefore).find((p) => p.sessionId === target.sessionId);
+      expect(sent1, 'pass_note did not prompt target session');
+      expect(
+        sent1.text.includes('【纸条】') &&
+          sent1.text.includes('N1「reg-纸条父」递来一张纸条：') &&
+          sent1.text.includes('请帮我看看这个') &&
+          sent1.text.includes('【纸条要回】') &&
+          sent1.text.includes('它要你回话：你这一轮做完时最后说的话，会送回给它。'),
+        `target note prompt=${truncate(sent1.text, 500)}`,
+      );
+
+      // Running target -> steer delivery.
+      fakeOc.active.add(target.sessionId);
+      const pn2 = await invoke('POST', '/tools/pass-note', { json: { sessionId: parent.sessionId, to: 'N2', text: '第二张不用回' } });
+      fakeOc.active.delete(target.sessionId);
+      expectStatus(pn2, 200, 'pass_note p2');
+      expect(String(pn2.json?.text).includes('纸条 P2 送到 N2 了') && String(pn2.json?.text).includes('不用等'), `p2 receipt=${preview(pn2)}`);
+      const sent2 = fakeOc.counters.prompts.filter((p) => p.sessionId === target.sessionId).pop();
+      expect(sent2?.delivery === 'steer' && sent2.text.includes('第二张不用回') && !sent2.text.includes('【纸条要回】'), `running delivery=${truncate(JSON.stringify(sent2))}`);
+
+      // Target turn ends -> P1 replied to parent (纸条回话) + receipt 定 (no question mark).
+      fakePush(target.sessionId, '我看完了，没问题。');
+      const backPrompt = await waitFor('纸条回话 prompt to parent', async () => {
+        const list = fakeOc.counters.prompts.filter((p) => p.sessionId === parent.sessionId);
+        return list.find((p) => p.text.includes('【纸条回话】')) ?? null;
+      });
+      expect(
+        backPrompt.text.includes('N2「reg-纸条子」做完了你递的纸条 P1，它最后说：') && backPrompt.text.includes('我看完了，没问题。'),
+        `纸条回话 prompt=${truncate(backPrompt.text, 500)}`,
+      );
+      const receipts1 = await waitFor('receipt confirm for target', async () => {
+        const r = await invoke('GET', '/receipts');
+        const hit = (r.json?.receipts ?? []).find((x) => x.nodeId === target.id);
+        return hit && hit.kind === 'confirm' && hit.text === '我看完了，没问题。' ? hit : null;
+      });
+      expect(receipts1.nodeTitle === 'reg-纸条子' && receipts1.number === 2, `receipt fields=${truncate(JSON.stringify(receipts1))}`);
+      const notesRes = await invoke('GET', '/notes');
+      const note1 = (notesRes.json?.notes ?? []).find((n) => n.number === 1);
+      expect(note1?.status === 'replied' && note1.reply === true && note1.replyText === '我看完了，没问题。', `note1=${truncate(JSON.stringify(note1))}`);
+      const note2 = (notesRes.json?.notes ?? []).find((n) => n.number === 2);
+      expect(note2?.status === 'delivered' && note2.reply === false, `note2=${truncate(JSON.stringify(note2))}`);
+
+      // New turn with a question -> receipt replaced (answer), lastNote updated, 分工表 rewritten.
+      await sleep(50);
+      fakePush(target.sessionId, '第一段近况。\n\n要开始吗？');
+      const receipts2 = await waitFor('receipt answer for target (replaces confirm)', async () => {
+        const r = await invoke('GET', '/receipts');
+        const list = (r.json?.receipts ?? []).filter((x) => x.nodeId === target.id);
+        return list.length === 1 && list[0].kind === 'answer' && list[0].text === '要开始吗？' ? list[0] : null;
+      });
+      expect(receipts2.kind === 'answer', 'kind should be answer');
+      const stNote = await invoke('GET', '/state');
+      const targetState = (stNote.json?.nodes ?? []).find((n) => n.id === target.id);
+      expect(targetState?.lastNote === '第一段近况。' && targetState?.receiptCount === 1, `target state lastNote/receiptCount=${truncate(JSON.stringify(targetState))}`);
+      const divText = fs.readFileSync(path.join(dir, '.blueprint', '分工表.md'), 'utf8');
+      expect(divText.includes('N2「reg-纸条子」（orchestrator）：第一段近况。'), `分工表 missing lastNote: ${divText}`);
+
+      // Reply to receipt -> answered + 【用户回了】 prompt to target.
+      const promptsBeforeReply = fakeOc.counters.prompts.length;
+      const rep = await invoke('POST', `/nodes/${encodeURIComponent(target.id)}/receipts/reply`, { json: { text: '开始吧' } });
+      expectStatus(rep, 200, 'receipts reply');
+      expect(rep.json?.ok === true, `receipts reply body=${preview(rep)}`);
+      const sentReply = fakeOc.counters.prompts.slice(promptsBeforeReply).find((p) => p.sessionId === target.sessionId);
+      expect(
+        sentReply &&
+          sentReply.text.includes('【用户回了】') &&
+          sentReply.text.includes('问：要开始吗？') &&
+          sentReply.text.includes('回：开始吧'),
+        `用户回了 prompt=${truncate(JSON.stringify(sentReply))}`,
+      );
+      const receiptsAfterReply = await invoke('GET', '/receipts');
+      expect(!(receiptsAfterReply.json?.receipts ?? []).some((x) => x.nodeId === target.id), 'receipt not cleared after reply');
+
+      // Ack flow: new confirm receipt, ack clears without sending a prompt.
+      await sleep(50);
+      fakePush(target.sessionId, '汇报：做完了。');
+      await waitFor('confirm receipt for ack', async () => {
+        const r = await invoke('GET', '/receipts');
+        return (r.json?.receipts ?? []).some((x) => x.nodeId === target.id && x.kind === 'confirm');
+      });
+      const promptsBeforeAck = fakeOc.counters.prompts.length;
+      const ack = await invoke('POST', `/nodes/${encodeURIComponent(target.id)}/receipts/ack`);
+      expectStatus(ack, 200, 'receipts ack');
+      expect(ack.json?.ok === true && ack.json?.acked === 1, `ack body=${preview(ack)}`);
+      expect(fakeOc.counters.prompts.length === promptsBeforeAck, 'ack must not send a prompt');
+      const receiptsAfterAck = await invoke('GET', '/receipts');
+      expect(!(receiptsAfterAck.json?.receipts ?? []).some((x) => x.nodeId === target.id), 'receipt not cleared after ack');
+
+      // Say clears pending receipts (用户开口).
+      await sleep(50);
+      fakePush(target.sessionId, '还需要我做什么吗？');
+      await waitFor('answer receipt before say', async () => {
+        const r = await invoke('GET', '/receipts');
+        return (r.json?.receipts ?? []).some((x) => x.nodeId === target.id && x.kind === 'answer');
+      });
+      const say = await invoke('POST', `/nodes/${encodeURIComponent(target.id)}/say`, { json: { text: '我直接说话' } });
+      expectStatus(say, 200, 'say clears receipts');
+      const receiptsAfterSay = await invoke('GET', '/receipts');
+      expect(!(receiptsAfterSay.json?.receipts ?? []).some((x) => x.nodeId === target.id), 'receipt not cleared after say');
+
+      await removeNodePermanently(target);
+      await removeNodePermanently(parent);
+      return `pass_note P1 reply -> target prompt ok + 回话 to parent + receipt confirm; P2 steer; receipt answer replaces confirm; reply -> 用户回了; ack/say clear`;
+    });
+
+    await runCase('14d', 'injection: 【开场】(node file + memory + 分工表) + 【开工】 -> 【继续】 -> 【结构变了】 on structure change', async () => {
+      await waitSseClient();
+      const dir = path.join(tmpRoot, 'injDir');
+      fs.mkdirSync(path.join(dir, '.blueprint', '节点'), { recursive: true });
+      const node = await createInDir('reg-注入节点', dir, '原任务文本-xyz');
+      expect(node.number === 1, `node number=${node.number}`);
+      fs.writeFileSync(path.join(dir, '.blueprint', '节点', 'N1.md'), '# 写给你的\n专属任务内容-abc\n', 'utf8');
+      fs.writeFileSync(path.join(dir, '.blueprint', '项目记忆.md'), '项目记忆内容-xyz\n', 'utf8');
+
+      // First start -> 【开场】 + 【开工】 + prompt.
+      const before1 = fakeOc.counters.prompts.length;
+      const start1 = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+      expectStatus(start1, 200, 'first start');
+      const p1 = fakeOc.counters.prompts.slice(before1).find((p) => p.sessionId === node.sessionId)?.text ?? '';
+      expect(p1.startsWith('【开场】\n'), `first prompt should start with 【开场】: ${truncate(p1, 120)}`);
+      expect(p1.includes('你是图上的 orchestrator节点。'), `opening identity missing: ${truncate(p1, 200)}`);
+      expect(p1.includes('当前节点 N1「reg-注入节点」') && p1.includes('直接上游 无') && p1.includes('并行伙伴 无') && p1.includes('直接下游 无'), `opening position missing: ${truncate(p1, 500)}`);
+      expect(p1.includes(`项目的文件夹是 ${path.resolve(dir)}`), `opening folder missing`);
+      expect(p1.includes('专属任务内容-abc'), 'opening should embed .blueprint/节点/N1.md content');
+      expect(p1.includes('项目记忆内容-xyz'), 'opening should embed .blueprint/项目记忆.md content');
+      expect(p1.includes('【分工表】') && p1.includes('- N1「reg-注入节点」（orchestrator）'), `opening should embed 分工表: ${truncate(p1, 900)}`);
+      expect(p1.includes('【开工】\n开始'), 'first start should carry 【开工】 开始');
+      expect(p1.includes('原任务文本-xyz'), 'existing node prompt must be kept after 【开工】');
+      expect(p1.indexOf('【开场】') < p1.indexOf('【开工】') && p1.indexOf('【开工】') < p1.indexOf('原任务文本-xyz'), `block order wrong: ${truncate(p1, 300)}`);
+      const st1 = await invoke('GET', '/state');
+      expect((st1.json?.nodes ?? []).find((n) => n.id === node.id)?.hasRun === true, 'hasRun should be true after first start');
+
+      // Second start -> 【继续】, no opening, no 结构变了 (relation unchanged).
+      const before2 = fakeOc.counters.prompts.length;
+      const start2 = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/start`);
+      expectStatus(start2, 200, 'second start');
+      const p2 = fakeOc.counters.prompts.slice(before2).find((p) => p.sessionId === node.sessionId)?.text ?? '';
+      expect(p2.includes('【继续】\n继续') && p2.includes('原任务文本-xyz'), `second start prompt=${truncate(p2, 300)}`);
+      expect(!p2.includes('【开场】') && !p2.includes('【结构变了】') && !p2.includes('【开工】'), `second start should have no opening/结构变了: ${truncate(p2, 300)}`);
+
+      // Structure change via confirmed proposal (new child under node) -> next message gets 【结构变了】 + 分工表.
+      const prop = await invoke('POST', '/tools/propose-nodes', { json: { sessionId: node.sessionId, nodes: [{ key: 'kid', name: '子节点', type: 'orchestrator', description: '接手' }] } });
+      expectStatus(prop, 200, 'propose child');
+      const pending = (await invoke('GET', '/proposals')).json.proposals.find((p) => p.status === 'pending');
+      const confirm = await invoke('POST', `/proposals/${encodeURIComponent(pending.id)}/confirm`);
+      expectStatus(confirm, 200, 'confirm child');
+      const childId = confirm.json.created[0].nodeId;
+
+      const before3 = fakeOc.counters.prompts.length;
+      const say = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/say`, { json: { text: '结构变了后说的话' } });
+      expectStatus(say, 200, 'say after structure change');
+      const p3 = fakeOc.counters.prompts.slice(before3).find((p) => p.sessionId === node.sessionId)?.text ?? '';
+      expect(p3.startsWith('【当前关系】\n【结构变了】\n'), `结构变了 prompt should start with 【当前关系】/【结构变了】: ${truncate(p3, 200)}`);
+      expect(p3.includes('直接下游 N2「子节点」'), `结构变了 should list new child: ${truncate(p3, 400)}`);
+      expect(p3.includes('【分工表】') && p3.includes('  - N2「子节点」'), `结构变了 should embed 分工表: ${truncate(p3, 800)}`);
+      expect(p3.includes('结构变了后说的话'), 'say text should follow');
+      expect(!p3.includes('【开场】'), '结构变了 must not repeat 【开场】');
+
+      // Relation already seen -> next say is plain text again.
+      const before4 = fakeOc.counters.prompts.length;
+      const say2 = await invoke('POST', `/nodes/${encodeURIComponent(node.id)}/say`, { json: { text: '普通的话' } });
+      expectStatus(say2, 200, 'say again');
+      const p4 = fakeOc.counters.prompts.slice(before4).find((p) => p.sessionId === node.sessionId)?.text ?? '';
+      expect(p4 === '普通的话', `unchanged relation should send only the text, got ${truncate(p4, 200)}`);
+
+      await removeNodePermanently({ id: childId });
+      await removeNodePermanently(node);
+      return `opening(identity+position+folder+nodefile+memory+分工表+开工+prompt), second start 继续, structure change -> 结构变了+分工表, then plain`;
     });
 
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');

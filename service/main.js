@@ -4,6 +4,47 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+
+// service/templates.ts
+var OPENING_BODY = `你是图上的 {类型}节点。
+
+{位置}
+
+项目的文件夹是 {文件夹}，这就是你的任务空间；外面的（包括上级目录里的说明文件）不是你的活，缺工具、缺接口、缺资料，问用户。当前关系帮助你找到协作者，工作以写给你的任务和实际收到的交接为准。
+
+需要别的节点做什么、改什么，不要写成文档留在项目里，没人看；交付的时候直接和用户说，下一步由用户判断。要让某个节点知道的，可以用 pass_note 递纸条。默认不主动和别的节点联动，用户明确有这个意思时才递。
+
+需要了解其他节点时，查 \`.blueprint/分工表.md\`。
+
+写给你的（\`.blueprint/节点/\` 里你的那一份）：
+
+{节点文件}
+
+{项目记忆}
+
+要退回旧版本、查用户的原话、参考别的项目，看 \`.blueprint/系统.md\`。`;
+var PROJECT_MEMORY_BODY = `这个项目到现在的样子，是系统读你们和用户的全部对话整理的（{时间}），会过时；和文件里写的、用户现在说的不一样，以那边为准。
+
+{内容}`;
+var RELATION_CHANGED_TEMPLATE = `{位置}`;
+var START_BODY = `开始`;
+var CONTINUE_BODY = `继续`;
+var NOTE_BODY = `{谁}递来一张纸条：
+
+{内容}`;
+var NOTE_REPLY_BODY = `它要你回话：你这一轮做完时最后说的话，会送回给它。`;
+var NOTE_ANSWER_BODY = `{谁}做完了你递的纸条 {号}，它最后说：
+
+{话}`;
+var RECEIPT_REPLY_BODY = `你放进收件箱的这一件，用户回了。
+
+问：{问}
+
+回：{回}`;
+var DESCRIPTION_MAX = 25;
+var NOTE_MAX = 2000;
+
+// service/main.ts
 var PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? "");
 var TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
 var DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR || path.join(os.tmpdir(), "openchamber-blueprint");
@@ -13,7 +54,6 @@ var DEFAULT_DIRECTORY = os.homedir() || "C:\\Users\\hspcadmin";
 var OC_TIMEOUT_MS = 12000;
 var MAX_BODY_BYTES = 512 * 1024;
 var MESSAGE_LIMIT = 100;
-var DEFAULT_START_PROMPT = "请开始工作。";
 var DEFAULT_AGENT = "orchestrator";
 var MAX_TEMPLATES = 20;
 var TEMPLATE_NAME_MAX = 80;
@@ -373,6 +413,11 @@ function sanitizeNode(value) {
   const model = sanitizeStoredModel(record.model);
   const agent = typeof record.agent === "string" && record.agent.trim() ? record.agent.trim() : DEFAULT_AGENT;
   const position = sanitizePosition(record.position);
+  const number = typeof record.number === "number" && Number.isInteger(record.number) && record.number > 0 ? record.number : undefined;
+  const description = typeof record.description === "string" ? record.description : undefined;
+  const hasRun = record.hasRun === true ? true : undefined;
+  const seenRelationKey = typeof record.seenRelationKey === "string" && record.seenRelationKey ? record.seenRelationKey : undefined;
+  const lastNote = typeof record.lastNote === "string" && record.lastNote ? record.lastNote : undefined;
   return {
     id: record.id,
     title: typeof record.title === "string" ? record.title : record.id,
@@ -383,7 +428,12 @@ function sanitizeNode(value) {
     ...typeof record.directory === "string" ? { directory: record.directory } : {},
     ...model ? { model } : {},
     ...position ? { position } : {},
-    agent
+    agent,
+    ...number !== undefined ? { number } : {},
+    ...description !== undefined ? { description } : {},
+    ...hasRun !== undefined ? { hasRun } : {},
+    ...seenRelationKey !== undefined ? { seenRelationKey } : {},
+    ...lastNote !== undefined ? { lastNote } : {}
   };
 }
 function sanitizeTrashNode(value) {
@@ -395,6 +445,75 @@ function sanitizeTrashNode(value) {
     ...node,
     deletedAt: typeof deletedAt === "number" && Number.isFinite(deletedAt) ? deletedAt : Date.now()
   };
+}
+function nodeDirectory(node) {
+  return node.directory ?? DEFAULT_DIRECTORY;
+}
+function sanitizeRecordList(value) {
+  if (!Array.isArray(value))
+    return [];
+  const out = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item))
+      continue;
+    const record = item;
+    if (typeof record.id !== "string" || !record.id)
+      continue;
+    out.push(record);
+  }
+  return out;
+}
+function ensureNumbering(store) {
+  let changed = false;
+  if (!store.numberSeq || typeof store.numberSeq !== "object") {
+    store.numberSeq = {};
+    changed = true;
+  }
+  const seq = store.numberSeq;
+  const bump = (dir, value) => {
+    if (!Number.isInteger(value) || value <= 0)
+      return;
+    if ((seq[dir] ?? 0) < value) {
+      seq[dir] = value;
+      changed = true;
+    }
+  };
+  for (const node of store.nodes) {
+    const n = node.number;
+    if (typeof n === "number")
+      bump(nodeDirectory(node), n);
+  }
+  for (const node of store.trash) {
+    const n = node.number;
+    if (typeof n === "number")
+      bump(nodeDirectory(node), n);
+  }
+  for (const proposal of store.proposals) {
+    if (!proposal || !Array.isArray(proposal.items))
+      continue;
+    const dir = typeof proposal.directory === "string" && proposal.directory ? proposal.directory : DEFAULT_DIRECTORY;
+    for (const item of proposal.items) {
+      if (item && item.kind === "new" && typeof item.nodeNumber === "number")
+        bump(dir, item.nodeNumber);
+    }
+  }
+  for (const node of store.nodes) {
+    if (typeof node.number === "number" && node.number > 0)
+      continue;
+    const dir = nodeDirectory(node);
+    seq[dir] = (seq[dir] ?? 0) + 1;
+    node.number = seq[dir];
+    changed = true;
+  }
+  for (const node of store.trash) {
+    if (typeof node.number === "number" && node.number > 0)
+      continue;
+    const dir = nodeDirectory(node);
+    seq[dir] = (seq[dir] ?? 0) + 1;
+    node.number = seq[dir];
+    changed = true;
+  }
+  return changed;
 }
 function loadStore() {
   try {
@@ -413,10 +532,77 @@ function loadStore() {
           trash.push(trashed);
         }
       }
-      return { version: 1, nodes, trash, settings: sanitizeSettings(parsed.settings) };
+      const numberSeqRaw = parsed.numberSeq && typeof parsed.numberSeq === "object" && !Array.isArray(parsed.numberSeq) ? parsed.numberSeq : {};
+      const numberSeq = {};
+      for (const [dir, value] of Object.entries(numberSeqRaw)) {
+        if (typeof value === "number" && Number.isInteger(value) && value > 0)
+          numberSeq[dir] = value;
+      }
+      const store = {
+        version: 1,
+        nodes,
+        trash,
+        settings: sanitizeSettings(parsed.settings),
+        numberSeq,
+        proposalSeq: typeof parsed.proposalSeq === "number" && Number.isInteger(parsed.proposalSeq) && parsed.proposalSeq >= 0 ? parsed.proposalSeq : 0,
+        noteSeq: typeof parsed.noteSeq === "number" && Number.isInteger(parsed.noteSeq) && parsed.noteSeq >= 0 ? parsed.noteSeq : 0,
+        proposals: sanitizeRecordList(parsed.proposals),
+        notes: sanitizeRecordList(parsed.notes),
+        receipts: sanitizeRecordList(parsed.receipts)
+      };
+      for (const item of store.proposals) {
+        if (!Array.isArray(item.items))
+          item.items = [];
+        if (typeof item.status !== "string")
+          item.status = "pending";
+        if (typeof item.directory !== "string" || !item.directory)
+          item.directory = DEFAULT_DIRECTORY;
+      }
+      for (const note of store.notes) {
+        if (typeof note.status !== "string")
+          note.status = "void";
+        if (typeof note.reply !== "boolean")
+          note.reply = false;
+      }
+      for (const receipt of store.receipts) {
+        if (typeof receipt.status !== "string")
+          receipt.status = "pending";
+        if (receipt.kind !== "answer" && receipt.kind !== "confirm")
+          receipt.kind = "answer";
+      }
+      let maxProposal = store.proposalSeq;
+      for (const p of store.proposals)
+        if (typeof p.number === "number" && p.number > maxProposal)
+          maxProposal = p.number;
+      if (maxProposal !== store.proposalSeq)
+        store.proposalSeq = maxProposal;
+      let maxNote = store.noteSeq;
+      for (const n of store.notes)
+        if (typeof n.number === "number" && n.number > maxNote)
+          maxNote = n.number;
+      if (maxNote !== store.noteSeq)
+        store.noteSeq = maxNote;
+      const numberingChanged = ensureNumbering(store);
+      if (numberingChanged) {
+        try {
+          saveStore(store);
+        } catch {}
+      }
+      return store;
     }
   } catch {}
-  return { version: 1, nodes: [], trash: [], settings: defaultSettings() };
+  return {
+    version: 1,
+    nodes: [],
+    trash: [],
+    settings: defaultSettings(),
+    numberSeq: {},
+    proposalSeq: 0,
+    noteSeq: 0,
+    proposals: [],
+    notes: [],
+    receipts: []
+  };
 }
 function saveStore(store) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -424,10 +610,23 @@ function saveStore(store) {
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2), "utf8");
   fs.renameSync(tmp, STORE_FILE);
 }
-function publicNode(node, status) {
+function receiptCountFor(receipts, nodeId) {
+  if (!Array.isArray(receipts))
+    return 0;
+  let count = 0;
+  for (const receipt of receipts) {
+    if (receipt && receipt.nodeId === nodeId && receipt.status === "pending")
+      count += 1;
+  }
+  return count;
+}
+function publicNode(node, status, receipts) {
   const pend = pendingFor(node.sessionId);
+  const number = typeof node.number === "number" && node.number > 0 ? node.number : 0;
   return {
     id: node.id,
+    number,
+    numberLabel: `N${number}`,
     title: node.title,
     prompt: node.prompt,
     parentId: node.parentId,
@@ -440,7 +639,11 @@ function publicNode(node, status) {
     model: node.model ?? null,
     agent: node.agent || DEFAULT_AGENT,
     error: errorFor(node.sessionId),
-    position: node.position ?? null
+    position: node.position ?? null,
+    description: node.description ?? "",
+    hasRun: node.hasRun === true,
+    lastNote: node.lastNote ?? "",
+    receiptCount: receiptCountFor(receipts, node.id)
   };
 }
 function directoryBasename(dir) {
@@ -465,8 +668,11 @@ function handleProjects(res, url) {
   sendJson(res, 200, { projects });
 }
 function publicTrashNode(node) {
+  const number = typeof node.number === "number" && node.number > 0 ? node.number : 0;
   return {
     id: node.id,
+    number,
+    numberLabel: `N${number}`,
     title: node.title,
     prompt: node.prompt,
     parentId: node.parentId,
@@ -491,6 +697,951 @@ function statusFor(node, active) {
 }
 function newNodeId() {
   return `node-${crypto.randomBytes(6).toString("hex")}`;
+}
+function nodeLabel(node) {
+  return `N${node.number ?? 0}「${node.title ?? ""}」`;
+}
+function oneLine(text) {
+  return String(text ?? "").replace(/\s+/g, " ").trim();
+}
+function parseNodeNumber(raw) {
+  const text = String(raw ?? "").trim();
+  const match = /^[Nn]?(\d+)$/.exec(text);
+  if (!match)
+    return null;
+  const value = Number(match[1]);
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+function findNodeByNumber(store, directory, value) {
+  const dir = directory ?? DEFAULT_DIRECTORY;
+  const inDir = store.nodes.filter((node) => nodeDirectory(node) === dir && node.number === value);
+  if (inDir.length >= 1)
+    return inDir[0];
+  const anywhere = store.nodes.filter((node) => node.number === value);
+  return anywhere.length === 1 ? anywhere[0] : null;
+}
+function resolveNodeRef(store, directory, raw) {
+  const text = String(raw ?? "").trim();
+  if (!text)
+    return null;
+  const byId = store.nodes.find((node) => node.id === text);
+  if (byId)
+    return byId;
+  const parsed = parseNodeNumber(text);
+  if (parsed === null)
+    return null;
+  return findNodeByNumber(store, directory, parsed);
+}
+function nodesForDirectory(store, directory) {
+  return store.nodes.filter((node) => nodeDirectory(node) === directory);
+}
+function directParentOf(store, node) {
+  if (!node.parentId)
+    return null;
+  return store.nodes.find((item) => item.id === node.parentId) ?? null;
+}
+function directChildrenOf(store, node) {
+  return store.nodes.filter((item) => item.parentId === node.id && item.id !== node.id);
+}
+function labelList(nodes) {
+  const list = nodes.filter((node) => !!node).sort((a, b) => (a.number ?? 0) - (b.number ?? 0)).map((node) => `N${node.number ?? 0}「${oneLine(node.title)}」`);
+  return list.length ? list.join("、") : "无";
+}
+function positionOf(store, node) {
+  const parent = directParentOf(store, node);
+  const children = directChildrenOf(store, node);
+  return [
+    `当前节点 ${labelList([node])}`,
+    `直接上游 ${labelList([parent])}`,
+    `并行伙伴 无`,
+    `直接下游 ${labelList(children)}`
+  ].join(`
+`);
+}
+function divisionTableText(store, directory) {
+  const nodes = nodesForDirectory(store, directory);
+  if (nodes.length === 0)
+    return "";
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const lines = [];
+  const visited = new Set;
+  const childrenOf = new Map;
+  for (const node of nodes) {
+    const parentId = node.parentId && byId.has(node.parentId) && node.parentId !== node.id ? node.parentId : null;
+    const list = childrenOf.get(parentId) ?? [];
+    list.push(node);
+    childrenOf.set(parentId, list);
+  }
+  const place = (node, depth) => {
+    if (visited.has(node.id))
+      return;
+    visited.add(node.id);
+    const parent = directParentOf(store, node);
+    const parentSuffix = parent ? `，接在 ${labelList([parent])}后面` : "";
+    const type = node.agent || DEFAULT_AGENT;
+    const summary = oneLine(node.lastNote) || oneLine(node.description);
+    lines.push(`${"  ".repeat(depth)}- ${nodeLabel(node)}（${type}${parentSuffix}）${summary ? `：${summary}` : ""}`);
+    for (const child of childrenOf.get(node.id) ?? [])
+      place(child, depth + 1);
+  };
+  for (const rootNode of childrenOf.get(null) ?? [])
+    place(rootNode, 0);
+  for (const node of nodes)
+    if (!visited.has(node.id))
+      place(node, 0);
+  return lines.join(`
+`);
+}
+function nodeFileRel(number) {
+  return `.blueprint/节点/N${number}.md`;
+}
+function readNodeFile(directory, number) {
+  const dir = path.join(directory, ".blueprint", "节点");
+  try {
+    const exact = path.join(dir, `N${number}.md`);
+    if (fs.existsSync(exact))
+      return fs.readFileSync(exact, "utf8").trim();
+    const prefix = `N${number}`;
+    const names = fs.readdirSync(dir).filter((name) => name.endsWith(".md") && name.startsWith(prefix) && !/^\d/.test(name.slice(prefix.length))).sort();
+    if (names.length)
+      return fs.readFileSync(path.join(dir, names[0]), "utf8").trim();
+  } catch {}
+  return "";
+}
+function readProjectMemory(directory) {
+  try {
+    const file = path.join(directory, ".blueprint", "项目记忆.md");
+    const stat = fs.statSync(file);
+    const content = fs.readFileSync(file, "utf8").trim();
+    return content ? { content, at: stat.mtimeMs } : null;
+  } catch {
+    return null;
+  }
+}
+function formatMemoryTime(ms) {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime()))
+    return "";
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+async function writeDivisionTable(directory, store) {
+  try {
+    const dir = path.resolve(directory);
+    const text = divisionTableText(store, directory);
+    const file = path.join(dir, ".blueprint", "分工表.md");
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    await fs.promises.writeFile(tmp, text ? `${text}
+` : "", "utf8");
+    await fs.promises.rename(tmp, file);
+  } catch (error) {
+    console.warn(`[blueprint] 分工表没写成 (${directory}): ${messageOf(error)}`);
+  }
+}
+async function refreshDivisionTable(directory) {
+  await writeDivisionTable(directory, loadStore());
+}
+function fillTemplate(template, values) {
+  return String(template).replace(/\{([^{}\s]+)\}/g, (whole, name) => Object.prototype.hasOwnProperty.call(values, name) ? String(values[name] ?? "") : whole);
+}
+function relationKeyOf(store, node) {
+  const directory = nodeDirectory(node);
+  const position = positionOf(store, node);
+  const table = divisionTableText(store, directory);
+  const hash = crypto.createHash("sha256").update(table).digest("hex").slice(0, 16);
+  return `${position}
+#${hash}`;
+}
+function buildOpeningText(store, node) {
+  const directory = nodeDirectory(node);
+  const number = node.number ?? 0;
+  const nodeContent = readNodeFile(directory, number);
+  const memory = readProjectMemory(directory);
+  const memoryText = memory ? fillTemplate(PROJECT_MEMORY_BODY, { 时间: formatMemoryTime(memory.at), 内容: memory.content }) : "";
+  const body = fillTemplate(OPENING_BODY, {
+    名字: node.title,
+    编号: `N${number}`,
+    类型: node.agent || DEFAULT_AGENT,
+    位置: `【当前关系】
+${positionOf(store, node)}`,
+    文件夹: path.resolve(directory),
+    分工表: divisionTableText(store, directory),
+    节点文件: nodeContent || "（还没有写给你的文件）",
+    项目记忆: memoryText
+  }).replace(/\n{3,}/g, `
+
+`).trim();
+  const table = divisionTableText(store, directory);
+  const tableBlock = table ? `
+
+【分工表】
+${table}` : "";
+  return `【开场】
+${body}${tableBlock}`;
+}
+function buildRelationChangedText(store, node) {
+  const position = positionOf(store, node);
+  const body = fillTemplate(RELATION_CHANGED_TEMPLATE, { 位置: position });
+  const head = body.includes(position) ? body : [body, position].filter(Boolean).join(`
+
+`);
+  const table = divisionTableText(store, nodeDirectory(node));
+  return `【当前关系】
+【结构变了】
+${head}${table ? `
+
+【分工表】
+${table}` : ""}`;
+}
+async function sendPromptToNode(nodeId, coreText, opts = {}) {
+  const store = loadStore();
+  const node = store.nodes.find((item) => item.id === nodeId);
+  if (!node)
+    throw new HttpError(404, "node-not-found", `节点不存在: ${nodeId}`);
+  if (!node.sessionId)
+    throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+  const sessionId = node.sessionId;
+  const relationKey = relationKeyOf(store, node);
+  const parts = [];
+  if (!node.seenRelationKey) {
+    parts.push(buildOpeningText(store, node));
+  } else if (node.seenRelationKey !== relationKey) {
+    parts.push(buildRelationChangedText(store, node));
+  }
+  parts.push(coreText);
+  const text = parts.join(`
+
+`);
+  clearSessionError(sessionId);
+  try {
+    const payload = { text };
+    if (opts.delivery)
+      payload.delivery = opts.delivery;
+    await ocRequest("POST", sessionPath(sessionId, "/prompt"), payload);
+  } catch (error) {
+    setSessionError(sessionId, messageOf(error));
+    throw error;
+  }
+  idleHandled.delete(sessionId);
+  markNodeFields(nodeId, { seenRelationKey: relationKey });
+}
+function markNodeFields(nodeId, patch) {
+  try {
+    const fresh = loadStore();
+    const target = fresh.nodes.find((item) => item.id === nodeId);
+    if (!target)
+      return;
+    Object.assign(target, patch);
+    saveStore(fresh);
+  } catch (error) {
+    console.warn(`[blueprint] node state not saved (${nodeId}): ${messageOf(error)}`);
+  }
+}
+async function isSessionRunning(sessionId) {
+  if (sseBusy.get(sessionId) === true)
+    return true;
+  try {
+    const active = await fetchActiveSessions();
+    return active.has(sessionId);
+  } catch {
+    return false;
+  }
+}
+async function sendToNode(node, coreText) {
+  if (!node.sessionId)
+    throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+  const running = await isSessionRunning(node.sessionId);
+  await sendPromptToNode(node.id, coreText, running ? { delivery: "steer" } : {});
+}
+function pendingReceiptsFor(store, nodeId) {
+  return store.receipts.filter((receipt) => receipt.nodeId === nodeId && receipt.status === "pending");
+}
+function settleReceipts(store, nodeId, status, replyText) {
+  let changed = 0;
+  const now = Date.now();
+  for (const receipt of store.receipts) {
+    if (receipt.nodeId !== nodeId || receipt.status !== "pending")
+      continue;
+    receipt.status = status;
+    receipt.answeredAt = now;
+    if (replyText !== undefined)
+      receipt.replyText = replyText;
+    changed += 1;
+  }
+  return changed;
+}
+var idleHandled = new Set;
+function markTurnActivity(sessionId) {
+  if (sessionId)
+    idleHandled.delete(sessionId);
+}
+function availableAgentsText(agents) {
+  if (!agents.length)
+    return "当前没有可用 Agent，请用户在「Agent 选择」检查。仍可改名或删除已有节点。";
+  return agents.map((agent) => `- ${agent.name}（type=${agent.id} · 沿用 Agent 默认模型）`).join(`
+`);
+}
+function tailChars(text, max) {
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max).join("")}……` : text;
+}
+function paragraphsOf(text) {
+  return String(text ?? "").split(/\r?\n\s*\r?\n/).map((part) => part.trim()).filter(Boolean);
+}
+async function fetchLastAssistantText(sessionId) {
+  try {
+    const response = await ocRequest("GET", sessionPath(sessionId, `/message?limit=${MESSAGE_LIMIT}&order=asc`));
+    const messages = cleanMessages(response);
+    for (let index = messages.length - 1;index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role === "assistant" && message.text.trim())
+        return message.text;
+    }
+  } catch (error) {
+    console.warn(`[blueprint] 读不到 ${sessionId} 的消息: ${messageOf(error)}`);
+  }
+  const live = liveBySession.get(sessionId);
+  if (live?.lastRun?.text?.trim())
+    return live.lastRun.text;
+  if (live?.current?.text?.trim())
+    return live.current.text;
+  return "";
+}
+async function handleNodeTurnEnd(sessionId) {
+  const store = loadStore();
+  const node = store.nodes.find((item) => item.sessionId === sessionId);
+  if (!node)
+    return;
+  const text = (await fetchLastAssistantText(sessionId)).trim();
+  const now = Date.now();
+  const firstParagraph = paragraphsOf(text)[0] ?? "";
+  const lastParagraph = paragraphsOf(text).pop() ?? "";
+  const kind = lastParagraph ? /[?？]/.test(lastParagraph) ? "answer" : "confirm" : "answer";
+  const receiptText = clip(lastParagraph || text, 500);
+  for (const old of pendingReceiptsFor(store, node.id)) {
+    old.status = "acked";
+    old.answeredAt = now;
+  }
+  store.receipts.push({
+    id: `receipt-${crypto.randomBytes(5).toString("hex")}`,
+    nodeId: node.id,
+    kind,
+    text: receiptText,
+    createdAt: now,
+    status: "pending"
+  });
+  if (store.receipts.length > 1000) {
+    const finished = store.receipts.filter((item) => item.status !== "pending");
+    const drop = new Set(finished.slice(0, finished.length - 500).map((item) => item.id));
+    if (drop.size)
+      store.receipts = store.receipts.filter((item) => !drop.has(item.id));
+  }
+  const note = Array.from(oneLine(firstParagraph)).slice(0, 80).join("");
+  if (note)
+    node.lastNote = note;
+  const replyText = tailChars(text, NOTE_MAX * 2);
+  const notesToAnswer = store.notes.filter((item) => item.toNodeId === node.id && item.status === "delivered" && item.reply === true && item.repliedAt === undefined);
+  const answerJobs = [];
+  for (const item of notesToAnswer) {
+    item.status = "replied";
+    item.replyText = replyText;
+    item.repliedAt = now;
+    const fromNode = store.nodes.find((candidate) => candidate.id === item.fromNodeId);
+    if (fromNode) {
+      answerJobs.push({
+        fromNodeId: item.fromNodeId,
+        fromLabel: nodeLabel(node),
+        noteLabel: `P${item.number}`,
+        replyText: replyText.trim() || "（它没说话）"
+      });
+    }
+  }
+  saveStore(store);
+  await refreshDivisionTable(nodeDirectory(node));
+  for (const job of answerJobs) {
+    const body = fillTemplate(NOTE_ANSWER_BODY, { 谁: job.fromLabel, 号: job.noteLabel, 话: job.replyText });
+    const message = `【纸条回话】
+${body}`;
+    try {
+      const fresh = loadStore();
+      const fromNode = fresh.nodes.find((candidate) => candidate.id === job.fromNodeId);
+      if (fromNode)
+        await sendToNode(fromNode, message);
+    } catch (error) {
+      console.warn(`[blueprint] 纸条回话没送到 ${job.fromNodeId}: ${messageOf(error)}`);
+    }
+  }
+}
+function proposalLabel(proposal) {
+  return `F${proposal.number}`;
+}
+function publicProposalItem(store, item) {
+  const target = item.nodeId ? store.nodes.find((node) => node.id === item.nodeId) : undefined;
+  return {
+    key: item.key,
+    kind: item.kind,
+    ...item.nodeNumber !== undefined ? { nodeNumber: item.nodeNumber, numberLabel: `N${item.nodeNumber}` } : {},
+    ...item.nodeId ? { nodeId: item.nodeId } : {},
+    ...item.delete ? { delete: true } : {},
+    ...item.name !== undefined ? { name: item.name } : {},
+    ...item.type !== undefined ? { type: item.type } : {},
+    ...item.description !== undefined ? { description: item.description } : {},
+    ...item.after !== undefined ? { after: item.after } : {},
+    ...target ? { targetTitle: target.title } : {}
+  };
+}
+function publicProposal(store, proposal) {
+  const proposer = store.nodes.find((node) => node.id === proposal.proposerNodeId);
+  return {
+    id: proposal.id,
+    number: proposal.number,
+    label: proposalLabel(proposal),
+    status: proposal.status,
+    proposerNodeId: proposal.proposerNodeId,
+    proposerSessionId: proposal.proposerSessionId,
+    ...proposer ? { proposerNumber: proposer.number, proposerTitle: proposer.title } : {},
+    directory: proposal.directory,
+    createdAt: proposal.createdAt,
+    ...proposal.decidedAt !== undefined ? { decidedAt: proposal.decidedAt } : {},
+    items: proposal.items.map((item) => publicProposalItem(store, item)),
+    ...proposal.result ? { result: proposal.result } : {}
+  };
+}
+async function handleToolProposeNodes(res, req) {
+  const body = await readJsonBody(req);
+  const sessionId = (textField(body, "sessionId") ?? "").trim();
+  const rawNodes = body.nodes;
+  const before = loadStore();
+  const proposer = sessionId ? before.nodes.find((node) => node.sessionId === sessionId) : undefined;
+  if (!proposer) {
+    sendJson(res, 404, { ok: false, error: "这个会话不是 Blueprint 的节点" });
+    return;
+  }
+  const directory = nodeDirectory(proposer);
+  try {
+    if (!Array.isArray(rawNodes) || rawNodes.length === 0) {
+      throw new HttpError(400, "invalid-nodes", "方案里至少要有一个节点");
+    }
+    const agents = await fetchAgents(directory);
+    const agentIds = new Set(agents.map((agent) => agent.id));
+    const tooLong = rawNodes.filter((item) => Array.from(String(item?.description ?? "")).length > DESCRIPTION_MAX).map((item) => {
+      const record = item;
+      return String(record?.name || record?.key || "");
+    });
+    if (tooLong.length) {
+      throw new HttpError(400, "description-too-long", `简介不超过 ${DESCRIPTION_MAX} 个字：${tooLong.join("、")} 的太长了，改短再摆。`);
+    }
+    const seenKeys = new Set;
+    const seenEdit = new Set;
+    const seenDelete = new Set;
+    const items = [];
+    for (let index = 0;index < rawNodes.length; index += 1) {
+      const raw = rawNodes[index];
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new HttpError(400, "invalid-nodes", "nodes 每项要写节点信息");
+      }
+      const record = raw;
+      const keyRaw = typeof record.key === "string" ? record.key.trim() : "";
+      if (!keyRaw)
+        throw new HttpError(400, "key-required", `第 ${index + 1} 个节点没写键`);
+      if (seenKeys.has(keyRaw))
+        throw new HttpError(400, "duplicate-key", `键「${keyRaw}」重复了`);
+      seenKeys.add(keyRaw);
+      const rawTarget = typeof record.node === "string" ? record.node.trim() : record.node !== undefined && record.node !== null ? String(record.node).trim() : "";
+      const rawAfter = typeof record.after === "string" && record.after.trim() ? record.after.trim() : typeof record.after === "number" ? String(record.after) : "";
+      const rawName = typeof record.name === "string" ? record.name.trim() : "";
+      const rawType = typeof record.type === "string" ? record.type.trim() : "";
+      const rawDescription = record.description !== undefined && record.description !== null ? String(record.description) : "";
+      if (rawTarget) {
+        const target = resolveNodeRef(before, directory, rawTarget);
+        if (!target) {
+          if (record.delete === true)
+            throw new HttpError(400, "node-not-found", `要删的「${rawTarget}」不是图上的节点`);
+          throw new HttpError(400, "node-not-found", `要改的「${rawTarget}」不是图上的节点`);
+        }
+        if (record.delete === true) {
+          if (seenDelete.has(target.id))
+            throw new HttpError(400, "invalid-nodes", `${rawTarget} 在这份方案里删了两次`);
+          seenDelete.add(target.id);
+          if (target.id === proposer.id) {
+            throw new HttpError(400, "invalid-nodes", `${rawTarget} 是你自己或在你上面：删了你也跟着没了，不能放进你的方案`);
+          }
+          let ancestor = directParentOf(before, proposer);
+          const guard = new Set;
+          while (ancestor && !guard.has(ancestor.id)) {
+            guard.add(ancestor.id);
+            if (ancestor.id === target.id) {
+              throw new HttpError(400, "invalid-nodes", `${rawTarget} 是你自己或在你上面：删了你也跟着没了，不能放进你的方案`);
+            }
+            ancestor = directParentOf(before, ancestor);
+          }
+          items.push({
+            key: keyRaw,
+            kind: "delete",
+            nodeNumber: target.number,
+            nodeId: target.id,
+            delete: true,
+            name: target.title
+          });
+          continue;
+        }
+        if (seenEdit.has(target.id))
+          throw new HttpError(400, "invalid-nodes", `${rawTarget} 在这份方案里改了两次`);
+        seenEdit.add(target.id);
+        let type = target.agent || DEFAULT_AGENT;
+        if (rawType) {
+          if (!agentIds.has(rawType)) {
+            throw new HttpError(400, "invalid-agent", `${rawTarget} 的类型只能是当前可用 Agent：没有「${rawType}」
+${availableAgentsText(agents)}`);
+          }
+          type = rawType;
+        }
+        items.push({
+          key: keyRaw,
+          kind: "edit",
+          nodeNumber: target.number,
+          nodeId: target.id,
+          name: rawName || target.title,
+          type,
+          description: rawDescription === "" ? target.description ?? "" : rawDescription,
+          ...rawAfter ? { after: rawAfter } : {}
+        });
+        continue;
+      }
+      const name = rawName;
+      if (!name)
+        throw new HttpError(400, "name-required", `「${keyRaw}」没写名字`);
+      if (!rawType) {
+        throw new HttpError(400, "type-required", `请为「${name || keyRaw}」选择 Agent，填写 type。
+${availableAgentsText(agents)}`);
+      }
+      if (isInternalAgent(rawType)) {
+        throw new HttpError(400, "invalid-agent", `内部 agent 不可用作节点类型: ${rawType}`);
+      }
+      if (!agentIds.has(rawType)) {
+        throw new HttpError(400, "invalid-agent", `${rawType} 现在开不了，请按「Agent 选择」的当前目录重新选择。
+${availableAgentsText(agents)}`);
+      }
+      items.push({
+        key: keyRaw,
+        kind: "new",
+        name,
+        type: rawType,
+        description: rawDescription,
+        ...rawAfter ? { after: rawAfter } : {}
+      });
+    }
+    for (const item of items) {
+      if (!item.after)
+        continue;
+      if (seenKeys.has(item.after)) {
+        const trail = new Set([item.key]);
+        let cursor = item.after;
+        while (cursor && seenKeys.has(cursor)) {
+          if (trail.has(cursor)) {
+            throw new HttpError(400, "invalid-nodes", `方案里的节点接成了环（${[...trail].join(" → ")} → ${cursor}）`);
+          }
+          trail.add(cursor);
+          const nextItem = items.find((candidate) => candidate.key === cursor);
+          cursor = nextItem?.after && seenKeys.has(nextItem.after) ? nextItem.after : undefined;
+        }
+        continue;
+      }
+      const ref = resolveNodeRef(before, directory, item.after);
+      if (!ref) {
+        throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的「${item.after}」不是这份方案里的键，也不是图上的节点`);
+      }
+      if (seenDelete.has(ref.id)) {
+        throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的 ${item.after} 要删掉（删一个节点会连它后面的一起删）`);
+      }
+    }
+    for (const item of items) {
+      if (item.kind === "edit" && item.after) {
+        const ref = seenKeys.has(item.after) ? null : resolveNodeRef(before, directory, item.after);
+        if (!ref) {
+          if (seenKeys.has(item.after))
+            continue;
+          throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的「${item.after}」不是这份方案里的键，也不是图上的节点`);
+        }
+        if (ref.id === item.nodeId)
+          throw new HttpError(400, "invalid-nodes", `「${item.key}」不能接在自己后面`);
+        if (seenDelete.has(ref.id))
+          throw new HttpError(400, "invalid-nodes", `「${item.key}」接在的 ${item.after} 要删掉（删一个节点会连它后面的一起删）`);
+      }
+    }
+    const store = loadStore();
+    const proposerNow = store.nodes.find((node) => node.id === proposer.id);
+    if (!proposerNow)
+      throw new HttpError(404, "node-not-found", "提案节点已不在图上");
+    ensureNumbering(store);
+    for (const item of items) {
+      if (item.kind !== "new")
+        continue;
+      store.numberSeq[directory] = (store.numberSeq[directory] ?? 0) + 1;
+      item.nodeNumber = store.numberSeq[directory];
+    }
+    const now = Date.now();
+    for (const old of store.proposals) {
+      if (old.status === "pending" && old.proposerNodeId === proposer.id) {
+        old.status = "replaced";
+        old.decidedAt = now;
+      }
+    }
+    store.proposalSeq = (store.proposalSeq ?? 0) + 1;
+    const number = store.proposalSeq;
+    const proposal = {
+      id: `proposal-${crypto.randomBytes(5).toString("hex")}`,
+      number,
+      proposerNodeId: proposer.id,
+      proposerSessionId: sessionId,
+      status: "pending",
+      createdAt: now,
+      directory,
+      items
+    };
+    store.proposals.push(proposal);
+    saveStore(store);
+    const newItems = items.filter((item) => item.kind === "new" && item.nodeNumber !== undefined);
+    const label = proposalLabel(proposal);
+    let text;
+    if (newItems.length) {
+      const lines = newItems.map((item) => `- ${item.key} → N${item.nodeNumber}「${item.name ?? ""}」：${nodeFileRel(item.nodeNumber).replace(/\\/g, "/")}`).join(`
+`);
+      text = `方案 ${label} 摆给用户了。新节点的编号已经定了，确认后就用这些号、以后也不会变：
+${lines}
+照这些编号把写给每个新节点的那份写进上面的文件，写完这一轮停下。他确认了节点就建出来，你这一件就完了。`;
+    } else {
+      text = `方案 ${label} 摆给用户了。他确认了，改和删才生效，你这一件就完了；这一轮停下。`;
+    }
+    sendJson(res, 200, { ok: true, text, proposal: publicProposal(store, proposal) });
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(res, error.httpStatus, { ok: false, error: error.detail });
+      return;
+    }
+    throw error;
+  }
+}
+function handleProposalsList(res, url) {
+  const store = loadStore();
+  const all = truthyFlag(url.searchParams.get("all")) || url.searchParams.get("all") === "1";
+  const list = store.proposals.filter((proposal) => all || proposal.status === "pending").sort((a, b) => a.number - b.number).map((proposal) => publicProposal(store, proposal));
+  sendJson(res, 200, { proposals: list });
+}
+function resolveAfterParentId(store, proposal, item, createdByKey, keys) {
+  if (!item.after)
+    return null;
+  if (keys.has(item.after))
+    return createdByKey.get(item.after) ?? null;
+  const ref = resolveNodeRef(store, proposal.directory, item.after);
+  return ref ? ref.id : null;
+}
+async function handleProposalConfirm(res, id) {
+  const store = loadStore();
+  const proposal = store.proposals.find((item) => item.id === id);
+  if (!proposal)
+    throw new HttpError(404, "proposal-not-found", `没有方案 ${id}`);
+  if (proposal.status !== "pending") {
+    const how = proposal.status === "confirmed" ? "确认了" : proposal.status === "rejected" ? "拒绝了" : "被替换了";
+    throw new HttpError(400, "proposal-not-pending", `方案 ${proposalLabel(proposal)} 已经${how}`);
+  }
+  const proposer = store.nodes.find((node) => node.id === proposal.proposerNodeId);
+  if (!proposer)
+    throw new HttpError(404, "node-not-found", "提案节点已不在图上");
+  const directory = proposal.directory;
+  const keys = new Set(proposal.items.map((item) => item.key));
+  const createdByKey = new Map;
+  const createdSummary = [];
+  const newItems = proposal.items.filter((item) => item.kind === "new");
+  const editItems = proposal.items.filter((item) => item.kind === "edit");
+  const deleteItems = proposal.items.filter((item) => item.kind === "delete");
+  const pendingNew = [...newItems];
+  let guard = 0;
+  while (pendingNew.length) {
+    guard += 1;
+    if (guard > newItems.length * newItems.length + 10)
+      throw new HttpError(400, "invalid-nodes", "方案里的节点接成了环");
+    const index = pendingNew.findIndex((item2) => !item2.after || !keys.has(item2.after) || createdByKey.has(item2.after));
+    if (index < 0)
+      throw new HttpError(400, "invalid-nodes", "方案里的节点接成了环");
+    const [item] = pendingNew.splice(index, 1);
+    const sessionBody = {
+      title: item.name ?? item.key,
+      agent: item.type || DEFAULT_AGENT,
+      location: { directory }
+    };
+    const created = await ocRequest("POST", "/api/session", sessionBody);
+    const data = created;
+    const sessionId = data?.data?.id ?? data?.id;
+    if (typeof sessionId !== "string" || !sessionId) {
+      throw new OcError("opencode-bad-response", 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
+    }
+    const afterKeyParent = item.after && keys.has(item.after) ? createdByKey.get(item.after) : undefined;
+    const existingParent = item.after && !keys.has(item.after) ? resolveNodeRef(store, directory, item.after) : undefined;
+    const parentId = afterKeyParent ?? existingParent?.id ?? proposer.id;
+    const node = {
+      id: newNodeId(),
+      number: item.nodeNumber,
+      title: item.name ?? item.key,
+      prompt: "",
+      parentId,
+      sessionId,
+      createdAt: Date.now(),
+      directory,
+      agent: item.type || DEFAULT_AGENT,
+      ...item.description ? { description: item.description } : {}
+    };
+    store.nodes.push(node);
+    createdByKey.set(item.key, node.id);
+    item.nodeId = node.id;
+    createdSummary.push({ key: item.key, nodeId: node.id, number: node.number ?? 0, title: node.title });
+  }
+  const updatedSummary = [];
+  for (const item of editItems) {
+    const target = item.nodeId ? store.nodes.find((node) => node.id === item.nodeId) : undefined;
+    if (!target)
+      continue;
+    if (item.name !== undefined)
+      target.title = item.name;
+    if (item.description !== undefined)
+      target.description = item.description;
+    if (item.type && item.type !== (target.agent || DEFAULT_AGENT)) {
+      if (target.sessionId) {
+        await ocRequest("POST", sessionPath(target.sessionId, "/agent"), { agent: item.type });
+      }
+      target.agent = item.type;
+    }
+    if (item.after) {
+      const parentId = resolveAfterParentId(store, proposal, item, createdByKey, keys);
+      if (parentId && parentId !== target.id)
+        target.parentId = parentId;
+    }
+    updatedSummary.push({ nodeId: target.id, number: target.number ?? 0, title: target.title });
+  }
+  const deletedSummary = [];
+  for (const item of deleteItems) {
+    const index = store.nodes.findIndex((node) => node.id === item.nodeId);
+    if (index < 0)
+      continue;
+    const [removed] = store.nodes.splice(index, 1);
+    const trashed = { ...removed, deletedAt: Date.now() };
+    store.trash = store.trash.filter((entry) => entry.id !== removed.id);
+    store.trash.push(trashed);
+    deletedSummary.push({ nodeId: removed.id, number: removed.number ?? 0, title: removed.title });
+    for (const other of store.proposals) {
+      if (other.status === "pending" && other.proposerNodeId === removed.id) {
+        other.status = "replaced";
+        other.decidedAt = Date.now();
+      }
+    }
+    if (removed.sessionId && !store.nodes.some((node) => node.sessionId === removed.sessionId))
+      dropSessionState(removed.sessionId);
+  }
+  proposal.status = "confirmed";
+  proposal.decidedAt = Date.now();
+  proposal.result = { created: createdSummary, updated: updatedSummary, deleted: deletedSummary };
+  settleReceipts(store, proposer.id, "answered", "");
+  saveStore(store);
+  const dirs = new Set([directory]);
+  for (const item of editItems) {
+    const node = store.nodes.find((candidate) => candidate.id === item.nodeId);
+    if (node)
+      dirs.add(nodeDirectory(node));
+  }
+  for (const item of deleteItems) {
+    const trashed = store.trash.find((candidate) => candidate.id === item.nodeId);
+    if (trashed)
+      dirs.add(nodeDirectory(trashed));
+  }
+  for (const dir of dirs)
+    await refreshDivisionTable(dir);
+  sendJson(res, 200, {
+    ok: true,
+    proposal: publicProposal(store, proposal),
+    created: createdSummary,
+    updated: updatedSummary,
+    deleted: deletedSummary
+  });
+}
+function handleProposalReject(res, id) {
+  const store = loadStore();
+  const proposal = store.proposals.find((item) => item.id === id);
+  if (!proposal)
+    throw new HttpError(404, "proposal-not-found", `没有方案 ${id}`);
+  if (proposal.status !== "pending") {
+    const how = proposal.status === "confirmed" ? "确认了" : proposal.status === "rejected" ? "拒绝了" : "被替换了";
+    throw new HttpError(400, "proposal-not-pending", `方案 ${proposalLabel(proposal)} 已经${how}`);
+  }
+  proposal.status = "rejected";
+  proposal.decidedAt = Date.now();
+  saveStore(store);
+  sendJson(res, 200, { ok: true, proposal: publicProposal(store, proposal) });
+}
+function handleProposalGet(res, id) {
+  const store = loadStore();
+  const proposal = store.proposals.find((item) => item.id === id || proposalLabel(item) === id || String(item.number) === id);
+  if (!proposal)
+    throw new HttpError(404, "proposal-not-found", `没有方案 ${id}`);
+  sendJson(res, 200, { proposal: publicProposal(store, proposal) });
+}
+function publicNote(store, note) {
+  const fromNode = store.nodes.find((node) => node.id === note.fromNodeId);
+  const toNode = store.nodes.find((node) => node.id === note.toNodeId);
+  return {
+    id: note.id,
+    number: note.number,
+    label: `P${note.number}`,
+    fromNodeId: note.fromNodeId,
+    fromNumber: note.fromNumber,
+    toNodeId: note.toNodeId,
+    toNumber: note.toNumber,
+    ...fromNode ? { fromTitle: fromNode.title } : {},
+    ...toNode ? { toTitle: toNode.title } : {},
+    text: note.text,
+    reply: note.reply === true,
+    status: note.status,
+    createdAt: note.createdAt,
+    ...note.deliveredAt !== undefined ? { deliveredAt: note.deliveredAt } : {},
+    ...note.replyText !== undefined ? { replyText: note.replyText } : {},
+    ...note.repliedAt !== undefined ? { repliedAt: note.repliedAt } : {}
+  };
+}
+function handleNotesList(res) {
+  const store = loadStore();
+  const notes = [...store.notes].sort((a, b) => a.number - b.number).map((note) => publicNote(store, note));
+  sendJson(res, 200, { notes });
+}
+async function handleToolPassNote(res, req) {
+  const body = await readJsonBody(req);
+  const sessionId = (textField(body, "sessionId") ?? "").trim();
+  const store = loadStore();
+  const fromNode = sessionId ? store.nodes.find((node) => node.sessionId === sessionId) : undefined;
+  if (!fromNode) {
+    sendJson(res, 404, { ok: false, error: "这个会话不是 Blueprint 的节点" });
+    return;
+  }
+  const directory = nodeDirectory(fromNode);
+  const rawTo = body.to === undefined || body.to === null ? "" : String(body.to).trim();
+  const target = resolveNodeRef(store, directory, rawTo);
+  if (!target) {
+    sendJson(res, 400, { ok: false, error: `图上没有节点 ${rawTo}：to 写分工表里的节点编号` });
+    return;
+  }
+  if (target.id === fromNode.id) {
+    sendJson(res, 400, { ok: false, error: "纸条不能递给自己" });
+    return;
+  }
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (!text) {
+    sendJson(res, 400, { ok: false, error: "纸条是空的：text 写要让它知道或请它做的事" });
+    return;
+  }
+  if (Array.from(text).length > NOTE_MAX) {
+    sendJson(res, 400, { ok: false, error: `纸条不超过 ${NOTE_MAX} 个字，改短再递` });
+    return;
+  }
+  const wantReply = body.reply === true || body.reply === "true";
+  store.noteSeq = (store.noteSeq ?? 0) + 1;
+  const note = {
+    id: `note-${crypto.randomBytes(5).toString("hex")}`,
+    number: store.noteSeq,
+    fromNodeId: fromNode.id,
+    fromNumber: fromNode.number ?? 0,
+    toNodeId: target.id,
+    toNumber: target.number ?? 0,
+    text,
+    reply: wantReply,
+    status: "delivered",
+    createdAt: Date.now()
+  };
+  store.notes.push(note);
+  saveStore(store);
+  const bodyText = fillTemplate(NOTE_BODY, { 谁: nodeLabel(fromNode), 内容: text });
+  const message = [`【纸条】
+${bodyText}`, wantReply ? `【纸条要回】
+${NOTE_REPLY_BODY}` : ""].filter(Boolean).join(`
+
+`);
+  try {
+    const targetNow = loadStore().nodes.find((node) => node.id === target.id);
+    if (!targetNow)
+      throw new Error("收纸条的节点已不在图上");
+    await sendToNode(targetNow, message);
+  } catch (error) {
+    const fresh2 = loadStore();
+    const saved2 = fresh2.notes.find((item) => item.id === note.id);
+    if (saved2) {
+      saved2.status = "void";
+      saveStore(fresh2);
+    }
+    sendJson(res, 502, { ok: false, error: `纸条没送到 ${rawTo}：${messageOf(error)}` });
+    return;
+  }
+  const fresh = loadStore();
+  const saved = fresh.notes.find((item) => item.id === note.id);
+  if (saved) {
+    saved.status = "delivered";
+    saved.deliveredAt = Date.now();
+    saveStore(fresh);
+  }
+  const label = `P${note.number}`;
+  const receipt = wantReply ? `纸条 ${label} 送到 ${rawTo} 了。它这一轮做完，最后说的话会送回给你。` : `纸条 ${label} 送到 ${rawTo} 了。不用等。`;
+  sendJson(res, 200, { ok: true, text: receipt });
+}
+function handleReceiptsList(res) {
+  const store = loadStore();
+  const items = [];
+  for (const receipt of store.receipts) {
+    if (!receipt || receipt.status !== "pending")
+      continue;
+    const node = store.nodes.find((item) => item.id === receipt.nodeId);
+    if (!node)
+      continue;
+    items.push({
+      id: receipt.id,
+      nodeId: node.id,
+      nodeTitle: node.title,
+      nodeNumber: node.number ?? 0,
+      number: node.number ?? 0,
+      numberLabel: `N${node.number ?? 0}`,
+      kind: receipt.kind,
+      text: receipt.text,
+      createdAt: receipt.createdAt
+    });
+  }
+  items.sort((a, b) => Number(a.createdAt ?? 0) - Number(b.createdAt ?? 0));
+  sendJson(res, 200, { receipts: items });
+}
+async function handleReceiptReply(req, res, nodeId) {
+  const body = await readJsonBody(req);
+  const text = (textField(body, "text") ?? "").trim();
+  const store = loadStore();
+  const node = findNode(store, nodeId);
+  if (!node.sessionId)
+    throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
+  const pending = pendingReceiptsFor(store, node.id);
+  if (pending.length === 0)
+    throw new HttpError(404, "receipt-not-found", "该节点没有待回复的收件");
+  const question = pending[pending.length - 1].text ?? "";
+  settleReceipts(store, node.id, "answered", text);
+  saveStore(store);
+  const bodyText = fillTemplate(RECEIPT_REPLY_BODY, { 问: question, 回: text });
+  const message = `【用户回了】
+${bodyText}`;
+  const fresh = loadStore();
+  const target = fresh.nodes.find((item) => item.id === node.id);
+  if (!target)
+    throw new HttpError(404, "node-not-found", `节点不存在: ${nodeId}`);
+  await sendToNode(target, message);
+  sendJson(res, 200, { ok: true });
+}
+function handleReceiptAck(res, nodeId) {
+  const store = loadStore();
+  findNode(store, nodeId);
+  const changed = settleReceipts(store, nodeId, "acked");
+  if (changed > 0)
+    saveStore(store);
+  sendJson(res, 200, { ok: true, acked: changed });
 }
 function normalizeTime(value) {
   if (typeof value === "number" && Number.isFinite(value))
@@ -980,6 +2131,8 @@ function handleStreamEvent(raw) {
       if (!sessionID || !statusType)
         return;
       sseBusy.set(sessionID, statusType !== "idle");
+      if (statusType !== "idle")
+        markTurnActivity(sessionID);
       return;
     }
     case "session.idle": {
@@ -988,6 +2141,12 @@ function handleStreamEvent(raw) {
         return;
       sseBusy.set(sessionID, false);
       finishLiveRun(sessionID);
+      if (!idleHandled.has(sessionID)) {
+        idleHandled.add(sessionID);
+        handleNodeTurnEnd(sessionID).catch((error) => {
+          console.error(`[blueprint] turn-end handling failed for ${sessionID}: ${messageOf(error)}`);
+        });
+      }
       return;
     }
     case "session.execution.started": {
@@ -995,6 +2154,7 @@ function handleStreamEvent(raw) {
       if (!sessionID)
         return;
       sseBusy.set(sessionID, true);
+      markTurnActivity(sessionID);
       clearSessionError(sessionID);
       startLiveRun(sessionID, now);
       return;
@@ -1282,23 +2442,23 @@ function findNode(store, id) {
     throw new HttpError(404, "node-not-found", `节点不存在: ${id}`);
   return node;
 }
-async function promptSession(sessionId, text) {
-  clearSessionError(sessionId);
-  try {
-    await ocRequest("POST", sessionPath(sessionId, "/prompt"), { text });
-  } catch (error) {
-    setSessionError(sessionId, messageOf(error));
-    throw error;
-  }
-}
 async function startNode(node, active) {
   if (!node.sessionId)
     throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
-  clearSessionError(node.sessionId);
   if (active.has(node.sessionId))
     return { ok: true, alreadyRunning: true };
-  const text = node.prompt.trim() ? node.prompt : DEFAULT_START_PROMPT;
-  await promptSession(node.sessionId, text);
+  const store = loadStore();
+  const fresh = store.nodes.find((item) => item.id === node.id) ?? node;
+  const hasRun = fresh.hasRun === true;
+  const heading = hasRun ? `【继续】
+${CONTINUE_BODY}` : `【开工】
+${START_BODY}`;
+  const core = fresh.prompt.trim() ? `${heading}
+
+${fresh.prompt}` : heading;
+  await sendPromptToNode(fresh.id, core);
+  if (!hasRun)
+    markNodeFields(fresh.id, { hasRun: true });
   return { ok: true };
 }
 async function stopNode(node) {
@@ -1311,22 +2471,25 @@ async function handleState(res) {
   const store = loadStore();
   try {
     const active = await fetchActiveSessions();
-    const nodes = store.nodes.map((node) => publicNode(node, statusFor(node, active)));
+    const nodes = store.nodes.map((node) => publicNode(node, statusFor(node, active), store.receipts));
     sendJson(res, 200, {
       nodes,
       liveCount: nodes.filter((node) => node.status === "running").length,
       trashCount: store.trash.length,
-      inboxCount: inboxCountOf(store)
+      inboxCount: inboxCountOf(store),
+      receiptCount: nodes.reduce((sum, node) => sum + node.receiptCount, 0)
     });
   } catch (error) {
     if (error instanceof OcError) {
+      const nodes = store.nodes.map((node) => publicNode(node, "unknown", store.receipts));
       sendJson(res, error.httpStatus, {
         error: error.code,
         detail: error.message,
-        nodes: store.nodes.map((node) => publicNode(node, "unknown")),
+        nodes,
         liveCount: 0,
         trashCount: store.trash.length,
-        inboxCount: inboxCountOf(store)
+        inboxCount: inboxCountOf(store),
+        receiptCount: nodes.reduce((sum, node) => sum + node.receiptCount, 0)
       });
       return;
     }
@@ -1337,6 +2500,7 @@ async function handleCreateNode(req, res) {
   const body = await readJsonBody(req);
   const title = (textField(body, "title") ?? "").trim();
   const prompt = textField(body, "prompt") ?? "";
+  const descriptionRaw = (textField(body, "description") ?? "").trim();
   const parentRaw = (textField(body, "parentId") ?? "").trim();
   const parentId = parentRaw || null;
   const dirRaw = (textField(body, "directory") ?? "").trim();
@@ -1391,9 +2555,12 @@ async function handleCreateNode(req, res) {
     throw new OcError("opencode-bad-response", 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
   }
   const store = loadStore();
+  ensureNumbering(store);
+  store.numberSeq[directory] = (store.numberSeq[directory] ?? 0) + 1;
   const effectiveParent = parentId && store.nodes.some((node2) => node2.id === parentId) ? parentId : null;
   const node = {
     id: newNodeId(),
+    number: store.numberSeq[directory],
     title,
     prompt,
     parentId: effectiveParent,
@@ -1401,11 +2568,13 @@ async function handleCreateNode(req, res) {
     createdAt: Date.now(),
     directory,
     ...model ? { model } : {},
-    agent
+    agent,
+    ...descriptionRaw ? { description: descriptionRaw } : {}
   };
   store.nodes.push(node);
   saveStore(store);
-  sendJson(res, 201, { node: publicNode(node, "idle") });
+  await writeDivisionTable(directory, store);
+  sendJson(res, 201, { node: publicNode(node, "idle", store.receipts) });
 }
 async function handleModels(res, url) {
   const dirRaw = (url.searchParams.get("directory") ?? "").trim();
@@ -1492,7 +2661,7 @@ async function handleNodeModel(req, res, id) {
   target.model = next;
   saveStore(fresh);
   sendJson(res, 200, {
-    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId)))
+    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId)), fresh.receipts)
   });
 }
 async function handleNodeAgent(req, res, id) {
@@ -1507,8 +2676,9 @@ async function handleNodeAgent(req, res, id) {
   const target = findNode(fresh, id);
   target.agent = agent;
   saveStore(fresh);
+  await writeDivisionTable(nodeDirectory(target), fresh);
   sendJson(res, 200, {
-    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId)))
+    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId)), fresh.receipts)
   });
 }
 async function handlePatchNode(req, res, id) {
@@ -1536,8 +2706,13 @@ async function handlePatchNode(req, res, id) {
   const prompt = textField(body, "prompt");
   if (prompt !== undefined)
     node.prompt = prompt;
+  const description = textField(body, "description");
+  if (description !== undefined)
+    node.description = description.trim();
   saveStore(store);
-  sendJson(res, 200, { node: publicNode(node, liveStatus(node.sessionId, pendingFor(node.sessionId))) });
+  if (title !== undefined || description !== undefined)
+    await writeDivisionTable(nodeDirectory(node), store);
+  sendJson(res, 200, { node: publicNode(node, liveStatus(node.sessionId, pendingFor(node.sessionId)), store.receipts) });
 }
 async function handleDeleteNode(req, res, id, url) {
   const body = await readJsonBody(req);
@@ -1554,6 +2729,14 @@ async function handleDeleteNode(req, res, id, url) {
   const sid = removed.sessionId;
   if (sid && !store.nodes.some((node) => node.sessionId === sid))
     dropSessionState(sid);
+  for (const proposal of store.proposals) {
+    if (proposal.status === "pending" && proposal.proposerNodeId === removed.id) {
+      proposal.status = "replaced";
+      proposal.decidedAt = Date.now();
+    }
+  }
+  saveStore(store);
+  await writeDivisionTable(nodeDirectory(removed), store);
   const payload = { ok: true, trashed: true };
   if (deleteSession && sid)
     await applySessionDelete(payload, sid);
@@ -1570,7 +2753,7 @@ function findTrashNode(store, id) {
     throw new HttpError(404, "trash-not-found", `回收站里没有节点: ${id}`);
   return item;
 }
-function handleTrashRestore(res, id) {
+async function handleTrashRestore(res, id) {
   const store = loadStore();
   const item = findTrashNode(store, id);
   store.trash = store.trash.filter((node) => node.id !== id);
@@ -1578,13 +2761,14 @@ function handleTrashRestore(res, id) {
   if (existing) {
     saveStore(store);
     sendJson(res, 200, {
-      node: publicNode(existing, liveStatus(existing.sessionId, pendingFor(existing.sessionId)))
+      node: publicNode(existing, liveStatus(existing.sessionId, pendingFor(existing.sessionId)), store.receipts)
     });
     return;
   }
   const parentAlive = item.parentId !== null && store.nodes.some((node) => node.id === item.parentId);
   const restored = {
     id: item.id,
+    number: item.number,
     title: item.title,
     prompt: item.prompt,
     parentId: parentAlive ? item.parentId : null,
@@ -1593,12 +2777,18 @@ function handleTrashRestore(res, id) {
     ...item.directory !== undefined ? { directory: item.directory } : {},
     ...item.model !== undefined ? { model: item.model } : {},
     ...item.position ? { position: item.position } : {},
-    agent: item.agent || DEFAULT_AGENT
+    agent: item.agent || DEFAULT_AGENT,
+    ...item.description !== undefined ? { description: item.description } : {},
+    ...item.hasRun !== undefined ? { hasRun: item.hasRun } : {},
+    ...item.seenRelationKey !== undefined ? { seenRelationKey: item.seenRelationKey } : {},
+    ...item.lastNote !== undefined ? { lastNote: item.lastNote } : {}
   };
+  ensureNumbering(store);
   store.nodes.push(restored);
   saveStore(store);
+  await writeDivisionTable(nodeDirectory(restored), store);
   sendJson(res, 200, {
-    node: publicNode(restored, liveStatus(restored.sessionId, pendingFor(restored.sessionId)))
+    node: publicNode(restored, liveStatus(restored.sessionId, pendingFor(restored.sessionId)), store.receipts)
   });
 }
 async function handleTrashPurge(req, res, id, url) {
@@ -1696,7 +2886,9 @@ async function handleSayNode(req, res, id) {
   const node = findNode(store, id);
   if (!node.sessionId)
     throw new HttpError(400, "no-session", "节点没有关联的 OpenCode 会话");
-  await promptSession(node.sessionId, text);
+  if (settleReceipts(store, node.id, "answered", "") > 0)
+    saveStore(store);
+  await sendPromptToNode(node.id, text);
   sendJson(res, 200, { ok: true });
 }
 function reconcileOutcomeFromMessages(sessionId, response) {
@@ -1939,6 +3131,68 @@ async function route(req, res) {
     handleInbox(res);
     return;
   }
+  if (pathname === "/proposals") {
+    if (method !== "GET")
+      return sendError(res, 405, "method-not-allowed", `${method} /proposals`);
+    handleProposalsList(res, url);
+    return;
+  }
+  const proposalMatch = /^\/proposals\/([^/]+)(?:\/(confirm|reject))?$/.exec(pathname);
+  if (proposalMatch) {
+    const proposalId = decodeURIComponent(proposalMatch[1]);
+    const action = proposalMatch[2] ?? "";
+    if (!action) {
+      if (method !== "GET")
+        return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);
+      handleProposalGet(res, proposalId);
+      return;
+    }
+    if (method !== "POST")
+      return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);
+    if (action === "confirm") {
+      await handleProposalConfirm(res, proposalId);
+      return;
+    }
+    handleProposalReject(res, proposalId);
+    return;
+  }
+  if (pathname === "/receipts") {
+    if (method !== "GET")
+      return sendError(res, 405, "method-not-allowed", `${method} /receipts`);
+    handleReceiptsList(res);
+    return;
+  }
+  if (pathname === "/notes") {
+    if (method !== "GET")
+      return sendError(res, 405, "method-not-allowed", `${method} /notes`);
+    handleNotesList(res);
+    return;
+  }
+  if (pathname === "/tools/propose-nodes") {
+    if (method !== "POST")
+      return sendError(res, 405, "method-not-allowed", `${method} /tools/propose-nodes`);
+    await handleToolProposeNodes(res, req);
+    return;
+  }
+  if (pathname === "/tools/pass-note") {
+    if (method !== "POST")
+      return sendError(res, 405, "method-not-allowed", `${method} /tools/pass-note`);
+    await handleToolPassNote(res, req);
+    return;
+  }
+  const receiptsMatch = /^\/nodes\/([^/]+)\/receipts\/(reply|ack)$/.exec(pathname);
+  if (receiptsMatch) {
+    const nodeId = decodeURIComponent(receiptsMatch[1]);
+    const action = receiptsMatch[2];
+    if (method !== "POST")
+      return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);
+    if (action === "reply") {
+      await handleReceiptReply(req, res, nodeId);
+      return;
+    }
+    handleReceiptAck(res, nodeId);
+    return;
+  }
   if (pathname === "/trash/empty") {
     if (method !== "POST")
       return sendError(res, 405, "method-not-allowed", `${method} /trash/empty`);
@@ -1952,7 +3206,7 @@ async function route(req, res) {
     if (action === "restore") {
       if (method !== "POST")
         return sendError(res, 405, "method-not-allowed", `${method} ${pathname}`);
-      handleTrashRestore(res, id);
+      await handleTrashRestore(res, id);
       return;
     }
     if (method !== "DELETE")

@@ -16,6 +16,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  OPENING_BODY,
+  PROJECT_MEMORY_BODY,
+  RELATION_CHANGED_TEMPLATE,
+  START_BODY,
+  CONTINUE_BODY,
+  NOTE_BODY,
+  NOTE_REPLY_BODY,
+  NOTE_ANSWER_BODY,
+  RECEIPT_REPLY_BODY,
+  DESCRIPTION_MAX,
+  NOTE_MAX,
+} from './templates.ts';
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? '');
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
@@ -65,6 +78,86 @@ type StoredNode = {
   agent?: string;
   /** Manually placed canvas position; absent/null = auto layered layout (legacy nodes). */
   position?: NodePosition | null;
+  /** Blueprint node number within its project directory (N<number>); never reused. */
+  number?: number;
+  /** One-line node description (shown on the card / in 分工表). */
+  description?: string;
+  /** True after the first successful start; 开工 vs 继续 and legacy fallback. */
+  hasRun?: boolean;
+  /** Last relation snapshot sent to the node's session (opening / 结构变了). */
+  seenRelationKey?: string;
+  /** Last short summary (first paragraph of the last assistant reply, <=80 chars). */
+  lastNote?: string;
+};
+
+/** One item of a `propose_nodes` proposal. */
+type ProposalItem = {
+  key: string;
+  kind: 'new' | 'edit' | 'delete';
+  /** New: reserved node number. Edit/delete: existing node's number. */
+  nodeNumber?: number;
+  /** Edit/delete: target node id. New: created node id once confirmed. */
+  nodeId?: string;
+  delete?: boolean;
+  name?: string;
+  type?: string;
+  description?: string;
+  /** Parent reference: another item's key, an existing node's number (`N3`/`3`), or omitted (= proposer). */
+  after?: string;
+};
+
+type ProposalStatus = 'pending' | 'confirmed' | 'rejected' | 'replaced';
+
+type Proposal = {
+  id: string;
+  /** Proposal number 1, 2, 3… (displayed as F<number>, like the original). */
+  number: number;
+  proposerNodeId: string;
+  proposerSessionId: string;
+  status: ProposalStatus;
+  createdAt: number;
+  decidedAt?: number;
+  directory: string;
+  items: ProposalItem[];
+  result?: {
+    created: Array<{ key: string; nodeId: string; number: number; title: string }>;
+    updated: Array<{ nodeId: string; number: number; title: string }>;
+    deleted: Array<{ nodeId: string; number: number; title: string }>;
+  };
+};
+
+type NoteStatus = 'delivered' | 'replied' | 'void';
+
+type Note = {
+  id: string;
+  /** Note number 1, 2, 3… (displayed as P<number>, like the original). */
+  number: number;
+  fromNodeId: string;
+  fromNumber: number;
+  toNodeId: string;
+  toNumber: number;
+  text: string;
+  reply: boolean;
+  status: NoteStatus;
+  createdAt: number;
+  deliveredAt?: number;
+  replyText?: string;
+  repliedAt?: number;
+};
+
+type ReceiptKind = 'answer' | 'confirm';
+type ReceiptStatus = 'pending' | 'answered' | 'acked';
+
+type Receipt = {
+  id: string;
+  nodeId: string;
+  kind: ReceiptKind;
+  text: string;
+  createdAt: number;
+  status: ReceiptStatus;
+  answeredAt?: number;
+  /** User's reply text when answered via /receipts/reply. */
+  replyText?: string;
 };
 
 /** A soft-deleted node kept in the recycle bin (`deletedAt` = epoch ms). */
@@ -114,10 +207,26 @@ function sanitizeSettings(value: unknown): BlueprintSettings {
   return out;
 }
 
-type StoreFile = { version: 1; nodes: StoredNode[]; trash: TrashedNode[]; settings: BlueprintSettings };
+type StoreFile = {
+  version: 1;
+  nodes: StoredNode[];
+  trash: TrashedNode[];
+  settings: BlueprintSettings;
+  /** Per-directory last allocated node number (numbering never reuses a value). */
+  numberSeq: Record<string, number>;
+  proposalSeq: number;
+  noteSeq: number;
+  proposals: Proposal[];
+  notes: Note[];
+  receipts: Receipt[];
+};
 
 type PublicNode = {
   id: string;
+  /** Node number within its project directory (N<number>); always allocated. */
+  number: number;
+  /** Display label `N<number>`. */
+  numberLabel: string;
   title: string;
   prompt: string;
   parentId: string | null;
@@ -135,6 +244,14 @@ type PublicNode = {
   error: string | null;
   /** Manually placed canvas position; null = auto layered layout. */
   position: NodePosition | null;
+  /** One-line description (card/分工表). */
+  description: string;
+  /** First start already happened (start/retry sends 继续 instead of 开工). */
+  hasRun: boolean;
+  /** Last short summary from the last turn end (近况). */
+  lastNote: string;
+  /** Number of pending receipts (待回答/待确认) for this node. */
+  receiptCount: number;
 };
 
 type CleanMessage = {
@@ -542,6 +659,12 @@ function sanitizeNode(value: unknown): StoredNode | null {
   const agent = typeof record.agent === 'string' && record.agent.trim() ? record.agent.trim() : DEFAULT_AGENT;
   // Legacy nodes have no `position` field (and an invalid one is ignored): they render on auto layout.
   const position = sanitizePosition(record.position);
+  const number =
+    typeof record.number === 'number' && Number.isInteger(record.number) && record.number > 0 ? record.number : undefined;
+  const description = typeof record.description === 'string' ? record.description : undefined;
+  const hasRun = record.hasRun === true ? true : undefined;
+  const seenRelationKey = typeof record.seenRelationKey === 'string' && record.seenRelationKey ? record.seenRelationKey : undefined;
+  const lastNote = typeof record.lastNote === 'string' && record.lastNote ? record.lastNote : undefined;
   return {
     id: record.id,
     title: typeof record.title === 'string' ? record.title : record.id,
@@ -553,6 +676,11 @@ function sanitizeNode(value: unknown): StoredNode | null {
     ...(model ? { model } : {}),
     ...(position ? { position } : {}),
     agent,
+    ...(number !== undefined ? { number } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(hasRun !== undefined ? { hasRun } : {}),
+    ...(seenRelationKey !== undefined ? { seenRelationKey } : {}),
+    ...(lastNote !== undefined ? { lastNote } : {}),
   };
 }
 
@@ -566,10 +694,78 @@ function sanitizeTrashNode(value: unknown): TrashedNode | null {
   };
 }
 
+/** Directory a node belongs to (legacy nodes without `directory` count under DEFAULT_DIRECTORY). */
+function nodeDirectory(node: { directory?: string }): string {
+  return node.directory ?? DEFAULT_DIRECTORY;
+}
+
+function sanitizeRecordList<T>(value: unknown): T[] {
+  if (!Array.isArray(value)) return [];
+  const out: T[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (typeof record.id !== 'string' || !record.id) continue;
+    out.push(record as unknown as T);
+  }
+  return out;
+}
+
+/**
+ * Allocates numbers to legacy nodes/trash items that have none and lifts each
+ * directory's sequence above every already-used number (nodes, trash and
+ * proposal-reserved numbers). Mutates `store` and returns whether it changed.
+ */
+function ensureNumbering(store: StoreFile): boolean {
+  let changed = false;
+  if (!store.numberSeq || typeof store.numberSeq !== 'object') {
+    store.numberSeq = {};
+    changed = true;
+  }
+  const seq = store.numberSeq;
+  const bump = (dir: string, value: number): void => {
+    if (!Number.isInteger(value) || value <= 0) return;
+    if ((seq[dir] ?? 0) < value) {
+      seq[dir] = value;
+      changed = true;
+    }
+  };
+  for (const node of store.nodes) {
+    const n = node.number;
+    if (typeof n === 'number') bump(nodeDirectory(node), n);
+  }
+  for (const node of store.trash) {
+    const n = node.number;
+    if (typeof n === 'number') bump(nodeDirectory(node), n);
+  }
+  for (const proposal of store.proposals) {
+    if (!proposal || !Array.isArray(proposal.items)) continue;
+    const dir = typeof proposal.directory === 'string' && proposal.directory ? proposal.directory : DEFAULT_DIRECTORY;
+    for (const item of proposal.items) {
+      if (item && item.kind === 'new' && typeof item.nodeNumber === 'number') bump(dir, item.nodeNumber);
+    }
+  }
+  for (const node of store.nodes) {
+    if (typeof node.number === 'number' && node.number > 0) continue;
+    const dir = nodeDirectory(node);
+    seq[dir] = (seq[dir] ?? 0) + 1;
+    node.number = seq[dir];
+    changed = true;
+  }
+  for (const node of store.trash) {
+    if (typeof node.number === 'number' && node.number > 0) continue;
+    const dir = nodeDirectory(node);
+    seq[dir] = (seq[dir] ?? 0) + 1;
+    node.number = seq[dir];
+    changed = true;
+  }
+  return changed;
+}
+
 function loadStore(): StoreFile {
   try {
     const raw = fs.readFileSync(STORE_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as { nodes?: unknown; trash?: unknown; settings?: unknown } | null;
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
     if (parsed && Array.isArray(parsed.nodes)) {
       const nodes = parsed.nodes.map(sanitizeNode).filter((node): node is StoredNode => node !== null);
       // Legacy stores have no `trash` field: treat it as empty. A node id can
@@ -584,12 +780,71 @@ function loadStore(): StoreFile {
           trash.push(trashed);
         }
       }
-      return { version: 1, nodes, trash, settings: sanitizeSettings(parsed.settings) };
+      const numberSeqRaw = parsed.numberSeq && typeof parsed.numberSeq === 'object' && !Array.isArray(parsed.numberSeq)
+        ? (parsed.numberSeq as Record<string, unknown>)
+        : {};
+      const numberSeq: Record<string, number> = {};
+      for (const [dir, value] of Object.entries(numberSeqRaw)) {
+        if (typeof value === 'number' && Number.isInteger(value) && value > 0) numberSeq[dir] = value;
+      }
+      const store: StoreFile = {
+        version: 1,
+        nodes,
+        trash,
+        settings: sanitizeSettings(parsed.settings),
+        numberSeq,
+        proposalSeq: typeof parsed.proposalSeq === 'number' && Number.isInteger(parsed.proposalSeq) && parsed.proposalSeq >= 0 ? parsed.proposalSeq : 0,
+        noteSeq: typeof parsed.noteSeq === 'number' && Number.isInteger(parsed.noteSeq) && parsed.noteSeq >= 0 ? parsed.noteSeq : 0,
+        proposals: sanitizeRecordList<Proposal>(parsed.proposals),
+        notes: sanitizeRecordList<Note>(parsed.notes),
+        receipts: sanitizeRecordList<Receipt>(parsed.receipts),
+      };
+      // Legacy stores have none of the new arrays/sequences: keep sane defaults.
+      for (const item of store.proposals) {
+        if (!Array.isArray(item.items)) item.items = [];
+        if (typeof item.status !== 'string') item.status = 'pending';
+        if (typeof item.directory !== 'string' || !item.directory) item.directory = DEFAULT_DIRECTORY;
+      }
+      for (const note of store.notes) {
+        if (typeof note.status !== 'string') note.status = 'void';
+        if (typeof note.reply !== 'boolean') note.reply = false;
+      }
+      for (const receipt of store.receipts) {
+        if (typeof receipt.status !== 'string') receipt.status = 'pending';
+        if (receipt.kind !== 'answer' && receipt.kind !== 'confirm') receipt.kind = 'answer';
+      }
+      // Lift sequences above stored max (old stores have no sequences at all).
+      let maxProposal = store.proposalSeq;
+      for (const p of store.proposals) if (typeof p.number === 'number' && p.number > maxProposal) maxProposal = p.number;
+      if (maxProposal !== store.proposalSeq) store.proposalSeq = maxProposal;
+      let maxNote = store.noteSeq;
+      for (const n of store.notes) if (typeof n.number === 'number' && n.number > maxNote) maxNote = n.number;
+      if (maxNote !== store.noteSeq) store.noteSeq = maxNote;
+      const numberingChanged = ensureNumbering(store);
+      if (numberingChanged) {
+        try {
+          saveStore(store);
+        } catch {
+          // A read-only store still serves the in-memory numbers.
+        }
+      }
+      return store;
     }
   } catch {
     // Missing or corrupt file: start empty.
   }
-  return { version: 1, nodes: [], trash: [], settings: defaultSettings() };
+  return {
+    version: 1,
+    nodes: [],
+    trash: [],
+    settings: defaultSettings(),
+    numberSeq: {},
+    proposalSeq: 0,
+    noteSeq: 0,
+    proposals: [],
+    notes: [],
+    receipts: [],
+  };
 }
 
 function saveStore(store: StoreFile): void {
@@ -599,10 +854,22 @@ function saveStore(store: StoreFile): void {
   fs.renameSync(tmp, STORE_FILE);
 }
 
-function publicNode(node: StoredNode, status: NodeStatus): PublicNode {
+function receiptCountFor(receipts: Receipt[] | undefined, nodeId: string): number {
+  if (!Array.isArray(receipts)) return 0;
+  let count = 0;
+  for (const receipt of receipts) {
+    if (receipt && receipt.nodeId === nodeId && receipt.status === 'pending') count += 1;
+  }
+  return count;
+}
+
+function publicNode(node: StoredNode, status: NodeStatus, receipts?: Receipt[]): PublicNode {
   const pend = pendingFor(node.sessionId);
+  const number = typeof node.number === 'number' && node.number > 0 ? node.number : 0;
   return {
     id: node.id,
+    number,
+    numberLabel: `N${number}`,
     title: node.title,
     prompt: node.prompt,
     parentId: node.parentId,
@@ -616,6 +883,10 @@ function publicNode(node: StoredNode, status: NodeStatus): PublicNode {
     agent: node.agent || DEFAULT_AGENT,
     error: errorFor(node.sessionId),
     position: node.position ?? null,
+    description: node.description ?? '',
+    hasRun: node.hasRun === true,
+    lastNote: node.lastNote ?? '',
+    receiptCount: receiptCountFor(receipts, node.id),
   };
 }
 
@@ -664,6 +935,8 @@ function handleProjects(res: http.ServerResponse, url: URL): void {
 /** Shape returned by `GET /trash`. */
 function publicTrashNode(node: TrashedNode): {
   id: string;
+  number: number;
+  numberLabel: string;
   title: string;
   prompt: string;
   parentId: string | null;
@@ -672,8 +945,11 @@ function publicTrashNode(node: TrashedNode): {
   createdAt: number;
   deletedAt: number;
 } {
+  const number = typeof node.number === 'number' && node.number > 0 ? node.number : 0;
   return {
     id: node.id,
+    number,
+    numberLabel: `N${number}`,
     title: node.title,
     prompt: node.prompt,
     parentId: node.parentId,
@@ -701,6 +977,1017 @@ function statusFor(node: StoredNode, active: Set<string>): NodeStatus {
 
 function newNodeId(): string {
   return `node-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+// ---------------------------------------------------------------------------
+// Blueprint 2.0 parenting: node numbers, 分工表 file protocol, injection
+// blocks, proposals (propose_nodes), notes (pass_note) and receipts (答/定)
+// ---------------------------------------------------------------------------
+
+function nodeLabel(node: { number?: number; title?: string }): string {
+  return `N${node.number ?? 0}「${node.title ?? ''}」`;
+}
+
+function oneLine(text: string | undefined): string {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** Parses an existing node reference: `N3`, `n3` or `3` → 3; anything else → null. */
+function parseNodeNumber(raw: unknown): number | null {
+  const text = String(raw ?? '').trim();
+  const match = /^[Nn]?(\d+)$/.exec(text);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** Finds a visible node by number within the given directory (fallback: unique across all directories). */
+function findNodeByNumber(store: StoreFile, directory: string | null | undefined, value: number): StoredNode | null {
+  const dir = directory ?? DEFAULT_DIRECTORY;
+  const inDir = store.nodes.filter((node) => nodeDirectory(node) === dir && node.number === value);
+  if (inDir.length >= 1) return inDir[0];
+  const anywhere = store.nodes.filter((node) => node.number === value);
+  return anywhere.length === 1 ? anywhere[0] : null;
+}
+
+/** Resolves a node reference: an id (compat) or a node number (`N3` / `3`) within `directory`. */
+function resolveNodeRef(store: StoreFile, directory: string | null | undefined, raw: unknown): StoredNode | null {
+  const text = String(raw ?? '').trim();
+  if (!text) return null;
+  const byId = store.nodes.find((node) => node.id === text);
+  if (byId) return byId;
+  const parsed = parseNodeNumber(text);
+  if (parsed === null) return null;
+  return findNodeByNumber(store, directory, parsed);
+}
+
+function nodesForDirectory(store: StoreFile, directory: string): StoredNode[] {
+  return store.nodes.filter((node) => nodeDirectory(node) === directory);
+}
+
+/** Direct parent of `node` on the visible canvas (null when root or parent is gone/trashed). */
+function directParentOf(store: StoreFile, node: StoredNode): StoredNode | null {
+  if (!node.parentId) return null;
+  return store.nodes.find((item) => item.id === node.parentId) ?? null;
+}
+
+/** Visible children of `node` in creation order (array order). */
+function directChildrenOf(store: StoreFile, node: StoredNode): StoredNode[] {
+  return store.nodes.filter((item) => item.parentId === node.id && item.id !== node.id);
+}
+
+/** Sorted labels for `位置Of` lines: `N1「甲」、N2「乙」` or `无`. */
+function labelList(nodes: Array<StoredNode | null | undefined>): string {
+  const list = nodes
+    .filter((node): node is StoredNode => !!node)
+    .sort((a, b) => (a.number ?? 0) - (b.number ?? 0))
+    .map((node) => `N${node.number ?? 0}「${oneLine(node.title)}」`);
+  return list.length ? list.join('、') : '无';
+}
+
+/**
+ * `看得到.js` 的 位置Of（本扩展是单父树，没有并行母组）：
+ * 当前节点 / 直接上游 / 并行伙伴 / 直接下游 四行。
+ */
+function positionOf(store: StoreFile, node: StoredNode): string {
+  const parent = directParentOf(store, node);
+  const children = directChildrenOf(store, node);
+  return [
+    `当前节点 ${labelList([node])}`,
+    `直接上游 ${labelList([parent])}`,
+    `并行伙伴 无`,
+    `直接下游 ${labelList(children)}`,
+  ].join('\n');
+}
+
+/**
+ * `分工表.js` 的 分工表文字，按目录过滤可见节点，按 parentId 树排，
+ * 每个节点一行：缩进 + `- N1「名字」（类型，接在 N0「父」后面）：近况或简介`。
+ */
+function divisionTableText(store: StoreFile, directory: string): string {
+  const nodes = nodesForDirectory(store, directory);
+  if (nodes.length === 0) return '';
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const lines: string[] = [];
+  const visited = new Set<string>();
+  const childrenOf = new Map<string | null, StoredNode[]>();
+  for (const node of nodes) {
+    const parentId = node.parentId && byId.has(node.parentId) && node.parentId !== node.id ? node.parentId : null;
+    const list = childrenOf.get(parentId) ?? [];
+    list.push(node);
+    childrenOf.set(parentId, list);
+  }
+  const place = (node: StoredNode, depth: number): void => {
+    if (visited.has(node.id)) return;
+    visited.add(node.id);
+    const parent = directParentOf(store, node);
+    const parentSuffix = parent ? `，接在 ${labelList([parent])}后面` : '';
+    const type = node.agent || DEFAULT_AGENT;
+    const summary = oneLine(node.lastNote) || oneLine(node.description);
+    lines.push(`${'  '.repeat(depth)}- ${nodeLabel(node)}（${type}${parentSuffix}）${summary ? `：${summary}` : ''}`);
+    for (const child of childrenOf.get(node.id) ?? []) place(child, depth + 1);
+  };
+  for (const rootNode of childrenOf.get(null) ?? []) place(rootNode, 0);
+  // Guard against a broken parent cycle: show any leftover node once at the root.
+  for (const node of nodes) if (!visited.has(node.id)) place(node, 0);
+  return lines.join('\n');
+}
+
+/** Relative path of a node's task file inside its project directory (POSIX form for prompts). */
+function nodeFileRel(number: number): string {
+  return `.blueprint/节点/N${number}.md`;
+}
+
+function nodeFilePath(directory: string, number: number): string {
+  return path.join(directory, '.blueprint', '节点', `N${number}.md`);
+}
+
+/** Reads `.blueprint/节点/N<number>.md` (falling back to `N<number>-名字.md`), '' when absent. */
+function readNodeFile(directory: string, number: number): string {
+  const dir = path.join(directory, '.blueprint', '节点');
+  try {
+    const exact = path.join(dir, `N${number}.md`);
+    if (fs.existsSync(exact)) return fs.readFileSync(exact, 'utf8').trim();
+    const prefix = `N${number}`;
+    const names = fs
+      .readdirSync(dir)
+      .filter((name) => name.endsWith('.md') && name.startsWith(prefix) && !/^\d/.test(name.slice(prefix.length)))
+      .sort();
+    if (names.length) return fs.readFileSync(path.join(dir, names[0]), 'utf8').trim();
+  } catch {
+    // missing directory/file
+  }
+  return '';
+}
+
+/** Reads `.blueprint/项目记忆.md` (content + mtime) when present. */
+function readProjectMemory(directory: string): { content: string; at: number } | null {
+  try {
+    const file = path.join(directory, '.blueprint', '项目记忆.md');
+    const stat = fs.statSync(file);
+    const content = fs.readFileSync(file, 'utf8').trim();
+    return content ? { content, at: stat.mtimeMs } : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatMemoryTime(ms: number): string {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** Writes one directory's `.blueprint/分工表.md`. Never throws (logs a warning only). */
+async function writeDivisionTable(directory: string, store: StoreFile): Promise<void> {
+  try {
+    const dir = path.resolve(directory);
+    const text = divisionTableText(store, directory);
+    const file = path.join(dir, '.blueprint', '分工表.md');
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    await fs.promises.writeFile(tmp, text ? `${text}\n` : '', 'utf8');
+    await fs.promises.rename(tmp, file);
+  } catch (error) {
+    console.warn(`[blueprint] 分工表没写成 (${directory}): ${messageOf(error)}`);
+  }
+}
+
+/** Rewrites the 分工表 for one directory from the current store snapshot. */
+async function refreshDivisionTable(directory: string): Promise<void> {
+  await writeDivisionTable(directory, loadStore());
+}
+
+function fillTemplate(template: string, values: Record<string, string>): string {
+  return String(template).replace(/\{([^{}\s]+)\}/g, (whole, name: string) =>
+    Object.prototype.hasOwnProperty.call(values, name) ? String(values[name] ?? '') : whole,
+  );
+}
+
+/** Relation snapshot for a node: 位置Of + hash of the directory's 分工表文字. */
+function relationKeyOf(store: StoreFile, node: StoredNode): string {
+  const directory = nodeDirectory(node);
+  const position = positionOf(store, node);
+  const table = divisionTableText(store, directory);
+  const hash = crypto.createHash('sha256').update(table).digest('hex').slice(0, 16);
+  return `${position}\n#${hash}`;
+}
+
+function buildOpeningText(store: StoreFile, node: StoredNode): string {
+  const directory = nodeDirectory(node);
+  const number = node.number ?? 0;
+  const nodeContent = readNodeFile(directory, number);
+  const memory = readProjectMemory(directory);
+  const memoryText = memory
+    ? fillTemplate(PROJECT_MEMORY_BODY, { 时间: formatMemoryTime(memory.at), 内容: memory.content })
+    : '';
+  const body = fillTemplate(OPENING_BODY, {
+    名字: node.title,
+    编号: `N${number}`,
+    类型: node.agent || DEFAULT_AGENT,
+    位置: `【当前关系】\n${positionOf(store, node)}`,
+    文件夹: path.resolve(directory),
+    分工表: divisionTableText(store, directory),
+    节点文件: nodeContent || '（还没有写给你的文件）',
+    项目记忆: memoryText,
+  })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  const table = divisionTableText(store, directory);
+  const tableBlock = table ? `\n\n【分工表】\n${table}` : '';
+  return `【开场】\n${body}${tableBlock}`;
+}
+
+function buildRelationChangedText(store: StoreFile, node: StoredNode): string {
+  const position = positionOf(store, node);
+  const body = fillTemplate(RELATION_CHANGED_TEMPLATE, { 位置: position });
+  const head = body.includes(position) ? body : [body, position].filter(Boolean).join('\n\n');
+  const table = divisionTableText(store, nodeDirectory(node));
+  return `【当前关系】\n【结构变了】\n${head}${table ? `\n\n【分工表】\n${table}` : ''}`;
+}
+
+/**
+ * Sends one prompt to a node's session with the original Blueprint injection:
+ *  - first prompt to this node (seenRelationKey unset) → 【开场】 first;
+ *  - afterwards, when the relation snapshot changed → 【结构变了】 first;
+ *  - `coreText` follows after a blank line.
+ * `delivery` ('steer' etc.) is passed through when set.
+ * On success the node's seenRelationKey is updated to the snapshot that was sent.
+ */
+async function sendPromptToNode(nodeId: string, coreText: string, opts: { delivery?: string } = {}): Promise<void> {
+  const store = loadStore();
+  const node = store.nodes.find((item) => item.id === nodeId);
+  if (!node) throw new HttpError(404, 'node-not-found', `节点不存在: ${nodeId}`);
+  if (!node.sessionId) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+  const sessionId = node.sessionId;
+  const relationKey = relationKeyOf(store, node);
+  const parts: string[] = [];
+  if (!node.seenRelationKey) {
+    parts.push(buildOpeningText(store, node));
+  } else if (node.seenRelationKey !== relationKey) {
+    parts.push(buildRelationChangedText(store, node));
+  }
+  parts.push(coreText);
+  const text = parts.join('\n\n');
+  clearSessionError(sessionId);
+  try {
+    const payload: Record<string, unknown> = { text };
+    if (opts.delivery) payload.delivery = opts.delivery;
+    await ocRequest('POST', sessionPath(sessionId, '/prompt'), payload);
+  } catch (error) {
+    setSessionError(sessionId, messageOf(error));
+    throw error;
+  }
+  // Sending a prompt starts a new turn on the event stream: allow the next idle to be handled.
+  idleHandled.delete(sessionId);
+  markNodeFields(nodeId, { seenRelationKey: relationKey });
+}
+
+/** Reload-modify-save one node's stored fields (keeps concurrent changes to other fields). */
+function markNodeFields(nodeId: string, patch: Partial<StoredNode>): void {
+  try {
+    const fresh = loadStore();
+    const target = fresh.nodes.find((item) => item.id === nodeId);
+    if (!target) return;
+    Object.assign(target, patch);
+    saveStore(fresh);
+  } catch (error) {
+    console.warn(`[blueprint] node state not saved (${nodeId}): ${messageOf(error)}`);
+  }
+}
+
+/** Session id of a running node: OpenCode's active list first, then the SSE busy flag. */
+async function isSessionRunning(sessionId: string): Promise<boolean> {
+  if (sseBusy.get(sessionId) === true) return true;
+  try {
+    const active = await fetchActiveSessions();
+    return active.has(sessionId);
+  } catch {
+    return false;
+  }
+}
+
+/** System-initiated delivery to a node: steer when running, plain prompt when idle. */
+async function sendToNode(node: StoredNode, coreText: string): Promise<void> {
+  if (!node.sessionId) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+  const running = await isSessionRunning(node.sessionId);
+  await sendPromptToNode(node.id, coreText, running ? { delivery: 'steer' } : {});
+}
+
+// --- receipts helpers --------------------------------------------------------
+
+function pendingReceiptsFor(store: StoreFile, nodeId: string): Receipt[] {
+  return store.receipts.filter((receipt) => receipt.nodeId === nodeId && receipt.status === 'pending');
+}
+
+/** Marks every pending receipt of a node as answered/acked; returns how many changed. */
+function settleReceipts(store: StoreFile, nodeId: string, status: ReceiptStatus, replyText?: string): number {
+  let changed = 0;
+  const now = Date.now();
+  for (const receipt of store.receipts) {
+    if (receipt.nodeId !== nodeId || receipt.status !== 'pending') continue;
+    receipt.status = status;
+    receipt.answeredAt = now;
+    if (replyText !== undefined) receipt.replyText = replyText;
+    changed += 1;
+  }
+  return changed;
+}
+
+// --- activity/turn-end tracking ---------------------------------------------
+
+/** `session.idle` already handled since the last busy/start/prompt for this session. */
+const idleHandled = new Set<string>();
+
+/** Marks the session busy again so the next `session.idle` is processed once. */
+function markTurnActivity(sessionId: string | null | undefined): void {
+  if (sessionId) idleHandled.delete(sessionId);
+}
+
+function availableAgentsText(agents: AgentInfo[]): string {
+  if (!agents.length) return '当前没有可用 Agent，请用户在「Agent 选择」检查。仍可改名或删除已有节点。';
+  return agents.map((agent) => `- ${agent.name}（type=${agent.id} · 沿用 Agent 默认模型）`).join('\n');
+}
+
+function tailChars(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, max).join('')}……` : text;
+}
+
+/** Paragraphs of a text (split on blank lines), trimmed, empty removed. */
+function paragraphsOf(text: string): string[] {
+  return String(text ?? '')
+    .split(/\r?\n\s*\r?\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+/** Last assistant message text from `GET /api/session/{sid}/message`. */
+async function fetchLastAssistantText(sessionId: string): Promise<string> {
+  try {
+    const response = await ocRequest('GET', sessionPath(sessionId, `/message?limit=${MESSAGE_LIMIT}&order=asc`));
+    const messages = cleanMessages(response);
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message = messages[index];
+      if (message.role === 'assistant' && message.text.trim()) return message.text;
+    }
+  } catch (error) {
+    console.warn(`[blueprint] 读不到 ${sessionId} 的消息: ${messageOf(error)}`);
+  }
+  // Fallback: the live run buffer from the event stream.
+  const live = liveBySession.get(sessionId);
+  if (live?.lastRun?.text?.trim()) return live.lastRun.text;
+  if (live?.current?.text?.trim()) return live.current.text;
+  return '';
+}
+
+/**
+ * Turn end hook (once per turn, driven by `session.idle`):
+ *  - receipt (答/定) for the node, replacing any previous pending one;
+ *  - lastNote (first paragraph, <=80 chars) written back and into 分工表;
+ *  - reply notes (纸条) marked replied and answered to their senders.
+ */
+async function handleNodeTurnEnd(sessionId: string): Promise<void> {
+  const store = loadStore();
+  const node = store.nodes.find((item) => item.sessionId === sessionId);
+  if (!node) return;
+  const text = (await fetchLastAssistantText(sessionId)).trim();
+  const now = Date.now();
+  const firstParagraph = paragraphsOf(text)[0] ?? '';
+  const lastParagraph = paragraphsOf(text).pop() ?? '';
+  const kind: ReceiptKind = lastParagraph ? (/[?？]/.test(lastParagraph) ? 'answer' : 'confirm') : 'answer';
+  const receiptText = clip(lastParagraph || text, 500);
+  // One pending receipt per node: the new turn replaces the old pending one.
+  for (const old of pendingReceiptsFor(store, node.id)) {
+    old.status = 'acked';
+    old.answeredAt = now;
+  }
+  store.receipts.push({
+    id: `receipt-${crypto.randomBytes(5).toString('hex')}`,
+    nodeId: node.id,
+    kind,
+    text: receiptText,
+    createdAt: now,
+    status: 'pending',
+  });
+  // Keep receipts bounded: drop the oldest finished ones past 500 entries.
+  if (store.receipts.length > 1000) {
+    const finished = store.receipts.filter((item) => item.status !== 'pending');
+    const drop = new Set(finished.slice(0, finished.length - 500).map((item) => item.id));
+    if (drop.size) store.receipts = store.receipts.filter((item) => !drop.has(item.id));
+  }
+  const note = Array.from(oneLine(firstParagraph)).slice(0, 80).join('');
+  if (note) node.lastNote = note;
+
+  // Reply notes (纸条): delivered + reply=true + not yet replied.
+  const replyText = tailChars(text, NOTE_MAX * 2);
+  const notesToAnswer = store.notes.filter(
+    (item) => item.toNodeId === node.id && item.status === 'delivered' && item.reply === true && item.repliedAt === undefined,
+  );
+  const answerJobs: Array<{ fromNodeId: string; fromLabel: string; noteLabel: string; replyText: string }> = [];
+  for (const item of notesToAnswer) {
+    item.status = 'replied';
+    item.replyText = replyText;
+    item.repliedAt = now;
+    const fromNode = store.nodes.find((candidate) => candidate.id === item.fromNodeId);
+    if (fromNode) {
+      answerJobs.push({
+        fromNodeId: item.fromNodeId,
+        fromLabel: nodeLabel(node),
+        noteLabel: `P${item.number}`,
+        replyText: replyText.trim() || '（它没说话）',
+      });
+    }
+  }
+  saveStore(store);
+  await refreshDivisionTable(nodeDirectory(node));
+  for (const job of answerJobs) {
+    const body = fillTemplate(NOTE_ANSWER_BODY, { 谁: job.fromLabel, 号: job.noteLabel, 话: job.replyText });
+    const message = `【纸条回话】\n${body}`;
+    try {
+      const fresh = loadStore();
+      const fromNode = fresh.nodes.find((candidate) => candidate.id === job.fromNodeId);
+      if (fromNode) await sendToNode(fromNode, message);
+    } catch (error) {
+      console.warn(`[blueprint] 纸条回话没送到 ${job.fromNodeId}: ${messageOf(error)}`);
+    }
+  }
+}
+
+// --- proposals ---------------------------------------------------------------
+
+function proposalLabel(proposal: { number: number }): string {
+  return `F${proposal.number}`;
+}
+
+function publicProposalItem(store: StoreFile, item: ProposalItem): Record<string, unknown> {
+  const target = item.nodeId ? store.nodes.find((node) => node.id === item.nodeId) : undefined;
+  return {
+    key: item.key,
+    kind: item.kind,
+    ...(item.nodeNumber !== undefined ? { nodeNumber: item.nodeNumber, numberLabel: `N${item.nodeNumber}` } : {}),
+    ...(item.nodeId ? { nodeId: item.nodeId } : {}),
+    ...(item.delete ? { delete: true } : {}),
+    ...(item.name !== undefined ? { name: item.name } : {}),
+    ...(item.type !== undefined ? { type: item.type } : {}),
+    ...(item.description !== undefined ? { description: item.description } : {}),
+    ...(item.after !== undefined ? { after: item.after } : {}),
+    ...(target ? { targetTitle: target.title } : {}),
+  };
+}
+
+function publicProposal(store: StoreFile, proposal: Proposal): Record<string, unknown> {
+  const proposer = store.nodes.find((node) => node.id === proposal.proposerNodeId);
+  return {
+    id: proposal.id,
+    number: proposal.number,
+    label: proposalLabel(proposal),
+    status: proposal.status,
+    proposerNodeId: proposal.proposerNodeId,
+    proposerSessionId: proposal.proposerSessionId,
+    ...(proposer ? { proposerNumber: proposer.number, proposerTitle: proposer.title } : {}),
+    directory: proposal.directory,
+    createdAt: proposal.createdAt,
+    ...(proposal.decidedAt !== undefined ? { decidedAt: proposal.decidedAt } : {}),
+    items: proposal.items.map((item) => publicProposalItem(store, item)),
+    ...(proposal.result ? { result: proposal.result } : {}),
+  };
+}
+
+/** Validates + stores a new proposal from `propose_nodes`; returns the receipt text. */
+async function handleToolProposeNodes(res: http.ServerResponse, req: http.IncomingMessage): Promise<void> {
+  const body = await readJsonBody(req);
+  const sessionId = (textField(body, 'sessionId') ?? '').trim();
+  const rawNodes = body.nodes;
+  const before = loadStore();
+  const proposer = sessionId ? before.nodes.find((node) => node.sessionId === sessionId) : undefined;
+  if (!proposer) {
+    sendJson(res, 404, { ok: false, error: '这个会话不是 Blueprint 的节点' });
+    return;
+  }
+  const directory = nodeDirectory(proposer);
+  try {
+    if (!Array.isArray(rawNodes) || rawNodes.length === 0) {
+      throw new HttpError(400, 'invalid-nodes', '方案里至少要有一个节点');
+    }
+    const agents = await fetchAgents(directory);
+    const agentIds = new Set(agents.map((agent) => agent.id));
+    // Check description length first, like 分工工具.js 摆方案.
+    const tooLong = rawNodes
+      .filter((item) => Array.from(String((item as { description?: unknown } | null)?.description ?? '')).length > DESCRIPTION_MAX)
+      .map((item) => {
+        const record = item as { name?: unknown; key?: unknown };
+        return String(record?.name || record?.key || '');
+      });
+    if (tooLong.length) {
+      throw new HttpError(400, 'description-too-long', `简介不超过 ${DESCRIPTION_MAX} 个字：${tooLong.join('、')} 的太长了，改短再摆。`);
+    }
+    const seenKeys = new Set<string>();
+    const seenEdit = new Set<string>();
+    const seenDelete = new Set<string>();
+    const items: ProposalItem[] = [];
+    // First pass: resolve existing-node references and keys.
+    for (let index = 0; index < rawNodes.length; index += 1) {
+      const raw = rawNodes[index];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new HttpError(400, 'invalid-nodes', 'nodes 每项要写节点信息');
+      }
+      const record = raw as Record<string, unknown>;
+      const keyRaw = typeof record.key === 'string' ? record.key.trim() : '';
+      if (!keyRaw) throw new HttpError(400, 'key-required', `第 ${index + 1} 个节点没写键`);
+      if (seenKeys.has(keyRaw)) throw new HttpError(400, 'duplicate-key', `键「${keyRaw}」重复了`);
+      seenKeys.add(keyRaw);
+      const rawTarget = typeof record.node === 'string' ? record.node.trim() : record.node !== undefined && record.node !== null ? String(record.node).trim() : '';
+      const rawAfter = typeof record.after === 'string' && record.after.trim() ? record.after.trim() : typeof record.after === 'number' ? String(record.after) : '';
+      const rawName = typeof record.name === 'string' ? record.name.trim() : '';
+      const rawType = typeof record.type === 'string' ? record.type.trim() : '';
+      const rawDescription = record.description !== undefined && record.description !== null ? String(record.description) : '';
+      if (rawTarget) {
+        const target = resolveNodeRef(before, directory, rawTarget);
+        if (!target) {
+          if (record.delete === true) throw new HttpError(400, 'node-not-found', `要删的「${rawTarget}」不是图上的节点`);
+          throw new HttpError(400, 'node-not-found', `要改的「${rawTarget}」不是图上的节点`);
+        }
+        if (record.delete === true) {
+          if (seenDelete.has(target.id)) throw new HttpError(400, 'invalid-nodes', `${rawTarget} 在这份方案里删了两次`);
+          seenDelete.add(target.id);
+          if (target.id === proposer.id) {
+            throw new HttpError(400, 'invalid-nodes', `${rawTarget} 是你自己或在你上面：删了你也跟着没了，不能放进你的方案`);
+          }
+          let ancestor: StoredNode | null = directParentOf(before, proposer);
+          const guard = new Set<string>();
+          while (ancestor && !guard.has(ancestor.id)) {
+            guard.add(ancestor.id);
+            if (ancestor.id === target.id) {
+              throw new HttpError(400, 'invalid-nodes', `${rawTarget} 是你自己或在你上面：删了你也跟着没了，不能放进你的方案`);
+            }
+            ancestor = directParentOf(before, ancestor);
+          }
+          items.push({
+            key: keyRaw,
+            kind: 'delete',
+            nodeNumber: target.number,
+            nodeId: target.id,
+            delete: true,
+            name: target.title,
+          });
+          continue;
+        }
+        if (seenEdit.has(target.id)) throw new HttpError(400, 'invalid-nodes', `${rawTarget} 在这份方案里改了两次`);
+        seenEdit.add(target.id);
+        let type = target.agent || DEFAULT_AGENT;
+        if (rawType) {
+          if (!agentIds.has(rawType)) {
+            throw new HttpError(400, 'invalid-agent', `${rawTarget} 的类型只能是当前可用 Agent：没有「${rawType}」\n${availableAgentsText(agents)}`);
+          }
+          type = rawType;
+        }
+        items.push({
+          key: keyRaw,
+          kind: 'edit',
+          nodeNumber: target.number,
+          nodeId: target.id,
+          name: rawName || target.title,
+          type,
+          description: rawDescription === '' ? target.description ?? '' : rawDescription,
+          ...(rawAfter ? { after: rawAfter } : {}),
+        });
+        continue;
+      }
+      // New node.
+      const name = rawName;
+      if (!name) throw new HttpError(400, 'name-required', `「${keyRaw}」没写名字`);
+      if (!rawType) {
+        throw new HttpError(400, 'type-required', `请为「${name || keyRaw}」选择 Agent，填写 type。\n${availableAgentsText(agents)}`);
+      }
+      if (isInternalAgent(rawType)) {
+        throw new HttpError(400, 'invalid-agent', `内部 agent 不可用作节点类型: ${rawType}`);
+      }
+      if (!agentIds.has(rawType)) {
+        throw new HttpError(400, 'invalid-agent', `${rawType} 现在开不了，请按「Agent 选择」的当前目录重新选择。\n${availableAgentsText(agents)}`);
+      }
+      items.push({
+        key: keyRaw,
+        kind: 'new',
+        name,
+        type: rawType,
+        description: rawDescription,
+        ...(rawAfter ? { after: rawAfter } : {}),
+      });
+    }
+
+    // Second pass: `after` references (item keys first, then existing node numbers) + cycles + reserved numbers.
+    for (const item of items) {
+      if (!item.after) continue;
+      if (seenKeys.has(item.after)) {
+        // Cycle detection through item keys.
+        const trail = new Set<string>([item.key]);
+        let cursor: string | undefined = item.after;
+        while (cursor && seenKeys.has(cursor)) {
+          if (trail.has(cursor)) {
+            throw new HttpError(400, 'invalid-nodes', `方案里的节点接成了环（${[...trail].join(' → ')} → ${cursor}）`);
+          }
+          trail.add(cursor);
+          const nextItem = items.find((candidate) => candidate.key === cursor);
+          cursor = nextItem?.after && seenKeys.has(nextItem.after) ? nextItem.after : undefined;
+        }
+        continue;
+      }
+      const ref = resolveNodeRef(before, directory, item.after);
+      if (!ref) {
+        throw new HttpError(400, 'invalid-nodes', `「${item.key}」接在的「${item.after}」不是这份方案里的键，也不是图上的节点`);
+      }
+      if (seenDelete.has(ref.id)) {
+        throw new HttpError(400, 'invalid-nodes', `「${item.key}」接在的 ${item.after} 要删掉（删一个节点会连它后面的一起删）`);
+      }
+    }
+    for (const item of items) {
+      if (item.kind === 'edit' && item.after) {
+        const ref = seenKeys.has(item.after) ? null : resolveNodeRef(before, directory, item.after);
+        if (!ref) {
+          if (seenKeys.has(item.after)) continue;
+          throw new HttpError(400, 'invalid-nodes', `「${item.key}」接在的「${item.after}」不是这份方案里的键，也不是图上的节点`);
+        }
+        if (ref.id === item.nodeId) throw new HttpError(400, 'invalid-nodes', `「${item.key}」不能接在自己后面`);
+        if (seenDelete.has(ref.id)) throw new HttpError(400, 'invalid-nodes', `「${item.key}」接在的 ${item.after} 要删掉（删一个节点会连它后面的一起删）`);
+      }
+    }
+    // Fresh store snapshot after the awaits above, then allocate numbers + save.
+    const store = loadStore();
+    const proposerNow = store.nodes.find((node) => node.id === proposer.id);
+    if (!proposerNow) throw new HttpError(404, 'node-not-found', '提案节点已不在图上');
+    ensureNumbering(store);
+    for (const item of items) {
+      if (item.kind !== 'new') continue;
+      store.numberSeq[directory] = (store.numberSeq[directory] ?? 0) + 1;
+      item.nodeNumber = store.numberSeq[directory];
+    }
+    const now = Date.now();
+    for (const old of store.proposals) {
+      if (old.status === 'pending' && old.proposerNodeId === proposer.id) {
+        old.status = 'replaced';
+        old.decidedAt = now;
+      }
+    }
+    store.proposalSeq = (store.proposalSeq ?? 0) + 1;
+    const number = store.proposalSeq;
+    const proposal: Proposal = {
+      id: `proposal-${crypto.randomBytes(5).toString('hex')}`,
+      number,
+      proposerNodeId: proposer.id,
+      proposerSessionId: sessionId,
+      status: 'pending',
+      createdAt: now,
+      directory,
+      items,
+    };
+    store.proposals.push(proposal);
+    saveStore(store);
+
+    const newItems = items.filter((item) => item.kind === 'new' && item.nodeNumber !== undefined);
+    const label = proposalLabel(proposal);
+    let text: string;
+    if (newItems.length) {
+      const lines = newItems
+        .map((item) => `- ${item.key} → N${item.nodeNumber}「${item.name ?? ''}」：${nodeFileRel(item.nodeNumber as number).replace(/\\/g, '/')}`)
+        .join('\n');
+      text = `方案 ${label} 摆给用户了。新节点的编号已经定了，确认后就用这些号、以后也不会变：\n${lines}\n照这些编号把写给每个新节点的那份写进上面的文件，写完这一轮停下。他确认了节点就建出来，你这一件就完了。`;
+    } else {
+      text = `方案 ${label} 摆给用户了。他确认了，改和删才生效，你这一件就完了；这一轮停下。`;
+    }
+    sendJson(res, 200, { ok: true, text, proposal: publicProposal(store, proposal) });
+  } catch (error) {
+    if (error instanceof HttpError) {
+      sendJson(res, error.httpStatus, { ok: false, error: error.detail });
+      return;
+    }
+    throw error;
+  }
+}
+
+function handleProposalsList(res: http.ServerResponse, url: URL): void {
+  const store = loadStore();
+  const all = truthyFlag(url.searchParams.get('all')) || url.searchParams.get('all') === '1';
+  const list = store.proposals
+    .filter((proposal) => all || proposal.status === 'pending')
+    .sort((a, b) => a.number - b.number)
+    .map((proposal) => publicProposal(store, proposal));
+  sendJson(res, 200, { proposals: list });
+}
+
+/** Resolves `after` during confirm: item key → created node id; existing number → node id; else null. */
+function resolveAfterParentId(store: StoreFile, proposal: Proposal, item: ProposalItem, createdByKey: Map<string, string>, keys: Set<string>): string | null {
+  if (!item.after) return null;
+  if (keys.has(item.after)) return createdByKey.get(item.after) ?? null;
+  const ref = resolveNodeRef(store, proposal.directory, item.after);
+  return ref ? ref.id : null;
+}
+
+async function handleProposalConfirm(res: http.ServerResponse, id: string): Promise<void> {
+  const store = loadStore();
+  const proposal = store.proposals.find((item) => item.id === id);
+  if (!proposal) throw new HttpError(404, 'proposal-not-found', `没有方案 ${id}`);
+  if (proposal.status !== 'pending') {
+    const how = proposal.status === 'confirmed' ? '确认了' : proposal.status === 'rejected' ? '拒绝了' : '被替换了';
+    throw new HttpError(400, 'proposal-not-pending', `方案 ${proposalLabel(proposal)} 已经${how}`);
+  }
+  const proposer = store.nodes.find((node) => node.id === proposal.proposerNodeId);
+  if (!proposer) throw new HttpError(404, 'node-not-found', '提案节点已不在图上');
+  const directory = proposal.directory;
+  const keys = new Set(proposal.items.map((item) => item.key));
+  const createdByKey = new Map<string, string>();
+  const createdSummary: Array<{ key: string; nodeId: string; number: number; title: string }> = [];
+  const newItems = proposal.items.filter((item) => item.kind === 'new');
+  const editItems = proposal.items.filter((item) => item.kind === 'edit');
+  const deleteItems = proposal.items.filter((item) => item.kind === 'delete');
+
+  // 1) Create OpenCode sessions for new nodes (prompt '', not started). Dependencies: after key order.
+  const pendingNew = [...newItems];
+  let guard = 0;
+  while (pendingNew.length) {
+    guard += 1;
+    if (guard > newItems.length * newItems.length + 10) throw new HttpError(400, 'invalid-nodes', '方案里的节点接成了环');
+    const index = pendingNew.findIndex((item) => !item.after || !keys.has(item.after) || createdByKey.has(item.after));
+    if (index < 0) throw new HttpError(400, 'invalid-nodes', '方案里的节点接成了环');
+    const [item] = pendingNew.splice(index, 1);
+    const sessionBody: Record<string, unknown> = {
+      title: item.name ?? item.key,
+      agent: item.type || DEFAULT_AGENT,
+      location: { directory },
+    };
+    const created = await ocRequest('POST', '/api/session', sessionBody);
+    const data = created as { data?: { id?: unknown }; id?: unknown } | null;
+    const sessionId = data?.data?.id ?? data?.id;
+    if (typeof sessionId !== 'string' || !sessionId) {
+      throw new OcError('opencode-bad-response', 502, `创建会话的返回缺少 id: ${JSON.stringify(created).slice(0, 300)}`);
+    }
+    const afterKeyParent = item.after && keys.has(item.after) ? createdByKey.get(item.after) : undefined;
+    const existingParent = item.after && !keys.has(item.after) ? resolveNodeRef(store, directory, item.after) : undefined;
+    const parentId = afterKeyParent ?? existingParent?.id ?? proposer.id;
+    const node: StoredNode = {
+      id: newNodeId(),
+      number: item.nodeNumber,
+      title: item.name ?? item.key,
+      prompt: '',
+      parentId,
+      sessionId,
+      createdAt: Date.now(),
+      directory,
+      agent: item.type || DEFAULT_AGENT,
+      ...(item.description ? { description: item.description } : {}),
+    };
+    store.nodes.push(node);
+    createdByKey.set(item.key, node.id);
+    item.nodeId = node.id;
+    createdSummary.push({ key: item.key, nodeId: node.id, number: node.number ?? 0, title: node.title });
+  }
+
+  // 2) Edit existing nodes.
+  const updatedSummary: Array<{ nodeId: string; number: number; title: string }> = [];
+  for (const item of editItems) {
+    const target = item.nodeId ? store.nodes.find((node) => node.id === item.nodeId) : undefined;
+    if (!target) continue; // target vanished since propose: skip silently
+    if (item.name !== undefined) target.title = item.name;
+    if (item.description !== undefined) target.description = item.description;
+    if (item.type && item.type !== (target.agent || DEFAULT_AGENT)) {
+      if (target.sessionId) {
+        await ocRequest('POST', sessionPath(target.sessionId, '/agent'), { agent: item.type });
+      }
+      target.agent = item.type;
+    }
+    if (item.after) {
+      const parentId = resolveAfterParentId(store, proposal, item, createdByKey, keys);
+      if (parentId && parentId !== target.id) target.parentId = parentId;
+    }
+    updatedSummary.push({ nodeId: target.id, number: target.number ?? 0, title: target.title });
+  }
+
+  // 3) Soft-delete nodes (new + edit already done, delete last like the original).
+  const deletedSummary: Array<{ nodeId: string; number: number; title: string }> = [];
+  for (const item of deleteItems) {
+    const index = store.nodes.findIndex((node) => node.id === item.nodeId);
+    if (index < 0) continue;
+    const [removed] = store.nodes.splice(index, 1);
+    const trashed: TrashedNode = { ...removed, deletedAt: Date.now() };
+    store.trash = store.trash.filter((entry) => entry.id !== removed.id);
+    store.trash.push(trashed);
+    deletedSummary.push({ nodeId: removed.id, number: removed.number ?? 0, title: removed.title });
+    // Pending proposals from the deleted node are dropped (replaced).
+    for (const other of store.proposals) {
+      if (other.status === 'pending' && other.proposerNodeId === removed.id) {
+        other.status = 'replaced';
+        other.decidedAt = Date.now();
+      }
+    }
+    if (removed.sessionId && !store.nodes.some((node) => node.sessionId === removed.sessionId)) dropSessionState(removed.sessionId);
+  }
+
+  proposal.status = 'confirmed';
+  proposal.decidedAt = Date.now();
+  proposal.result = { created: createdSummary, updated: updatedSummary, deleted: deletedSummary };
+  // 确认方案 = 用户开口：提案节点挂着的待回复都算回了.
+  settleReceipts(store, proposer.id, 'answered', '');
+  saveStore(store);
+
+  const dirs = new Set<string>([directory]);
+  for (const item of editItems) {
+    const node = store.nodes.find((candidate) => candidate.id === item.nodeId);
+    if (node) dirs.add(nodeDirectory(node));
+  }
+  for (const item of deleteItems) {
+    const trashed = store.trash.find((candidate) => candidate.id === item.nodeId);
+    if (trashed) dirs.add(nodeDirectory(trashed));
+  }
+  for (const dir of dirs) await refreshDivisionTable(dir);
+
+  sendJson(res, 200, {
+    ok: true,
+    proposal: publicProposal(store, proposal),
+    created: createdSummary,
+    updated: updatedSummary,
+    deleted: deletedSummary,
+  });
+}
+
+function handleProposalReject(res: http.ServerResponse, id: string): void {
+  const store = loadStore();
+  const proposal = store.proposals.find((item) => item.id === id);
+  if (!proposal) throw new HttpError(404, 'proposal-not-found', `没有方案 ${id}`);
+  if (proposal.status !== 'pending') {
+    const how = proposal.status === 'confirmed' ? '确认了' : proposal.status === 'rejected' ? '拒绝了' : '被替换了';
+    throw new HttpError(400, 'proposal-not-pending', `方案 ${proposalLabel(proposal)} 已经${how}`);
+  }
+  proposal.status = 'rejected';
+  proposal.decidedAt = Date.now();
+  saveStore(store);
+  sendJson(res, 200, { ok: true, proposal: publicProposal(store, proposal) });
+}
+
+function handleProposalGet(res: http.ServerResponse, id: string): void {
+  const store = loadStore();
+  const proposal = store.proposals.find((item) => item.id === id || proposalLabel(item) === id || String(item.number) === id);
+  if (!proposal) throw new HttpError(404, 'proposal-not-found', `没有方案 ${id}`);
+  sendJson(res, 200, { proposal: publicProposal(store, proposal) });
+}
+
+// --- notes (pass_note) --------------------------------------------------------
+
+function publicNote(store: StoreFile, note: Note): Record<string, unknown> {
+  const fromNode = store.nodes.find((node) => node.id === note.fromNodeId);
+  const toNode = store.nodes.find((node) => node.id === note.toNodeId);
+  return {
+    id: note.id,
+    number: note.number,
+    label: `P${note.number}`,
+    fromNodeId: note.fromNodeId,
+    fromNumber: note.fromNumber,
+    toNodeId: note.toNodeId,
+    toNumber: note.toNumber,
+    ...(fromNode ? { fromTitle: fromNode.title } : {}),
+    ...(toNode ? { toTitle: toNode.title } : {}),
+    text: note.text,
+    reply: note.reply === true,
+    status: note.status,
+    createdAt: note.createdAt,
+    ...(note.deliveredAt !== undefined ? { deliveredAt: note.deliveredAt } : {}),
+    ...(note.replyText !== undefined ? { replyText: note.replyText } : {}),
+    ...(note.repliedAt !== undefined ? { repliedAt: note.repliedAt } : {}),
+  };
+}
+
+function handleNotesList(res: http.ServerResponse): void {
+  const store = loadStore();
+  const notes = [...store.notes].sort((a, b) => a.number - b.number).map((note) => publicNote(store, note));
+  sendJson(res, 200, { notes });
+}
+
+async function handleToolPassNote(res: http.ServerResponse, req: http.IncomingMessage): Promise<void> {
+  const body = await readJsonBody(req);
+  const sessionId = (textField(body, 'sessionId') ?? '').trim();
+  const store = loadStore();
+  const fromNode = sessionId ? store.nodes.find((node) => node.sessionId === sessionId) : undefined;
+  if (!fromNode) {
+    sendJson(res, 404, { ok: false, error: '这个会话不是 Blueprint 的节点' });
+    return;
+  }
+  const directory = nodeDirectory(fromNode);
+  const rawTo = body.to === undefined || body.to === null ? '' : String(body.to).trim();
+  const target = resolveNodeRef(store, directory, rawTo);
+  if (!target) {
+    sendJson(res, 400, { ok: false, error: `图上没有节点 ${rawTo}：to 写分工表里的节点编号` });
+    return;
+  }
+  if (target.id === fromNode.id) {
+    sendJson(res, 400, { ok: false, error: '纸条不能递给自己' });
+    return;
+  }
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text) {
+    sendJson(res, 400, { ok: false, error: '纸条是空的：text 写要让它知道或请它做的事' });
+    return;
+  }
+  if (Array.from(text).length > NOTE_MAX) {
+    sendJson(res, 400, { ok: false, error: `纸条不超过 ${NOTE_MAX} 个字，改短再递` });
+    return;
+  }
+  const wantReply = body.reply === true || body.reply === 'true';
+  store.noteSeq = (store.noteSeq ?? 0) + 1;
+  const note: Note = {
+    id: `note-${crypto.randomBytes(5).toString('hex')}`,
+    number: store.noteSeq,
+    fromNodeId: fromNode.id,
+    fromNumber: fromNode.number ?? 0,
+    toNodeId: target.id,
+    toNumber: target.number ?? 0,
+    text,
+    reply: wantReply,
+    status: 'delivered',
+    createdAt: Date.now(),
+  };
+  store.notes.push(note);
+  saveStore(store);
+
+  const bodyText = fillTemplate(NOTE_BODY, { 谁: nodeLabel(fromNode), 内容: text });
+  const message = [`【纸条】\n${bodyText}`, wantReply ? `【纸条要回】\n${NOTE_REPLY_BODY}` : ''].filter(Boolean).join('\n\n');
+  try {
+    const targetNow = loadStore().nodes.find((node) => node.id === target.id);
+    if (!targetNow) throw new Error('收纸条的节点已不在图上');
+    await sendToNode(targetNow, message);
+  } catch (error) {
+    const fresh = loadStore();
+    const saved = fresh.notes.find((item) => item.id === note.id);
+    if (saved) {
+      saved.status = 'void';
+      saveStore(fresh);
+    }
+    sendJson(res, 502, { ok: false, error: `纸条没送到 ${rawTo}：${messageOf(error)}` });
+    return;
+  }
+  const fresh = loadStore();
+  const saved = fresh.notes.find((item) => item.id === note.id);
+  if (saved) {
+    saved.status = 'delivered';
+    saved.deliveredAt = Date.now();
+    saveStore(fresh);
+  }
+  const label = `P${note.number}`;
+  const receipt = wantReply
+    ? `纸条 ${label} 送到 ${rawTo} 了。它这一轮做完，最后说的话会送回给你。`
+    : `纸条 ${label} 送到 ${rawTo} 了。不用等。`;
+  sendJson(res, 200, { ok: true, text: receipt });
+}
+
+// --- receipts endpoints -------------------------------------------------------
+
+function handleReceiptsList(res: http.ServerResponse): void {
+  const store = loadStore();
+  const items: Array<Record<string, unknown>> = [];
+  for (const receipt of store.receipts) {
+    if (!receipt || receipt.status !== 'pending') continue;
+    const node = store.nodes.find((item) => item.id === receipt.nodeId);
+    if (!node) continue; // trashed/deleted node receipts are not shown
+    items.push({
+      id: receipt.id,
+      nodeId: node.id,
+      nodeTitle: node.title,
+      nodeNumber: node.number ?? 0,
+      number: node.number ?? 0,
+      numberLabel: `N${node.number ?? 0}`,
+      kind: receipt.kind,
+      text: receipt.text,
+      createdAt: receipt.createdAt,
+    });
+  }
+  items.sort((a, b) => Number(a.createdAt ?? 0) - Number(b.createdAt ?? 0));
+  sendJson(res, 200, { receipts: items });
+}
+
+async function handleReceiptReply(req: http.IncomingMessage, res: http.ServerResponse, nodeId: string): Promise<void> {
+  const body = await readJsonBody(req);
+  const text = (textField(body, 'text') ?? '').trim();
+  const store = loadStore();
+  const node = findNode(store, nodeId);
+  if (!node.sessionId) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
+  const pending = pendingReceiptsFor(store, node.id);
+  if (pending.length === 0) throw new HttpError(404, 'receipt-not-found', '该节点没有待回复的收件');
+  const question = pending[pending.length - 1].text ?? '';
+  settleReceipts(store, node.id, 'answered', text);
+  saveStore(store);
+  const bodyText = fillTemplate(RECEIPT_REPLY_BODY, { 问: question, 回: text });
+  const message = `【用户回了】\n${bodyText}`;
+  const fresh = loadStore();
+  const target = fresh.nodes.find((item) => item.id === node.id);
+  if (!target) throw new HttpError(404, 'node-not-found', `节点不存在: ${nodeId}`);
+  await sendToNode(target, message);
+  sendJson(res, 200, { ok: true });
+}
+
+function handleReceiptAck(res: http.ServerResponse, nodeId: string): void {
+  const store = loadStore();
+  findNode(store, nodeId);
+  const changed = settleReceipts(store, nodeId, 'acked');
+  if (changed > 0) saveStore(store);
+  sendJson(res, 200, { ok: true, acked: changed });
 }
 
 // ---------------------------------------------------------------------------
@@ -1275,6 +2562,7 @@ function handleStreamEvent(raw: unknown): void {
       const statusType = status ? asString(status.type) : undefined;
       if (!sessionID || !statusType) return;
       sseBusy.set(sessionID, statusType !== 'idle');
+      if (statusType !== 'idle') markTurnActivity(sessionID);
       return;
     }
     case 'session.idle': {
@@ -1282,12 +2570,20 @@ function handleStreamEvent(raw: unknown): void {
       if (!sessionID) return;
       sseBusy.set(sessionID, false);
       finishLiveRun(sessionID);
+      // Turn end: handle once per turn (session.execution.succeeded does not trigger it).
+      if (!idleHandled.has(sessionID)) {
+        idleHandled.add(sessionID);
+        void handleNodeTurnEnd(sessionID).catch((error: unknown) => {
+          console.error(`[blueprint] turn-end handling failed for ${sessionID}: ${messageOf(error)}`);
+        });
+      }
       return;
     }
     case 'session.execution.started': {
       const sessionID = asString(data.sessionID);
       if (!sessionID) return;
       sseBusy.set(sessionID, true);
+      markTurnActivity(sessionID);
       clearSessionError(sessionID);
       startLiveRun(sessionID, now);
       return;
@@ -1599,26 +2895,21 @@ function findNode(store: StoreFile, id: string): StoredNode {
 }
 
 /**
- * Sends one prompt to the node's session. A new prompt clears any previous
- * error; a failed OpenCode call records the error summary (and still throws,
- * so the HTTP layer keeps returning its usual error code).
+ * Starts a node: sends 【开工】 (hasRun=false) or 【继续】 (hasRun=true) through
+ * the injection-aware prompt path. A non-empty `node.prompt` is appended after
+ * the 开工/继续 block (keeps the pre-2.0 node prompt behaviour). The first
+ * successful start also prepends the 【开场】 block and flips `hasRun` to true.
  */
-async function promptSession(sessionId: string, text: string): Promise<void> {
-  clearSessionError(sessionId);
-  try {
-    await ocRequest('POST', sessionPath(sessionId, '/prompt'), { text });
-  } catch (error) {
-    setSessionError(sessionId, messageOf(error));
-    throw error;
-  }
-}
-
 async function startNode(node: StoredNode, active: Set<string>): Promise<{ ok: true; alreadyRunning?: true }> {
   if (!node.sessionId) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
-  clearSessionError(node.sessionId);
   if (active.has(node.sessionId)) return { ok: true, alreadyRunning: true };
-  const text = node.prompt.trim() ? node.prompt : DEFAULT_START_PROMPT;
-  await promptSession(node.sessionId, text);
+  const store = loadStore();
+  const fresh = store.nodes.find((item) => item.id === node.id) ?? node;
+  const hasRun = fresh.hasRun === true;
+  const heading = hasRun ? `【继续】\n${CONTINUE_BODY}` : `【开工】\n${START_BODY}`;
+  const core = fresh.prompt.trim() ? `${heading}\n\n${fresh.prompt}` : heading;
+  await sendPromptToNode(fresh.id, core);
+  if (!hasRun) markNodeFields(fresh.id, { hasRun: true });
   return { ok: true };
 }
 
@@ -1632,23 +2923,26 @@ async function handleState(res: http.ServerResponse): Promise<void> {
   const store = loadStore();
   try {
     const active = await fetchActiveSessions();
-    const nodes = store.nodes.map((node) => publicNode(node, statusFor(node, active)));
+    const nodes = store.nodes.map((node) => publicNode(node, statusFor(node, active), store.receipts));
     sendJson(res, 200, {
       nodes,
       liveCount: nodes.filter((node) => node.status === 'running').length,
       trashCount: store.trash.length,
       inboxCount: inboxCountOf(store),
+      receiptCount: nodes.reduce((sum, node) => sum + node.receiptCount, 0),
     });
   } catch (error) {
     if (error instanceof OcError) {
       // Keep the nodes visible so the canvas does not empty out while OpenCode is away.
+      const nodes = store.nodes.map((node) => publicNode(node, 'unknown', store.receipts));
       sendJson(res, error.httpStatus, {
         error: error.code,
         detail: error.message,
-        nodes: store.nodes.map((node) => publicNode(node, 'unknown')),
+        nodes,
         liveCount: 0,
         trashCount: store.trash.length,
         inboxCount: inboxCountOf(store),
+        receiptCount: nodes.reduce((sum, node) => sum + node.receiptCount, 0),
       });
       return;
     }
@@ -1660,6 +2954,7 @@ async function handleCreateNode(req: http.IncomingMessage, res: http.ServerRespo
   const body = await readJsonBody(req);
   const title = (textField(body, 'title') ?? '').trim();
   const prompt = textField(body, 'prompt') ?? '';
+  const descriptionRaw = (textField(body, 'description') ?? '').trim();
   const parentRaw = (textField(body, 'parentId') ?? '').trim();
   const parentId = parentRaw || null;
   const dirRaw = (textField(body, 'directory') ?? '').trim();
@@ -1734,9 +3029,12 @@ async function handleCreateNode(req: http.IncomingMessage, res: http.ServerRespo
 
   // Reload after the await so a concurrent change is not overwritten.
   const store = loadStore();
+  ensureNumbering(store);
+  store.numberSeq[directory] = (store.numberSeq[directory] ?? 0) + 1;
   const effectiveParent = parentId && store.nodes.some((node) => node.id === parentId) ? parentId : null;
   const node: StoredNode = {
     id: newNodeId(),
+    number: store.numberSeq[directory],
     title,
     prompt,
     parentId: effectiveParent,
@@ -1745,10 +3043,12 @@ async function handleCreateNode(req: http.IncomingMessage, res: http.ServerRespo
     directory,
     ...(model ? { model } : {}),
     agent,
+    ...(descriptionRaw ? { description: descriptionRaw } : {}),
   };
   store.nodes.push(node);
   saveStore(store);
-  sendJson(res, 201, { node: publicNode(node, 'idle') });
+  await writeDivisionTable(directory, store);
+  sendJson(res, 201, { node: publicNode(node, 'idle', store.receipts) });
 }
 
 async function handleModels(res: http.ServerResponse, url: URL): Promise<void> {
@@ -1866,7 +3166,7 @@ async function handleNodeModel(req: http.IncomingMessage, res: http.ServerRespon
   target.model = next;
   saveStore(fresh);
   sendJson(res, 200, {
-    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId))),
+    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId)), fresh.receipts),
   });
 }
 
@@ -1891,8 +3191,9 @@ async function handleNodeAgent(req: http.IncomingMessage, res: http.ServerRespon
   const target = findNode(fresh, id);
   target.agent = agent;
   saveStore(fresh);
+  await writeDivisionTable(nodeDirectory(target), fresh);
   sendJson(res, 200, {
-    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId))),
+    node: publicNode(target, liveStatus(target.sessionId, pendingFor(target.sessionId)), fresh.receipts),
   });
 }
 
@@ -1922,8 +3223,11 @@ async function handlePatchNode(req: http.IncomingMessage, res: http.ServerRespon
   }
   const prompt = textField(body, 'prompt');
   if (prompt !== undefined) node.prompt = prompt;
+  const description = textField(body, 'description');
+  if (description !== undefined) node.description = description.trim();
   saveStore(store);
-  sendJson(res, 200, { node: publicNode(node, liveStatus(node.sessionId, pendingFor(node.sessionId))) });
+  if (title !== undefined || description !== undefined) await writeDivisionTable(nodeDirectory(node), store);
+  sendJson(res, 200, { node: publicNode(node, liveStatus(node.sessionId, pendingFor(node.sessionId)), store.receipts) });
 }
 
 /**
@@ -1956,6 +3260,15 @@ async function handleDeleteNode(
   // can be dropped (same rule as before soft delete was introduced).
   const sid = removed.sessionId;
   if (sid && !store.nodes.some((node) => node.sessionId === sid)) dropSessionState(sid);
+  // A deleted node's pending proposals are dropped (same rule as confirm's delete).
+  for (const proposal of store.proposals) {
+    if (proposal.status === 'pending' && proposal.proposerNodeId === removed.id) {
+      proposal.status = 'replaced';
+      proposal.decidedAt = Date.now();
+    }
+  }
+  saveStore(store);
+  await writeDivisionTable(nodeDirectory(removed), store);
 
   const payload: Record<string, unknown> = { ok: true, trashed: true };
   if (deleteSession && sid) await applySessionDelete(payload, sid);
@@ -1983,7 +3296,7 @@ function findTrashNode(store: StoreFile, id: string): TrashedNode {
  * Moves the node back into `nodes`. When its parent is no longer on the canvas
  * (also trashed, purged or missing), `parentId` becomes null.
  */
-function handleTrashRestore(res: http.ServerResponse, id: string): void {
+async function handleTrashRestore(res: http.ServerResponse, id: string): Promise<void> {
   const store = loadStore();
   const item = findTrashNode(store, id);
   store.trash = store.trash.filter((node) => node.id !== id);
@@ -1992,13 +3305,14 @@ function handleTrashRestore(res: http.ServerResponse, id: string): void {
     // Already back on the canvas: just drop the duplicate trash copy.
     saveStore(store);
     sendJson(res, 200, {
-      node: publicNode(existing, liveStatus(existing.sessionId, pendingFor(existing.sessionId))),
+      node: publicNode(existing, liveStatus(existing.sessionId, pendingFor(existing.sessionId)), store.receipts),
     });
     return;
   }
   const parentAlive = item.parentId !== null && store.nodes.some((node) => node.id === item.parentId);
   const restored: StoredNode = {
     id: item.id,
+    number: item.number,
     title: item.title,
     prompt: item.prompt,
     parentId: parentAlive ? item.parentId : null,
@@ -2008,11 +3322,17 @@ function handleTrashRestore(res: http.ServerResponse, id: string): void {
     ...(item.model !== undefined ? { model: item.model } : {}),
     ...(item.position ? { position: item.position } : {}),
     agent: item.agent || DEFAULT_AGENT,
+    ...(item.description !== undefined ? { description: item.description } : {}),
+    ...(item.hasRun !== undefined ? { hasRun: item.hasRun } : {}),
+    ...(item.seenRelationKey !== undefined ? { seenRelationKey: item.seenRelationKey } : {}),
+    ...(item.lastNote !== undefined ? { lastNote: item.lastNote } : {}),
   };
+  ensureNumbering(store);
   store.nodes.push(restored);
   saveStore(store);
+  await writeDivisionTable(nodeDirectory(restored), store);
   sendJson(res, 200, {
-    node: publicNode(restored, liveStatus(restored.sessionId, pendingFor(restored.sessionId))),
+    node: publicNode(restored, liveStatus(restored.sessionId, pendingFor(restored.sessionId)), store.receipts),
   });
 }
 
@@ -2118,7 +3438,9 @@ async function handleSayNode(req: http.IncomingMessage, res: http.ServerResponse
   const store = loadStore();
   const node = findNode(store, id);
   if (!node.sessionId) throw new HttpError(400, 'no-session', '节点没有关联的 OpenCode 会话');
-  await promptSession(node.sessionId, text);
+  // 用户直接开口：这个节点挂着的待回复都算回了（原版 你开口）.
+  if (settleReceipts(store, node.id, 'answered', '') > 0) saveStore(store);
+  await sendPromptToNode(node.id, text);
   sendJson(res, 200, { ok: true });
 }
 
@@ -2437,6 +3759,67 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
     return;
   }
 
+  if (pathname === '/proposals') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /proposals`);
+    handleProposalsList(res, url);
+    return;
+  }
+
+  const proposalMatch = /^\/proposals\/([^/]+)(?:\/(confirm|reject))?$/.exec(pathname);
+  if (proposalMatch) {
+    const proposalId = decodeURIComponent(proposalMatch[1]);
+    const action = proposalMatch[2] ?? '';
+    if (!action) {
+      if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} ${pathname}`);
+      handleProposalGet(res, proposalId);
+      return;
+    }
+    if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} ${pathname}`);
+    if (action === 'confirm') {
+      await handleProposalConfirm(res, proposalId);
+      return;
+    }
+    handleProposalReject(res, proposalId);
+    return;
+  }
+
+  if (pathname === '/receipts') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /receipts`);
+    handleReceiptsList(res);
+    return;
+  }
+
+  if (pathname === '/notes') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /notes`);
+    handleNotesList(res);
+    return;
+  }
+
+  if (pathname === '/tools/propose-nodes') {
+    if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} /tools/propose-nodes`);
+    await handleToolProposeNodes(res, req);
+    return;
+  }
+
+  if (pathname === '/tools/pass-note') {
+    if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} /tools/pass-note`);
+    await handleToolPassNote(res, req);
+    return;
+  }
+
+  const receiptsMatch = /^\/nodes\/([^/]+)\/receipts\/(reply|ack)$/.exec(pathname);
+  if (receiptsMatch) {
+    const nodeId = decodeURIComponent(receiptsMatch[1]);
+    const action = receiptsMatch[2];
+    if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} ${pathname}`);
+    if (action === 'reply') {
+      await handleReceiptReply(req, res, nodeId);
+      return;
+    }
+    handleReceiptAck(res, nodeId);
+    return;
+  }
+
   if (pathname === '/trash/empty') {
     if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} /trash/empty`);
     await handleTrashEmpty(req, res);
@@ -2449,7 +3832,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
     const action = trashMatch[2] ?? '';
     if (action === 'restore') {
       if (method !== 'POST') return sendError(res, 405, 'method-not-allowed', `${method} ${pathname}`);
-      handleTrashRestore(res, id);
+      await handleTrashRestore(res, id);
       return;
     }
     if (method !== 'DELETE') return sendError(res, 405, 'method-not-allowed', `${method} ${pathname}`);
