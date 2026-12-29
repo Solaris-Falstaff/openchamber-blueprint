@@ -2738,6 +2738,36 @@ function directoryBasename(dir: string): string {
 type Position = { x: number; y: number; depth: number };
 
 /**
+ * Node number for layout ordering: `number` (N0 → 0) first, then a parsed
+ * `numberLabel` (`N3`/`n3`/`3`), else Infinity (numberless nodes sort last and
+ * fall back to createdAt / id).
+ */
+function layoutNodeNumber(node: BpNode): number {
+  if (typeof node.number === 'number' && Number.isFinite(node.number) && node.number >= 0) return node.number;
+  const match = /^[Nn]?(\d+)$/.exec(String(node.numberLabel ?? '').trim());
+  if (match) {
+    const value = Number(match[1]);
+    if (Number.isInteger(value) && value >= 0) return value;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+/**
+ * Deterministic layout order shared by 横排 and 竖排: node number ascending
+ * (N0, N1, N2, ...), then createdAt, then id. DSH imports often share one
+ * createdAt, so the number is the primary key and the id breaks any tie.
+ */
+function compareNodesForLayout(a: BpNode, b: BpNode): number {
+  const na = layoutNodeNumber(a);
+  const nb = layoutNodeNumber(b);
+  if (na !== nb) return na < nb ? -1 : 1;
+  const ca = Number.isFinite(a.createdAt) ? a.createdAt : 0;
+  const cb = Number.isFinite(b.createdAt) ? b.createdAt : 0;
+  if (ca !== cb) return ca - cb;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/**
  * Left-to-right layered flowchart layout (横排):
  * - depth = column (x = PAD + depth * COL_STEP), flow grows to the right;
  * - rows are assigned to leaves in DFS post-order (`rowCursor++`), non-leaf
@@ -2794,6 +2824,78 @@ function computeHorizontalLayout(
     const x = PAD + depth * COL_STEP;
     placed.set(node.id, { x, y, depth });
     yById.set(node.id, y);
+    maxX = Math.max(maxX, x + CARD_W);
+    maxY = Math.max(maxY, y + CARD_H);
+    state.set(node.id, 'done');
+  };
+
+  for (const root of roots) visit(root, 0);
+  for (const node of ordered) visit(node, 0);
+  return { placed, width: maxX ? maxX + PAD : 0, height: maxY ? maxY + PAD : 0 };
+}
+
+/**
+ * Top-to-bottom tidy tree layout (竖排, the default) — symmetric to
+ * computeHorizontalLayout:
+ * - depth = row (y = PAD + depth * ROW_STEP), the tree grows downward;
+ * - columns are assigned to leaves in DFS post-order (`colCursor++`, children
+ *   in layout order); non-leaf nodes are horizontally centered over their
+ *   first/last child range ((firstX + lastX) / 2), so every parent sits above
+ *   the middle of its children and no subtree column is interleaved with
+ *   another parent's;
+ * - visited/visiting guards keep malformed cyclic parent links finite; nodes
+ *   not reachable from a root are laid out as extra roots; isolated nodes are
+ *   leaves.
+ */
+function computeVerticalLayout(
+  ordered: BpNode[],
+  byId: Map<string, BpNode>,
+): { placed: Map<string, Position>; width: number; height: number } {
+  const children = new Map<string, BpNode[]>();
+  const roots: BpNode[] = [];
+  for (const node of ordered) {
+    const parent = node.parentId && node.parentId !== node.id ? byId.get(node.parentId) : undefined;
+    if (parent) {
+      const list = children.get(parent.id);
+      if (list) list.push(node);
+      else children.set(parent.id, [node]);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  const placed = new Map<string, Position>();
+  const state = new Map<string, 'visiting' | 'done'>();
+  const xById = new Map<string, number>();
+  let colCursor = 0;
+  let maxX = 0;
+  let maxY = 0;
+
+  const visit = (node: BpNode, depth: number): void => {
+    const status = state.get(node.id);
+    if (status === 'visiting' || status === 'done') return;
+    state.set(node.id, 'visiting');
+    const childXs: number[] = [];
+    for (const child of children.get(node.id) ?? []) {
+      if (child.id === node.id) continue;
+      const childState = state.get(child.id);
+      if (childState === 'visiting') continue;
+      if (childState === 'done') {
+        const x = xById.get(child.id);
+        if (x !== undefined) childXs.push(x);
+        continue;
+      }
+      visit(child, depth + 1);
+      const placedX = xById.get(child.id);
+      if (placedX !== undefined) childXs.push(placedX);
+    }
+    // Leaves take the next free column; parents center over first..last child.
+    const x = childXs.length === 0
+      ? PAD + colCursor++ * COL_STEP
+      : (childXs[0] + childXs[childXs.length - 1]) / 2;
+    const y = PAD + depth * ROW_STEP;
+    placed.set(node.id, { x, y, depth });
+    xById.set(node.id, x);
     maxX = Math.max(maxX, x + CARD_W);
     maxY = Math.max(maxY, y + CARD_H);
     state.set(node.id, 'done');
@@ -4048,38 +4150,11 @@ function nodeSignatureEntries(nodes: BpNode[], positions: Map<string, { x: numbe
 
 function computeLayout(nodes: BpNode[]): { placed: Map<string, Position>; width: number; height: number } {
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  const ordered = [...nodes].sort((a, b) => a.createdAt - b.createdAt);
+  // Same deterministic order for both directions: node number ↑, createdAt ↑, id.
+  const ordered = [...nodes].sort(compareNodesForLayout);
+  // 横排 grows left→right (tidy rows); 竖排 grows top→bottom (tidy columns).
   if (layoutDirection === '横') return computeHorizontalLayout(ordered, byId);
-
-  const depthCache = new Map<string, number>();
-
-  const depthOf = (node: BpNode, seen: Set<string>): number => {
-    const cached = depthCache.get(node.id);
-    if (cached !== undefined) return cached;
-    let depth = 0;
-    if (node.parentId && byId.has(node.parentId) && !seen.has(node.id)) {
-      seen.add(node.id);
-      depth = 1 + depthOf(byId.get(node.parentId)!, seen);
-    }
-    depthCache.set(node.id, depth);
-    return depth;
-  };
-
-  const cols = new Map<number, number>();
-  const placed = new Map<string, Position>();
-  let maxX = 0;
-  let maxY = 0;
-  for (const node of ordered) {
-    const depth = depthOf(node, new Set());
-    const col = cols.get(depth) ?? 0;
-    cols.set(depth, col + 1);
-    const x = PAD + col * COL_STEP;
-    const y = PAD + depth * ROW_STEP;
-    placed.set(node.id, { x, y, depth });
-    maxX = Math.max(maxX, x + CARD_W);
-    maxY = Math.max(maxY, y + CARD_H);
-  }
-  return { placed, width: maxX ? maxX + PAD : 0, height: maxY ? maxY + PAD : 0 };
+  return computeVerticalLayout(ordered, byId);
 }
 
 /**
