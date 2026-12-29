@@ -433,6 +433,31 @@ let flowViewActive = false;
 /** Active route id; '' = no routes (single implicit route: every stage/gate active). */
 let flowTaskType = '';
 let flowBarSig = '';
+/** Native BFNOMAD control plane summary from `GET /flow-state?directory=` (panel status line). */
+type FlowStateSummary = {
+  enabled?: boolean;
+  directory?: string;
+  active?: {
+    runId?: string;
+    taskId?: string;
+    title?: string;
+    taskType?: string;
+    riskTier?: string;
+    status?: string;
+    current?: string | null;
+    currentLabel?: string | null;
+    reworkCount?: number;
+    maxReworks?: number;
+    gate?: { nodeId?: string; stage?: string; gate?: string; presenting?: boolean } | null;
+    archived?: boolean;
+  } | null;
+  triage?: { title?: string; raw?: string } | null;
+  lastMessage?: { at?: string; text?: string } | null;
+  lastError?: { at?: string; where?: string; message?: string } | null;
+};
+let flowStateInfo: FlowStateSummary | null = null;
+let flowStateSig = '';
+let flowStateRequestDir = '';
 /** In-memory flow-view-only card offsets (never PATCHed as `position`). */
 const flowLocalPositions = new Map<string, { x: number; y: number }>();
 const FLOW_GAP_Y = 36;
@@ -663,6 +688,7 @@ let stopAllBtn!: HTMLButtonElement;
 let layoutBtn!: HTMLButtonElement;
 let flowBtn!: HTMLButtonElement;
 let flowBarEl!: HTMLDivElement;
+let flowStateEl!: HTMLDivElement;
 let trashBtn!: HTMLButtonElement;
 let sidebarEl!: HTMLDivElement;
 let sidebarListEl!: HTMLDivElement;
@@ -1055,7 +1081,10 @@ function buildShell(): void {
   liveCountEl = span('bp-live-count', '0');
   liveEl.append(liveDot, span('bp-live-label', 'LIVE'), liveCountEl);
   actions.append(newBtn, startAllBtn, stopAllBtn, flowBtn, layoutBtn, proposalsBtn, trashBtn, inboxBtn, briefBtn, settingsBtn, liveEl);
-  top.append(logoBtn, projectToggleBtn, actions);
+  // Native BFNOMAD control plane status line (second row of the top toolbar, only when enabled).
+  flowStateEl = div('bp-flow-state');
+  flowStateEl.hidden = true;
+  top.append(logoBtn, projectToggleBtn, actions, flowStateEl);
 
   bannerEl = div('bp-banner');
   bannerEl.hidden = true;
@@ -2128,6 +2157,8 @@ async function tick(): Promise<void> {
     // Project list for the sidebar and the create modal (cheap local endpoint;
     // re-render is signature-guarded inside loadProjects).
     void loadProjects(true);
+    // Native BFNOMAD control plane summary for the current project (signature-guarded).
+    void loadFlowState();
   } finally {
     ticking = false;
   }
@@ -2979,6 +3010,92 @@ function syncFlowChrome(): void {
   if (layoutBtn) layoutBtn.hidden = on;
   if (newBtn) newBtn.hidden = on;
   if (canvasWrap) canvasWrap.classList.toggle('bp-flow-mode', on);
+}
+
+/** One-line summary for the control-plane bar ('' when the project has no enabled flow config). */
+function flowStateLineOf(st: FlowStateSummary | null): string {
+  if (!st || st.enabled !== true) return '';
+  const active = st.active;
+  if (active) {
+    const statusMap: Record<string, string> = {
+      working: '执行中', awaiting_gate: '等待核验', awaiting_review: '等待评审',
+      awaiting_judge: '等待裁决', done: '已完成', blocked: '已阻塞',
+    };
+    const parts: string[] = [`流程控制面：${active.taskId || active.runId || ''}`];
+    const typeAndRisk = [active.taskType, active.riskTier].filter(Boolean).join('/');
+    if (typeAndRisk) parts.push(typeAndRisk);
+    const status = active.status ? (statusMap[active.status] || active.status) : '';
+    const stage = active.currentLabel || active.current || '';
+    if (active.status === 'awaiting_gate' && active.gate?.nodeId) {
+      parts.push(`${status} · ${stage} · 核验台 ${active.gate.nodeId}`);
+    } else if (status || stage) {
+      parts.push(status && stage ? `${status} · ${stage}` : (status || stage));
+    }
+    if (Number(active.reworkCount ?? 0) > 0) parts.push(`返工 ${active.reworkCount}/${active.maxReworks ?? '?'}`);
+    if (active.archived) parts.push('已归档');
+    return parts.filter(Boolean).join(' · ');
+  }
+  if (st.triage) {
+    const hint = String(st.triage.title || st.triage.raw || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+    return `流程控制面：分诊中…${hint ? `（${hint}）` : ''}`;
+  }
+  return '流程控制面：空闲';
+}
+
+/** Poll `GET /flow-state?directory=` for the current project (stale-response guarded, deduped on render). */
+async function loadFlowState(): Promise<void> {
+  const dir = projectFilter;
+  if (!dir) {
+    if (flowStateRequestDir !== '' || flowStateInfo !== null) {
+      flowStateRequestDir = '';
+      flowStateInfo = null;
+      flowStateSig = '';
+      renderFlowStateBar();
+    }
+    return;
+  }
+  if (flowStateRequestDir !== dir) {
+    flowStateRequestDir = dir;
+    flowStateInfo = null;
+    flowStateSig = '';
+    renderFlowStateBar();
+  }
+  let res: ApiResult;
+  try {
+    res = await call('GET', `/flow-state?directory=${encodeURIComponent(dir)}`);
+  } catch {
+    return;
+  }
+  if (flowStateRequestDir !== dir || projectFilter !== dir) return;
+  const body = res.json as FlowStateSummary | null;
+  flowStateInfo = res.status >= 200 && res.status < 300 && body && typeof body === 'object' ? body : null;
+  renderFlowStateBar();
+}
+
+function renderFlowStateBar(): void {
+  if (!flowStateEl) return;
+  const st = flowStateInfo;
+  const line = flowStateLineOf(st);
+  if (!line) {
+    if (!flowStateEl.hidden) flowStateEl.hidden = true;
+    flowStateSig = '';
+    return;
+  }
+  const message = st?.lastMessage?.text ? String(st.lastMessage.text) : '';
+  const error = st?.lastError?.message ? String(st.lastError.message) : '';
+  const sig = JSON.stringify([line, message, error]);
+  if (sig === flowStateSig && !flowStateEl.hidden) return;
+  flowStateSig = sig;
+  flowStateEl.hidden = false;
+  flowStateEl.replaceChildren();
+  flowStateEl.append(span('bp-flow-state-line', line));
+  const first = message.split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+  if (first) {
+    const msgEl = span('bp-flow-state-msg', first.length > 90 ? `${first.slice(0, 90)}…` : first);
+    msgEl.title = message;
+    flowStateEl.append(msgEl);
+  }
+  flowStateEl.title = [line, message, error ? `最近错误：${error}` : ''].filter(Boolean).join('\n');
 }
 
 /** Route switcher bar (bottom-left): one button per route from the flow definition. */
@@ -7199,8 +7316,18 @@ async function sendMessage(): Promise<void> {
     const res = await call('POST', `/nodes/${encodeURIComponent(id)}/say`, { text });
     if (res.status >= 200 && res.status < 300) {
       if (selectedId === id) inputEl.value = '';
+      // Native BFNOMAD control plane: intake commands / gate replies come back with a receipt message.
+      const flowReply = (res.json as any)?.flow;
+      if (flowReply && typeof flowReply.message === 'string' && flowReply.message.trim()) {
+        const warn = flowReply.kind === 'gate'
+          ? !(flowReply.decision === 'approve' || flowReply.decision === 'reject')
+          : ['usage', 'busy', 'error', 'triage-busy'].includes(String(flowReply.command ?? ''));
+        const text = flowReply.message.trim();
+        showNotice(text.length > 600 ? `${text.slice(0, 600)}…` : text, warn ? 'warn' : 'ok', 8000);
+      }
       await refreshMessages(id);
       void tick();
+      void loadFlowState();
     } else {
       showNotice(`发送失败：${errText((res.json ?? {}) as ErrBody, res.status)}`, 'error');
     }
@@ -7985,7 +8112,17 @@ async function submitReceiptReply(
     if (res.status >= 200 && res.status < 300) {
       removeReceiptLocally(receipt.id);
       onError(null);
+      // Native BFNOMAD control plane: a gate receipt reply is consumed directly and returns the receipt message.
+      const flowReply = (res.json as any)?.flow;
+      if (flowReply && typeof flowReply.message === 'string' && flowReply.message.trim()) {
+        const warn = flowReply.kind === 'gate'
+          ? !(flowReply.decision === 'approve' || flowReply.decision === 'reject')
+          : ['usage', 'busy', 'error', 'triage-busy'].includes(String(flowReply.command ?? ''));
+        const text = flowReply.message.trim();
+        showNotice(text.length > 600 ? `${text.slice(0, 600)}…` : text, warn ? 'warn' : 'ok', 8000);
+      }
       void tick();
+      void loadFlowState();
     } else {
       onError(`回复失败：${errText((res.json ?? {}) as ErrBody, res.status)}`);
       btn.disabled = false;

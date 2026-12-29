@@ -63,6 +63,7 @@ import { 开场段, 准备节点关系, 开工话, 继续话, 填, 位置Of } fr
 import { 节选 } from './页.js';
 import { 会话器Of } from './会话器.js';
 import { 记一轮 } from './记忆/流水.js';
+import { createFlowController, isFlowEnabled, loadConfig as loadFlowConfig } from './流程/控制器.js';
 
 const PORT = Number(process.env.OPENCHAMBER_SERVICE_PORT ?? '');
 const TOKEN = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
@@ -2439,6 +2440,97 @@ async function pushToNode(root: string, db: Db, 编号: string, text: string, op
   await sendPromptToNode(root, db, 编号, text);
 }
 
+// ---------------------------------------------------------------------------
+// Native Blueprint Flow control plane (BFNOMAD): kernel api + controller instance
+// ---------------------------------------------------------------------------
+
+const flowKernelApi = {
+  /** Wake / prompt a node through the normal start path (【开场】【开工】 on first prompt). */
+  async 叫醒(root: string, 节点: string, message: string): Promise<void> {
+    const db = openRootDb(root);
+    if (!db) throw new Error(`信息库不存在: ${root}`);
+    await pushToNode(root, db, 节点, message);
+  },
+  /** Replace the gate node's pending receipts with one fresh 「定」 gate receipt. */
+  async 放核验收件(root: string, 节点: string, content: string): Promise<string> {
+    const db = openRootDb(root);
+    if (!db) throw new Error(`信息库不存在: ${root}`);
+    if (!节点Of(db, 节点)) throw new Error(`节点不存在: ${节点}`);
+    const old = 待你的(db).filter((件: any) => String(件.节点) === String(节点));
+    if (old.length) {
+      try { 关闭收件提醒(db, new Set(old.map((件: any) => 件.号))); } catch (error) { console.warn(`[blueprint] 流程旧收件没关掉: ${messageOf(error)}`); }
+    }
+    return String(放收件(db, 节点, '定', clip(content, 4000)));
+  },
+  /** Fresh session pointer for the next run: clear pointer, close its pending receipts (version history kept). */
+  async 清会话(root: string, 节点: string): Promise<void> {
+    const db = openRootDb(root);
+    if (!db) return;
+    const 节: any = 节点Of(db, 节点);
+    if (!节) return;
+    if (节.会话) {
+      try { 记会话(db, 节点, null); } catch (error) { console.warn(`[blueprint] 流程清会话失败 ${节点}: ${messageOf(error)}`); }
+    }
+    try {
+      const old = 待你的(db).filter((件: any) => String(件.节点) === String(节点));
+      if (old.length) 关闭收件提醒(db, new Set(old.map((件: any) => 件.号)));
+    } catch { /* ignore */ }
+  },
+  async 节点存在(root: string, 节点: string): Promise<boolean> {
+    const db = openRootDb(root);
+    return !!(db && 节点Of(db, 节点));
+  },
+};
+
+const flowController = createFlowController(flowKernelApi);
+
+/** Fast enabled check: `<root>/.blueprint-flow/config.json` exists, enabled and maps nodeRoles. */
+function flowControlEnabledAt(root: string): boolean {
+  try {
+    return isFlowEnabled(loadFlowConfig(root));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Control-plane consumption for `POST /nodes/:id/say`:
+ *   - intake node + `提交任务 …` / `新任务 …` / `/flow …` → handled here (no model call);
+ *   - gate node + `通过` / `退回 <原因>` while waiting → handled here (no model call).
+ * Returns null when the text should go to the model as usual.
+ */
+async function tryFlowSay(loc: Loc, text: string): Promise<Record<string, unknown> | null> {
+  const { root, 编号 } = loc;
+  if (!flowControlEnabledAt(root)) return null;
+  const intake = await flowController.applyIntake(root, 编号, text);
+  if (intake && intake.handled) {
+    return {
+      handled: true,
+      kind: 'intake',
+      command: intake.kind,
+      message: intake.message,
+      ...(intake.taskId ? { taskId: intake.taskId } : {}),
+      ...(intake.runId ? { runId: intake.runId } : {}),
+    };
+  }
+  const gate = await flowController.handleGateReply(root, 编号, text, 'chat');
+  if (gate && gate.handled) {
+    return { handled: true, kind: 'gate', decision: gate.decision, actionType: gate.actionType, message: gate.message };
+  }
+  return null;
+}
+
+/** Control-plane consumption for `POST /nodes/:id/receipts/reply` on a gate node (via inbox). */
+async function tryFlowGateReceiptReply(loc: Loc, text: string): Promise<Record<string, unknown> | null> {
+  const { root, 编号 } = loc;
+  if (!flowControlEnabledAt(root)) return null;
+  const gate = await flowController.handleGateReply(root, 编号, text, 'inbox');
+  if (gate && gate.handled) {
+    return { handled: true, kind: 'gate', decision: gate.decision, actionType: gate.actionType, message: gate.message };
+  }
+  return null;
+}
+
 function recordStart(db: Db, 编号: string): void {
   try {
     if (!hasRunOf(db, 编号)) 记项目信息(db, `openchamber已跑过:${编号}`, '1');
@@ -2506,7 +2598,15 @@ async function handleNodeTurnEnd(sessionId: string): Promise<void> {
   if (!initial) return;
   const text = (await fetchLastAssistantText(sessionId)).trim();
   // 空轮（拿不到 assistant 文本）不碰收件/纸条/流水：否则会把已有的待回复静默关掉、收件丢失。
-  if (!text) return;
+  if (!text) {
+    // Native flow control plane still advances on a turn-end (worker may have written artifacts only).
+    try {
+      await flowController.onNodeTurnEnd(initial.root, initial.编号);
+    } catch (error) {
+      console.warn(`[blueprint] 流程控制面 turn-end(空轮) 失败 (${initial.编号}): ${messageOf(error)}`);
+    }
+    return;
+  }
   // 同一会话同一段文本重复触发 turn-end 时幂等；新的 execution.started / 新一轮活动会清掉这个标记。
   if (lastTurnText.get(sessionId) === text) return;
   const loc = locateBySession(sessionId) ?? initial;
@@ -2530,6 +2630,12 @@ async function handleNodeTurnEnd(sessionId: string): Promise<void> {
   // 流水 + 缩略（分工表、卡上近况）。
   try { 记一轮(root, 编号, { 它说: text, 节点名: 节.名字 || '' }); } catch (error) { console.warn(`[blueprint] ${编号} 这一轮没记进流水: ${messageOf(error)}`); }
   lastTurnText.set(sessionId, text);
+  // Native flow control plane (BFNOMAD): worker/reviewer/triage turn-end drives the run.
+  try {
+    await flowController.onNodeTurnEnd(root, 编号);
+  } catch (error) {
+    console.warn(`[blueprint] 流程控制面 turn-end 失败 (${编号}): ${messageOf(error)}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4268,6 +4374,23 @@ async function handleFlowPut(req: http.IncomingMessage, res: http.ServerResponse
   sendJson(res, 200, { ok: true, directory: resolved, flow });
 }
 
+/**
+ * GET /flow-state?directory= — native BFNOMAD control-plane summary (read-only):
+ * current run (runId/taskType/riskTier/status/current/gate/archived), pending
+ * triage, the latest control-plane message for the panel, and the last error.
+ * `{ enabled:false }` when the project has no enabled `.blueprint-flow/config.json`.
+ */
+function handleFlowState(res: http.ServerResponse, url: URL): void {
+  const resolved = resolveFlowDirectory(url);
+  let state: Record<string, unknown>;
+  try {
+    state = flowController.flowState(resolved) as Record<string, unknown>;
+  } catch (error) {
+    throw new HttpError(500, 'flow-state-failed', `读取流程控制面状态失败：${messageOf(error)}`);
+  }
+  sendJson(res, 200, { directory: resolved, ...state });
+}
+
 // Optional discovery: read ~/.dsh/blueprint/项目存储.json (roots + defaultRoot)
 // and look for child directories containing 系统文档/信息.db (read-only).
 const DSH_PROJECT_SCAN_SKIP = new Set(['node_modules', '.git', '.blueprint', '系统文档', '回收站', 'System Volume Information', '$RECYCLE.BIN']);
@@ -4979,6 +5102,19 @@ async function handleSayNode(req: http.IncomingMessage, res: http.ServerResponse
   if (!text.trim()) throw new HttpError(400, 'text-required', '消息内容不能为空');
   const loc = findNodeLoc(id);
   const { root, db, 编号 } = loc;
+  // Native flow control plane: intake commands and gate replies are consumed here —
+  // the text never reaches the model (no OpenCode prompt is sent).
+  try {
+    const flowReply = await tryFlowSay(loc, text);
+    if (flowReply) {
+      // 控制面消费了这次开口：该节点待回复收件算回了（内核 你开口）。
+      try { 你开口(db, 编号, text); } catch (error) { console.warn(`[blueprint] ${编号} 的待回复没清掉: ${messageOf(error)}`); }
+      sendJson(res, 200, { ok: true, flow: flowReply });
+      return;
+    }
+  } catch (error) {
+    console.warn(`[blueprint] 流程控制面 say 处理失败 (${编号}): ${messageOf(error)}`);
+  }
   await ensureNodeSession(root, db, 编号);
   // 用户直接开口：这个节点挂着的待回复都算回了（内核 你开口）；停着的算点了开始（说话算开始）。
   try { 你开口(db, 编号, text); } catch (error) { console.warn(`[blueprint] ${编号} 的待回复没清掉: ${messageOf(error)}`); }
@@ -5725,6 +5861,24 @@ async function handleReceiptReply(req: http.IncomingMessage, res: http.ServerRes
   const text = (textField(body, 'text') ?? '').trim();
   const loc = findNodeLoc(nodeId);
   const { root, db, 编号 } = loc;
+  // Native flow control plane: a gate receipt reply (通过 / 退回 <原因>) is consumed
+  // deterministically (no OpenCode prompt / no 【用户回了】 push), and the receipts
+  // are marked replied.
+  const pendingForFlow = 待你的(db).filter((件: any) => String(件.节点) === String(编号));
+  if (pendingForFlow.length > 0) {
+    try {
+      const flowReply = await tryFlowGateReceiptReply(loc, text);
+      if (flowReply) {
+        for (const 件 of pendingForFlow) {
+          try { 回收件(db, 件.号, text); } catch (error) { console.warn(`[blueprint] 收件 ${件.号} 没回上: ${messageOf(error)}`); }
+        }
+        sendJson(res, 200, { ok: true, flow: flowReply });
+        return;
+      }
+    } catch (error) {
+      console.warn(`[blueprint] 流程控制面收件回复失败 (${编号}): ${messageOf(error)}`);
+    }
+  }
   await ensureNodeSession(root, db, 编号);
   const pending = 待你的(db).filter((件: any) => 件.节点 === 编号);
   if (pending.length === 0) throw new HttpError(404, 'receipt-not-found', '该节点没有待回复的收件');
@@ -5901,6 +6055,12 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
       return;
     }
     return sendError(res, 405, 'method-not-allowed', `${method} /flow`);
+  }
+
+  if (pathname === '/flow-state') {
+    if (method !== 'GET') return sendError(res, 405, 'method-not-allowed', `${method} /flow-state`);
+    handleFlowState(res, url);
+    return;
   }
 
   if (pathname === '/projects/delete') {

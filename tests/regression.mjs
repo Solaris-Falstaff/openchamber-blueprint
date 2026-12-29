@@ -5951,6 +5951,379 @@ async function runStandalone() {
       return 'empty/stages missing/empty/not-array/not-object/missing id or node/blank node/duplicate id/start not string/reviews/routes/extraGates bad shapes + unknown stage/gate refs -> 400 invalid-flow with Chinese detail; malformed JSON -> 400; nothing written until a valid PUT; PUT directory errors 400/404; PATCH -> 405';
     });
 
+    // --- Native Blueprint Flow control plane (BFNOMAD): fixtures + helpers -----
+    const flowRoles = {
+      intake: 'N0', triage: 'N1',
+      'phase:requirement': 'N2', 'gate:requirement': 'N3',
+      'phase:design': 'N4', 'gate:design': 'N5',
+      'phase:develop': 'N6', 'gate:develop': 'N7',
+      'phase:test': 'N8', 'gate:test': 'N9',
+      'phase:summary': 'N10', 'gate:summary': 'N11',
+      'gate:data-review': 'N12', 'review:critic': 'N13', 'review:judge': 'N14',
+    };
+    const flowFiller = '用于验证 Blueprint Flow 控制面的夹具产物内容，长度需要超过文件最小阈值。 '.repeat(4);
+    function flowStageArtifacts(stage, testOutcome = 'passed') {
+      if (stage === 'requirement') return { 'requirement.md': '# 需求\n\n## 背景\n' + flowFiller + '\n## 验收标准\n- 可验证\n' };
+      if (stage === 'design') return { 'design.md': '# 设计\n\n## 方案\n' + flowFiller, 'test-matrix.yaml': 'cases:\n  - id: C1\n    type: smoke\n' };
+      if (stage === 'develop') return { 'checklist.md': '# 开发清单\n' + flowFiller, 'commit.md': 'fix: fixture\n' + flowFiller };
+      if (stage === 'test') return { 'test-record.md': '# 测试记录\n\n## 结果\n' + flowFiller, 'test-result.json': JSON.stringify({ outcome: testOutcome, reason: 'fixture' }) };
+      if (stage === 'summary') return { 'summary.md': '# 总结\n\n## 交付\n' + flowFiller };
+      if (stage === 'data-review') return { 'data-review.md': '# 数据核验\n' + flowFiller };
+      throw new Error(`unknown stage ${stage}`);
+    }
+    async function seedFlowProject(name, configExtra = {}) {
+      const dir = path.join(tmpRoot, name);
+      fs.mkdirSync(path.join(dir, '系统文档'), { recursive: true });
+      fs.mkdirSync(path.join(dir, '.blueprint', '节点'), { recursive: true });
+      const roleByLabel = Object.fromEntries(Object.entries(flowRoles).map(([role, label]) => [label, role]));
+      const db = kernelLib.开信息库(dir, { 新建: true });
+      try {
+        db.prepare('INSERT OR REPLACE INTO "项目信息" ("键","值") VALUES (?,?)').run('编号到', '14');
+        for (let i = 0; i <= 14; i += 1) {
+          const label = `N${i}`;
+          const role = roleByLabel[label] || label;
+          db.prepare(
+            'INSERT INTO "节点" ("编号", "类型", "名字", "描述", "上一层", "序", "会话", "专家", "结构到", "缩略", "开它的", "隐藏", "标记", "时间") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          ).run(label, '普通', `flow-${role}`, role, null, i, null, null, 0, '', '你', 0, 0, '2026-12-28T00:00:00.000Z');
+        }
+      } finally {
+        kernelLib.关信息库(dir);
+      }
+      fs.mkdirSync(path.join(dir, '.blueprint-flow'), { recursive: true });
+      fs.writeFileSync(path.join(dir, '.blueprint-flow', 'config.json'), JSON.stringify({
+        schema: 'blueprint-flow-v2/1',
+        enabled: true,
+        maxReworks: 3,
+        activeDir: 'flow-runs/active',
+        archiveDir: 'flow-runs/archive',
+        nodeRoles: flowRoles,
+        ...configExtra,
+      }, null, 2) + '\n', 'utf8');
+      const open = await invoke('POST', '/projects/open', { json: { directory: dir } });
+      expectStatus(open, 200, `POST /projects/open (flow fixture ${name})`);
+      return dir;
+    }
+    async function flowNodesOf(dir) {
+      const st = await invoke('GET', '/state');
+      expectStatus(st, 200, 'GET /state (flow fixture)');
+      const out = {};
+      for (const n of st.json?.nodes ?? []) {
+        if (n.directory === path.resolve(dir)) out[n.numberLabel] = n;
+      }
+      return out;
+    }
+    function flowRuntimeOf(dir) {
+      try { return JSON.parse(fs.readFileSync(path.join(dir, '.blueprint-flow', 'runtime.json'), 'utf8')); } catch { return null; }
+    }
+    function flowReadLog(dir) {
+      try {
+        return fs.readFileSync(path.join(dir, '.blueprint-flow', 'gate-log.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+      } catch { return []; }
+    }
+    const flowPush = (type, data) =>
+      fakeOc.pushEvent({ id: `evt-${type}-${crypto.randomBytes(3).toString('hex')}`, created: Date.now(), type, data });
+    function flowAppendAssistant(sid, text) {
+      const session = fakeOc.sessions.get(sid);
+      expect(session, `fake session ${sid} missing (flow fixture)`);
+      session.messages.push({
+        id: `msg-${sid}-a-${session.messages.length + 1}`,
+        type: 'assistant',
+        content: [{ type: 'text', text }],
+        time: Date.now(),
+      });
+    }
+    async function flowStateOf(dir) {
+      const r = await invoke('GET', `/flow-state?directory=${encodeURIComponent(dir)}`);
+      expectStatus(r, 200, 'GET /flow-state');
+      return r.json ?? {};
+    }
+    async function flowWorkerFinish(dir, stage, label, text) {
+      const rt = flowRuntimeOf(dir);
+      expect(rt?.active?.taskDirRel, 'flow fixture: no active run before worker finish');
+      const taskDir = path.resolve(dir, rt.active.taskDirRel);
+      for (const [name, content] of Object.entries(flowStageArtifacts(stage))) fs.writeFileSync(path.join(taskDir, name), content, 'utf8');
+      const nodes = await flowNodesOf(dir);
+      const node = nodes[label];
+      expect(node && node.sessionId, `flow worker ${label} has no session after dispatch: ${truncate(JSON.stringify(node))}`);
+      flowAppendAssistant(node.sessionId, text);
+      flowPush('session.execution.started', { sessionID: node.sessionId });
+      flowPush('session.execution.succeeded', { sessionID: node.sessionId });
+    }
+
+    await runCase('16i', 'flow control plane (native): feature L0 via intake say (no model call) -> dispatch -> hard checks -> gate 定 receipts -> approve -> archive done', async () => {
+      await waitSseClient();
+      const dir = await seedFlowProject('flow-ctl-feature');
+      const nodes = await flowNodesOf(dir);
+      const flowRes = await invoke('GET', `/flow?directory=${encodeURIComponent(dir)}`);
+      expectStatus(flowRes, 200, 'GET /flow (control-plane fixture)');
+      expect(flowRes.json?.source === 'blueprint-flow' && flowRes.json?.flow?.stages?.length === 5, `fixture /flow: ${preview(flowRes)}`);
+      const st0 = await flowStateOf(dir);
+      expect(st0.enabled === true && st0.active === null, `initial /flow-state: ${truncate(JSON.stringify(st0))}`);
+
+      const promptsBefore = fakeOc.counters.prompts.length;
+      const intakeSay = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N0.id)}/say`, { json: { text: '提交任务 F-100 feature L0 登录流程改造' } });
+      expectStatus(intakeSay, 200, 'POST /nodes/N0/say (intake command)');
+      expect(intakeSay.json?.ok === true && intakeSay.json?.flow?.handled === true && intakeSay.json?.flow?.kind === 'intake', `intake say body: ${preview(intakeSay)}`);
+      const promptsAfterSay = fakeOc.counters.prompts.slice(promptsBefore);
+      expect(!promptsAfterSay.some((p) => p.sessionId === nodes.N0.sessionId), `intake command must not reach the model: ${truncate(JSON.stringify(promptsAfterSay))}`);
+      expect(promptsAfterSay.length === 1 && promptsAfterSay[0].text.includes('【流程派工】'), `only the first worker should be prompted: ${truncate(JSON.stringify(promptsAfterSay))}`);
+      let st = await flowStateOf(dir);
+      expect(st.active && st.active.taskId === 'F-100' && st.active.taskType === 'feature' && st.active.riskTier === 'L0', `after intake /flow-state: ${truncate(JSON.stringify(st.active))}`);
+      expect(st.active.status === 'working' && st.active.current === 'requirement', `after intake current: ${truncate(JSON.stringify(st.active))}`);
+      expect(st.lastMessage && /已创建任务 F-100/.test(st.lastMessage.text), `lastMessage after intake: ${truncate(JSON.stringify(st.lastMessage))}`);
+      const rt0 = flowRuntimeOf(dir);
+      expect(rt0.active.runId && Array.isArray(rt0.active.flow.stages) && rt0.active.flow.stages.length === 5, `runtime.json active: ${truncate(JSON.stringify(rt0.active))}`);
+      const taskDir = path.resolve(dir, rt0.active.taskDirRel);
+      expect(taskDir.replaceAll('\\', '/').includes('/flow-runs/active/'), `taskDir: ${taskDir}`);
+      expect(fs.existsSync(path.join(taskDir, 'request.md')) && fs.existsSync(path.join(taskDir, 'reviews')), 'request.md / reviews dir missing');
+      expect(!fs.existsSync(path.join(taskDir, 'requirement.md')), 'task dir should start empty of artifacts');
+      const nodesAfterDispatch = await flowNodesOf(dir);
+      const n2 = nodesAfterDispatch.N2;
+      expect(n2.sessionId, 'N2 session missing after dispatch');
+      const n2Prompts = fakeOc.counters.prompts.filter((p) => p.sessionId === n2.sessionId);
+      expect(n2Prompts.length === 1, `N2 prompts expected 1, got ${n2Prompts.length}`);
+      expect(
+        n2Prompts[0].text.includes('【流程派工】') && n2Prompts[0].text.includes(taskDir.replaceAll('\\', '/')) && n2Prompts[0].text.includes('requirement.md'),
+        `N2 dispatch prompt: ${truncate(n2Prompts[0].text, 600)}`,
+      );
+      expect(nodesAfterDispatch.N3.sessionId === null, 'gate node must not be woken as a worker');
+
+      const route = ['requirement', 'design', 'develop', 'test', 'summary'];
+      const gateLabels = { requirement: 'N3', design: 'N5', develop: 'N7', test: 'N9', summary: 'N11' };
+      const workerLabels = { requirement: 'N2', design: 'N4', develop: 'N6', test: 'N8', summary: 'N10' };
+      for (let i = 0; i < route.length; i += 1) {
+        const stage = route[i];
+        await flowWorkerFinish(dir, stage, workerLabels[stage], `${stage} 阶段完成。`);
+        st = await waitFor(`gate opened for ${stage}`, async () => {
+          const s = await flowStateOf(dir);
+          return s.active?.status === 'awaiting_gate' && s.active?.current === stage && s.active?.gate?.nodeId === gateLabels[stage] ? s : null;
+        });
+        const receiptsRes = await invoke('GET', `/receipts?directory=${encodeURIComponent(dir)}`);
+        expectStatus(receiptsRes, 200, 'GET /receipts (flow gate)');
+        const gateNodes = await flowNodesOf(dir);
+        const gateId = gateNodes[gateLabels[stage]].id;
+        const gateReceipts = (receiptsRes.json?.receipts ?? []).filter((x) => x.nodeId === gateId);
+        expect(gateReceipts.length === 1 && gateReceipts[0].kind === 'confirm', `gate receipts for ${stage}: ${truncate(JSON.stringify(gateReceipts))}`);
+        expect(
+          gateReceipts[0].text.includes('【流程核验】') && gateReceipts[0].text.includes('程序硬检：通过') && gateReceipts[0].text.includes('通过 / 退回'),
+          `gate receipt text (${stage}): ${truncate(gateReceipts[0].text, 500)}`,
+        );
+        expect(gateReceipts[0].text.includes('版本指纹：'), `gate receipt should carry the artifact hash (${stage})`);
+        const promptsBeforeGate = fakeOc.counters.prompts.length;
+        const gateReply = await invoke('POST', `/nodes/${encodeURIComponent(gateId)}/say`, { json: { text: '通过' } });
+        expectStatus(gateReply, 200, `gate say approve (${stage})`);
+        expect(
+          gateReply.json?.flow?.handled === true && gateReply.json?.flow?.kind === 'gate' && gateReply.json?.flow?.decision === 'approve',
+          `gate reply body (${stage}): ${preview(gateReply)}`,
+        );
+        expect(gateNodes[gateLabels[stage]].sessionId === null, `gate node ${gateLabels[stage]} must never get an OpenCode session/prompt`);
+        expect(!fakeOc.counters.prompts.slice(promptsBeforeGate).some((p) => p.sessionId === gateNodes[gateLabels[stage]].sessionId), `gate say must not prompt the gate node (${stage})`);
+        const receiptsAfter = await invoke('GET', `/receipts?directory=${encodeURIComponent(dir)}`);
+        expect(!(receiptsAfter.json?.receipts ?? []).some((x) => x.nodeId === gateId), `gate receipt should be consumed after approve (${stage})`);
+        if (stage !== 'summary') {
+          const nextStage = route[i + 1];
+          st = await waitFor(`next stage ${nextStage} working`, async () => {
+            const s = await flowStateOf(dir);
+            return s.active?.status === 'working' && s.active?.current === nextStage ? s : null;
+          });
+          const nextNodes = await flowNodesOf(dir);
+          const nextSid = nextNodes[workerLabels[nextStage]].sessionId;
+          expect(
+            fakeOc.counters.prompts.slice(promptsBeforeGate).some((p) => p.sessionId === nextSid && p.text.includes('【流程派工】') && p.text.includes(`(${nextStage})`)),
+            `next worker ${nextStage} not dispatched (${truncate(JSON.stringify(fakeOc.counters.prompts.slice(promptsBeforeGate).map((p) => p.text.slice(0, 80))))})`,
+          );
+        }
+      }
+      st = await waitFor('run done + archived', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.status === 'done' && s.active?.archived === true ? s : null;
+      });
+      const rtDone = flowRuntimeOf(dir);
+      expect(rtDone.active.flow.status === 'done' && rtDone.active.archived === true, `runtime done: ${truncate(JSON.stringify(rtDone.active.flow))}`);
+      expect(!fs.existsSync(taskDir), 'active task dir must be moved out after done');
+      const archiveDir = path.resolve(dir, rtDone.active.taskDirRel);
+      expect(fs.existsSync(archiveDir) && archiveDir.replaceAll('\\', '/').includes('/flow-runs/archive/'), `archive dir: ${archiveDir}`);
+      expect(fs.existsSync(path.join(archiveDir, 'summary.md')) && fs.existsSync(path.join(archiveDir, 'requirement.md')), 'archived artifacts missing');
+      const logs = flowReadLog(dir);
+      expect(logs.filter((x) => x.event === 'gate-decision' && x.decision === 'approve').length === 5, `gate-decision approvals: ${logs.filter((x) => x.event === 'gate-decision').length}`);
+      expect(logs.filter((x) => x.event === 'node-end').length >= 5 && logs.some((x) => x.event === 'complete') && logs.some((x) => x.event === 'intake-start'), 'gate-log events missing');
+      expect(st.lastMessage && /流程完成/.test(st.lastMessage.text), `final lastMessage: ${truncate(JSON.stringify(st.lastMessage))}`);
+      const archivedReqs = (await invoke('GET', `/receipts?directory=${encodeURIComponent(dir)}`)).json?.receipts ?? [];
+      expect(!archivedReqs.some((r) => r.kind === 'confirm' && /流程核验/.test(String(r.text ?? ''))), 'no gate receipts should remain pending after done');
+      return 'intake say consumed without model call; runtime created; N2 dispatched with task dir; 5 stages: hard-check -> gate 定 receipt -> gate say approve (no gate session/prompt, receipt consumed) -> next dispatch; final done archived to flow-runs/archive; 5 gate-decision approvals + node-end + complete in gate-log';
+    });
+
+    await runCase('16j', 'flow control plane (native): bug L0 skips requirement; gate reject -> same-stage rework with reason; over maxReworks -> blocked + archived; new run + inbox receipt-reply approve path', async () => {
+      await waitSseClient();
+      const dir = await seedFlowProject('flow-ctl-bug', { maxReworks: 1 });
+      const nodes = await flowNodesOf(dir);
+      const startRes = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N0.id)}/say`, { json: { text: '提交任务 B-200 bug L0 登录后偶发 502' } });
+      expectStatus(startRes, 200, 'intake say (bug)');
+      let st = await flowStateOf(dir);
+      expect(st.active?.taskType === 'bug' && st.active?.current === 'design' && st.active?.status === 'working', `bug start: ${truncate(JSON.stringify(st.active))}`);
+      expect(st.active.maxReworks === 1, `maxReworks from config: ${st.active.maxReworks}`);
+      const nodes1 = await flowNodesOf(dir);
+      expect(nodes1.N2.sessionId === null, 'phase:requirement node must not be woken for bug');
+      expect(!fakeOc.counters.prompts.some((p) => p.text.includes('【流程派工】') && p.text.includes('(requirement)') && p.text.includes('B-200')), 'bug must not dispatch requirement');
+      const n4Prompt = fakeOc.counters.prompts.find((p) => p.sessionId === nodes1.N4.sessionId && p.text.includes('【流程派工】'));
+      expect(n4Prompt && n4Prompt.text.includes('这是缺陷路线') && n4Prompt.text.includes('(design)'), `bug design prompt: ${truncate(n4Prompt?.text, 500)}`);
+
+      await flowWorkerFinish(dir, 'design', 'N4', 'design 完成。');
+      st = await waitFor('design gate open', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.status === 'awaiting_gate' && s.active?.current === 'design' && s.active?.gate?.nodeId === 'N5' ? s : null;
+      });
+      const promptsBeforeReject = fakeOc.counters.prompts.length;
+      const reject1 = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N5.id)}/say`, { json: { text: '退回 根因不清楚，请补充复现步骤' } });
+      expectStatus(reject1, 200, 'gate say reject #1');
+      expect(reject1.json?.flow?.handled === true && reject1.json?.flow?.decision === 'reject', `reject #1 body: ${preview(reject1)}`);
+      st = await waitFor('design rework', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.status === 'working' && s.active?.current === 'design' && s.active?.reworkCount === 1 ? s : null;
+      });
+      const reworkPrompt = fakeOc.counters.prompts.slice(promptsBeforeReject).find((p) => p.text.includes('【流程派工】') && p.text.includes('根因不清楚'));
+      expect(reworkPrompt && reworkPrompt.text.includes('返工派工'), `rework prompt: ${truncate(reworkPrompt?.text, 500)}`);
+      const rejectPrompts = fakeOc.counters.prompts.slice(promptsBeforeReject);
+      expect(
+        rejectPrompts.length === 1 && rejectPrompts[0].text.includes('【流程派工】') && rejectPrompts[0].text.includes('(design)'),
+        `reject should dispatch only the design worker: ${truncate(JSON.stringify(rejectPrompts.map((p) => p.text.slice(0, 90))))}`,
+      );
+      expect((await flowNodesOf(dir)).N5.sessionId === null, 'gate node N5 must never get an OpenCode session');
+
+      await flowWorkerFinish(dir, 'design', 'N4', 'design 第二轮完成。');
+      st = await waitFor('design gate re-open', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.status === 'awaiting_gate' && s.active?.gate?.nodeId === 'N5' ? s : null;
+      });
+      const reject2 = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N5.id)}/say`, { json: { text: '退回 还是不行' } });
+      expectStatus(reject2, 200, 'gate say reject #2');
+      expect(reject2.json?.flow?.handled === true && reject2.json?.flow?.decision === 'reject', `reject #2 body: ${preview(reject2)}`);
+      st = await waitFor('run blocked + archived', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.status === 'blocked' && s.active?.archived === true ? s : null;
+      });
+      const rt = flowRuntimeOf(dir);
+      expect(rt.active.flow.status === 'blocked' && rt.active.archived === true, `runtime blocked: ${truncate(JSON.stringify(rt.active.flow))}`);
+      const archived = path.resolve(dir, rt.active.taskDirRel);
+      expect(archived.replaceAll('\\', '/').includes('/flow-runs/archive/') && fs.existsSync(archived), `blocked archive dir: ${archived}`);
+      expect(!fs.existsSync(path.resolve(dir, 'flow-runs', 'active', rt.active.runId)), 'active dir must be moved after block');
+      const logs = flowReadLog(dir);
+      expect(logs.filter((x) => x.event === 'gate-decision' && x.decision === 'reject').length === 2, `reject decisions: ${truncate(JSON.stringify(logs.filter((x) => x.event === 'gate-decision')))}`);
+      expect(logs.filter((x) => x.event === 'gate-decision' && x.decision === 'approve').length === 0, 'no approve expected');
+      expect(logs.some((x) => x.event === 'blocked' && x.reason === 'rework_budget_exhausted'), 'blocked event expected in gate-log');
+      expect(logs.some((x) => x.event === 'dispatch' && x.fromGate === true), 'rework dispatch fromGate expected');
+
+      // new run after blocked (old run already archived): data route; approve the first gate via the INBOX receipt reply path
+      const start2 = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N0.id)}/say`, { json: { text: '提交任务 B-201 data L0 数据回填脚本' } });
+      expectStatus(start2, 200, 'second intake say after blocked');
+      st = await waitFor('second run active', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.taskId === 'B-201' && s.active?.taskType === 'data' ? s : null;
+      });
+      expect(st.active.runId !== rt.active.runId && st.active.archived === false && st.active.current === 'requirement', `second run state: ${truncate(JSON.stringify(st.active))}`);
+      await flowWorkerFinish(dir, 'requirement', 'N2', '需求完成。');
+      st = await waitFor('run2 requirement gate', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.status === 'awaiting_gate' && s.active?.current === 'requirement' && s.active?.gate?.nodeId === 'N3' ? s : null;
+      });
+      const gateN3Id = (await flowNodesOf(dir)).N3.id;
+      const recRes = await invoke('GET', `/receipts?directory=${encodeURIComponent(dir)}`);
+      const gateItem = (recRes.json?.receipts ?? []).find((x) => x.nodeId === gateN3Id && x.kind === 'confirm' && /流程核验/.test(String(x.text ?? '')));
+      expect(gateItem, `gate receipt missing before inbox reply: ${truncate(JSON.stringify(recRes.json?.receipts))}`);
+      const promptsBeforeInbox = fakeOc.counters.prompts.length;
+      const inboxReply = await invoke('POST', `/nodes/${encodeURIComponent(gateN3Id)}/receipts/reply`, { json: { text: '通过' } });
+      expectStatus(inboxReply, 200, 'gate receipt reply via /receipts/reply');
+      expect(inboxReply.json?.ok === true && inboxReply.json?.flow?.handled === true && inboxReply.json?.flow?.decision === 'approve', `inbox reply body: ${preview(inboxReply)}`);
+      const newPrompts = fakeOc.counters.prompts.slice(promptsBeforeInbox);
+      expect(newPrompts.length === 1 && newPrompts[0].text.includes('【流程派工】') && newPrompts[0].text.includes('(design)'), `inbox approve should dispatch design only (no 用户回了 to the gate): ${truncate(JSON.stringify(newPrompts.map((p) => p.text.slice(0, 90))))}`);
+      const afterReply = await invoke('GET', `/receipts?directory=${encodeURIComponent(dir)}`);
+      expect(!(afterReply.json?.receipts ?? []).some((x) => x.nodeId === gateN3Id && /流程核验/.test(String(x.text ?? ''))), 'gate receipt should be consumed after inbox reply');
+      st = await flowStateOf(dir);
+      expect(st.active?.current === 'design' && st.active?.status === 'working', `after inbox approve: ${truncate(JSON.stringify(st.active))}`);
+      return 'bug skips requirement (N2 never woken); gate reject #1 -> same-stage rework with human reason; reject #2 over maxReworks=1 -> blocked + archived; new data run starts; inbox /receipts/reply approve consumes the gate receipt and dispatches design without any gate model call';
+    });
+
+    await runCase('16k', 'flow control plane (native): natural-language intake -> triage node (no intake model call); triage.json at turn-end starts the run; usage/busy commands consumed; /flow-state validation', async () => {
+      await waitSseClient();
+      const dir = await seedFlowProject('flow-ctl-triage');
+      const nodes = await flowNodesOf(dir);
+      const say = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N0.id)}/say`, { json: { text: '提交任务 租户切换后偶发 502，请尽快修' } });
+      expectStatus(say, 200, 'intake say (natural language)');
+      expect(say.json?.flow?.handled === true && say.json?.flow?.command === 'triage', `triage intake body: ${preview(say)}`);
+      let st = await flowStateOf(dir);
+      expect(st.active === null && st.triage && st.triage.raw.includes('租户切换后偶发 502'), `triage state: ${truncate(JSON.stringify(st))}`);
+      expect(!fakeOc.counters.prompts.some((p) => p.sessionId === nodes.N0.sessionId), 'intake must not be prompted');
+      const nodes1 = await flowNodesOf(dir);
+      expect(nodes1.N1.sessionId, 'triage node should be woken (new session)');
+      const tPrompt = fakeOc.counters.prompts.find((p) => p.sessionId === nodes1.N1.sessionId && p.text.includes('【入口分诊】'));
+      expect(tPrompt && tPrompt.text.includes('.blueprint-flow/triage.json') && tPrompt.text.includes('租户切换后偶发 502'), `triage prompt: ${truncate(tPrompt?.text, 500)}`);
+
+      fs.writeFileSync(path.join(dir, '.blueprint-flow', 'triage.json'), JSON.stringify({ taskId: 'B-500', title: '租户切换后偶发 502', taskType: 'bug', riskTier: 'L0', reason: 'fixture' }), 'utf8');
+      flowAppendAssistant(nodes1.N1.sessionId, '已写入 triage.json。');
+      flowPush('session.execution.started', { sessionID: nodes1.N1.sessionId });
+      flowPush('session.execution.succeeded', { sessionID: nodes1.N1.sessionId });
+      st = await waitFor('triage started the run', async () => {
+        const s = await flowStateOf(dir);
+        return s.active?.taskId === 'B-500' && s.active?.taskType === 'bug' && s.active?.current === 'design' ? s : null;
+      });
+      expect(st.triage === null, 'triage state should be cleared');
+      expect(!fs.existsSync(path.join(dir, '.blueprint-flow', 'triage.json')), 'triage.json should be consumed');
+      const rt = flowRuntimeOf(dir);
+      expect(rt.active.source === 'triage' && rt.active.flow.status === 'working' && rt.active.flow.current === 'design', `runtime after triage: ${truncate(JSON.stringify(rt.active))}`);
+      // The run is saved before the async dispatch finishes: poll until N4's session gets the 派工 prompt.
+      const designPrompt = await waitFor('design worker dispatched after triage', async () => {
+        const nodes2 = await flowNodesOf(dir);
+        return fakeOc.counters.prompts.find((p) => p.sessionId === nodes2.N4.sessionId && p.text.includes('【流程派工】') && p.text.includes('(design)')) || null;
+      });
+      expect(designPrompt.text.includes('【流程派工】'), `design prompt: ${truncate(designPrompt.text, 300)}`);
+
+      const usage = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N0.id)}/say`, { json: { text: '提交任务' } });
+      expectStatus(usage, 200, 'intake say (usage)');
+      expect(usage.json?.flow?.handled === true && usage.json?.flow?.command === 'usage' && /命令不完整/.test(String(usage.json?.flow?.message ?? '')), `usage body: ${preview(usage)}`);
+      const busy = await invoke('POST', `/nodes/${encodeURIComponent(nodes.N0.id)}/say`, { json: { text: '提交任务 B-501 quick L0 第二个任务' } });
+      expectStatus(busy, 200, 'intake say (busy)');
+      expect(busy.json?.flow?.handled === true && busy.json?.flow?.command === 'busy' && /已有未完成运行/.test(String(busy.json?.flow?.message ?? '')), `busy body: ${preview(busy)}`);
+      expect(flowRuntimeOf(dir).active.taskId === 'B-500', 'busy command must not replace the active run');
+
+      const noDir = await invoke('GET', '/flow-state');
+      expectStatus(noDir, 400, 'GET /flow-state without directory');
+      expect(noDir.json?.error === 'invalid-directory', `flow-state missing directory: ${preview(noDir)}`);
+      const missing = await invoke('GET', `/flow-state?directory=${encodeURIComponent(path.join(tmpRoot, 'no-such-flow-ctl'))}`);
+      expect(missing.status === 404 || missing.status === 400, `flow-state missing dir expected 404/400, got ${missing.status}`);
+      const plainDir = path.join(tmpRoot, 'flow-ctl-plain-state');
+      fs.mkdirSync(plainDir, { recursive: true });
+      const plain = await invoke('GET', `/flow-state?directory=${encodeURIComponent(plainDir)}`);
+      expectStatus(plain, 200, 'GET /flow-state (no .blueprint-flow)');
+      expect(plain.json?.enabled === false, `plain flow-state: ${preview(plain)}`);
+      const wrongMethod = await invoke('POST', `/flow-state?directory=${encodeURIComponent(dir)}`, { json: {} });
+      expectStatus(wrongMethod, 405, 'POST /flow-state');
+
+      const n4 = (await flowNodesOf(dir)).N4;
+      const beforeNonFlow = fakeOc.counters.prompts.length;
+      const plainSay = await invoke('POST', `/nodes/${encodeURIComponent(n4.id)}/say`, { json: { text: '继续说明一下 design 细节' } });
+      expectStatus(plainSay, 200, 'non-command say on design worker');
+      expect(plainSay.json?.flow === undefined && fakeOc.counters.prompts.length === beforeNonFlow + 1, `plain say should reach the model: ${preview(plainSay)}`);
+      return 'natural-language intake -> triage prompted (intake not prompted) -> triage.json turn-end starts run (source triage, design first) -> usage/busy commands consumed -> /flow-state validation -> non-command say still reaches model';
+    });
+
+    await runCase('16l', 'flow control plane self-test: runFlowSelfTest (fake api + temp root) walks feature L0 end-to-end to done/archive; flow-engine module loads + snapshot round-trips', async () => {
+      const { runFlowSelfTest } = await import('../service/流程/控制器.js');
+      const result = await runFlowSelfTest();
+      expect(result?.ok === true && result.archived === true, `self-test result: ${truncate(JSON.stringify(result))}`);
+      expect(result.runId && result.taskId === 'F-SELF' && Number(result.wakes) >= 5 && Number(result.logEntries) >= 10, `self-test numbers: ${truncate(JSON.stringify(result))}`);
+      const { BlueprintFlow, TASK_TYPES, stagesFor } = await import('../service/流程/flow-engine.mjs');
+      expect(Object.keys(TASK_TYPES).join(',') === 'feature,bug,config,data,quick,design-only', 'flow-engine TASK_TYPES order');
+      expect(stagesFor('data').map((s) => s.id).join(',') === 'requirement,design,data-review,develop,test,summary', 'flow-engine data route includes data-review after design');
+      expect(stagesFor('quick').map((s) => s.id).join(',') === 'develop,summary', 'flow-engine quick route');
+      expect(stagesFor('bug').every((s) => s.id !== 'requirement'), 'flow-engine bug route skips requirement');
+      const sample = new BlueprintFlow({ taskType: 'feature', riskTier: 'L2', maxReworks: 3, taskId: 'F-1', title: 't' });
+      const first = sample.begin();
+      expect(first.type === 'run_phase' && first.stage === 'requirement' && first.node === 'phase:requirement', `flow-engine begin: ${truncate(JSON.stringify(first))}`);
+      const restored = BlueprintFlow.fromSnapshot(sample.snapshot());
+      expect(restored.status === 'working' && restored.current === 'requirement' && restored.riskTier === 'L2', 'flow-engine snapshot round-trip');
+      return `self-test ok: runId=${result.runId} wakes=${result.wakes} logEntries=${result.logEntries}; flow-engine TASK_TYPES/stagesFor/snapshot verified`;
+    });
+
     console.log('NOTE standalone mode ran against the in-process fake OpenCode; real start/prompt flow is covered by --mode host (cases 14-19).');
   } finally {
     await cleanupStandalone();

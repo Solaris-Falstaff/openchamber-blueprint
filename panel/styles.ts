@@ -2518,6 +2518,31 @@ select.bp-input { cursor: pointer; }
   white-space: nowrap;
 }
 
+/* Native BFNOMAD control plane status line (second row of the top toolbar). */
+.bp-flow-state {
+  flex: 1 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid #dadada;
+  border-radius: 2px;
+  background: #fff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.07);
+  color: var(--ink, #171717);
+  font: 500 12px/1.2 var(--font-ui);
+}
+.bp-flow-state-line { white-space: nowrap; }
+.bp-flow-state-msg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2, #626262);
+}
+
 /* Virtual flow elements (column titles, end card, cross-row labels): read-only. */
 .bp-flow-virtual {
   position: absolute;
