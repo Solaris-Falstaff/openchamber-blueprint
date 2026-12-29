@@ -1,6 +1,6 @@
 # Blueprint
 
-OpenChamber 本地扩展（v0.2.0）：一张「多节点 agent 画布」。每个节点对应一个 OpenCode 会话（默认 `agent: orchestrator`，可按节点选择 OpenCode agent 作为节点类型），可以单独或批量启动、停止、发消息、看消息。支持多项目、原版 Blueprint 2.0 内核（每项目 `系统文档\信息.db`）、树状/横排画布与「流程图」视图（`.blueprint\流程图.json` 定义阶段、核验台、评审与任务类型路线）。
+OpenChamber 本地扩展（v0.2.1）：一张「多节点 agent 画布」。每个节点对应一个 OpenCode 会话（默认 `agent: orchestrator`，可按节点选择 OpenCode agent 作为节点类型），可以单独或批量启动、停止、发消息、看消息。支持多项目、原版 Blueprint 2.0 内核（每项目 `系统文档\信息.db`）、树状/横排画布与「流程图」视图（`.blueprint\流程图.json` 定义阶段、核验台、评审与任务类型路线）。
 
 - 侧栏面板 + 全屏页面（`contributes.panel` + `contributes.page: true`，同一份 `panel/index.html`）
 - 全部数据经 `host.serviceRequest` 走本扩展的本地 service（Node，HTTP JSON），页面不直连网络
@@ -21,6 +21,12 @@ OpenChamber 本地扩展（v0.2.0）：一张「多节点 agent 画布」。每�
 - **许可证**：本仓库当前以 **AGPL-3.0-only** 发布（根目录 `LICENSE` 为 AGPL-3.0 全文，`package.json` 的 `"license": "AGPL-3.0-only"`）。此前已提交/发布的旧版本为 MIT；许可证变更不回溯到旧提交，当前仓库及之后版本按 AGPL-3.0-only 执行。
 
 ## 版本记录
+
+### 0.2.1（2026-12-29）
+
+- **画布竖排自动布局**：竖排改为 tidy 树（后序 DFS 给叶子分配列，父节点居中于首末子节点范围），横排/竖排共用节点排序（编号 → createdAt → id），父子连线为父卡底中点 → 子卡顶中点的正交折线；手动拖动/`position` 仍固定绝对坐标（commit `7ca7cb2`）。
+- **原生流程控制面（BFNOMAD Blueprint Flow V2 移植）**：`service/流程/` 原样搬运 `flow-engine.mjs`/`flow-checks.mjs`/`gate-protocol.mjs`/`intake.mjs`（与 DSH 参考实现字节一致）+ 原生控制器 `控制器.js`（commit `90cf347`）：项目 `.blueprint-flow\config.json` 启用后，intake 节点 say 命令与核验台「通过 / 退回 <原因>」由控制面直接消费、不发给模型；worker/reviewer/triage turn-end 做程序硬检与阶段推进（核验台放「定」收件、返工、超 `maxReworks` blocked、done/blocked 归档）；`.blueprint-flow\runtime.json`、`gate-log.jsonl`、`hook-errors.log`、`flow-runs\active|archive\<runId>\` 文件协议与 DSH 版一致；新增 `GET /flow-state?directory=`、面板顶栏控制面状态行与 say/收件回执横幅；详见 README「流程控制面（原生 BFNOMAD 移植）」。已知边界：不做 on-tool 写权限边界、沙箱提权/审批与会话内通知注入（用面板状态行 + 回执横幅替代）。
+- **测试**：`tests/regression.mjs` standalone 83 条（新增 16i–16l：feature L0 全流程、bug 返工/blocked 归档、自然语言分诊、控制器自检）+ host 回归 12 passed / 1 skipped。
 
 ### 0.2.0（2026-12-28）
 
