@@ -2,6 +2,18 @@
 
 OpenChamber 本地扩展：**每个节点 = 一个 OpenCode 会话**，在一个画布上编排多会话流程——单独/批量启动、发消息、收结果，按项目保存节点、会话与协作记录。
 
+![画布竖排视图](docs/screenshots/canvas-vertical.png)
+
+画布竖排（tidy 树自动布局）：顶部第二行是流程控制面状态行。
+
+![流程图视图](docs/screenshots/flow-view.png)
+
+流程图视图：按任务类型路线看阶段、核验台与评审节点；底部切换路线。
+
+![节点详情与对话](docs/screenshots/node-detail.png)
+
+节点详情：状态、简介与对话记录；发消息、收件回复都在详情里完成。
+
 ## 安装
 
 在 OpenChamber 的 **设置 → 扩展** 里粘贴仓库地址安装（或打开 `openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2FSolaris-Falstaff%2Fopenchamber-blueprint`），然后在设置里完成批准。
